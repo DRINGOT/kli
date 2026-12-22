@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request cancels the run of its previous commit.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   FZF_VERSION: "0.62.0"
   # sha256 of fzf-<version>-linux_amd64.tar.gz, from the release's checksums file.
@@ -16,23 +21,56 @@ env:
   FZF_SHA256: "64b56dd484a2317d5f04c28ac0791b36807f034adb419209ad39fb6637255794"
 
 jobs:
+  # Docs-only changes (README, docs/, packaging/, templates) skip the tests.
+  # The other jobs still run and report, with their steps skipped: main's
+  # branch protection waits for every check by name, and a job skipped as a
+  # whole would leave the matrix checks missing and the pull request blocked.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          code=true
+          if [[ -n "$BASE" && "$BASE" != 0000000000000000000000000000000000000000 ]] &&
+              git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+              git diff --name-only "$BASE"...HEAD > changed
+              cat changed
+              grep -qE '^(libexec/|share/|tests/|completions/|\.github/workflows/|install\.sh$|kli$|VERSION$)' changed || code=false
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          [[ "$code" == true ]] || echo "Docs-only change: tests skipped." >> "$GITHUB_STEP_SUMMARY"
+
   lint:
+    needs: changes
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        if: needs.changes.outputs.code == 'true'
       - name: shellcheck
+        if: needs.changes.outputs.code == 'true'
         run: tests/lint.sh
 
   unit:
+    needs: changes
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      RUN: ${{ needs.changes.outputs.code }}
     steps:
       - uses: actions/checkout@v4
+        if: env.RUN == 'true'
       - name: Install tools (ubuntu)
-        if: runner.os == 'Linux'
+        if: env.RUN == 'true' && runner.os == 'Linux'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q bats jq
@@ -40,9 +78,10 @@ jobs:
           echo "${FZF_SHA256}  fzf.tgz" | sha256sum -c -
           sudo tar -xzf fzf.tgz -C /usr/local/bin fzf && rm -f fzf.tgz
       - name: Install tools (macos)
-        if: runner.os == 'macOS'
+        if: env.RUN == 'true' && runner.os == 'macOS'
         run: brew install bats-core jq fzf kubectl
       - name: Versions
+        if: env.RUN == 'true'
         run: |
           bash --version | head -n 1
           bats --version
@@ -50,6 +89,7 @@ jobs:
           kubectl version --client
       # macOS runs the suite on the stock bash 3.2: that is the compatibility floor.
       - name: Unit tests
+        if: env.RUN == 'true'
         run: bats tests/unit
 
   # Five runners side by side, each with its own kind cluster, instead of one
@@ -57,6 +97,7 @@ jobs:
   # each one breaks a namespace, waits, fixes it and waits again.
   integration:
     name: integration (${{ matrix.suite }})
+    needs: changes
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -70,9 +111,12 @@ jobs:
     env:
       LAB_SHARD: ${{ matrix.shard }}
       SUITE_FILES: ${{ matrix.files }}
+      RUN: ${{ needs.changes.outputs.code }}
     steps:
       - uses: actions/checkout@v4
+        if: env.RUN == 'true'
       - name: Install tools
+        if: env.RUN == 'true'
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q bats jq
@@ -83,23 +127,24 @@ jobs:
           kubectl version --client
       # The labs bring their own cluster (kli-lab): no fixtures to wait for.
       - name: Create kind cluster and fixtures
-        if: matrix.files != 'lab'
+        if: env.RUN == 'true' && matrix.files != 'lab'
         run: tests/kind/up.sh
       - name: Wait for fixtures to reach their failing states
-        if: matrix.files != 'lab'
+        if: env.RUN == 'true' && matrix.files != 'lab'
         run: tests/kind/wait-fixtures.sh
       - name: Integration tests
+        if: env.RUN == 'true'
         run: |
           files=()
           for f in $SUITE_FILES; do files+=("tests/integration/$f.bats"); done
           bats "${files[@]}"
       - name: Cluster state on failure
-        if: failure() && matrix.files != 'lab'
+        if: failure() && env.RUN == 'true' && matrix.files != 'lab'
         run: |
           tests/kind/with.sh kubectl get pods -A -o wide || true
           tests/kind/with.sh kubectl get events -A --sort-by=.lastTimestamp | tail -n 60 || true
       - name: Delete kind clusters
-        if: always()
+        if: always() && env.RUN == 'true'
         run: |
           tests/kind/down.sh || true
           kind delete cluster --name kli-lab || true
