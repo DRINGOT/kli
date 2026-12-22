@@ -8,7 +8,7 @@ kind: Plugin
 metadata:
   name: kli
 spec:
-  version: v1.0.0
+  version: v1.0.1
   homepage: https://github.com/DRINGOT/kli
   shortDescription: Interactive TUI that teaches kubectl and guards prod
   description: |
@@ -27,8 +27,8 @@ spec:
           - key: os
             operator: In
             values: [darwin, linux]
-      uri: https://github.com/DRINGOT/kli/archive/refs/tags/v1.0.0.tar.gz
-      sha256: "41decef0790bcc6719094ace893ac4417fd50cfe33f3d5fba7b4594b9a58be87"
+      uri: https://github.com/DRINGOT/kli/archive/refs/tags/v1.0.1.tar.gz
+      sha256: "5ceff44b770ebd81a595dd44e506aa119d524397ff480f447c4ab2dd6cf85b05"
       files:
         - from: "kli-*/*"
           to: "."

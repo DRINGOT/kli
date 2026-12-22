@@ -4,8 +4,8 @@
 class Kli < Formula
   desc "Kubernetes CLI Interface: fzf TUI that teaches kubectl and guards prod"
   homepage "https://github.com/DRINGOT/kli"
-  url "https://github.com/DRINGOT/kli/archive/refs/tags/v1.0.0.tar.gz"
-  sha256 "41decef0790bcc6719094ace893ac4417fd50cfe33f3d5fba7b4594b9a58be87"
+  url "https://github.com/DRINGOT/kli/archive/refs/tags/v1.0.1.tar.gz"
+  sha256 "5ceff44b770ebd81a595dd44e506aa119d524397ff480f447c4ab2dd6cf85b05"
   license "GPL-3.0-only"
 
   depends_on "fzf"
