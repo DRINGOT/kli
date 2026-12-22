@@ -3,7 +3,7 @@
 
 SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 source "$SCRIPT_DIR/kli-ui" || exit 1
-VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.0")
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.1")
 
 # autoscaling/v2. Each metric is flattened to "type|name|utilization|averageValue|value;"
 # Only one of the per-type sub-objects exists, so concatenating them is safe.

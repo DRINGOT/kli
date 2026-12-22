@@ -7,7 +7,7 @@
 # BASH_SOURCE, not $0: unit tests source this file (KLI_SOURCE_ONLY=1).
 SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 source "$SCRIPT_DIR/kli-ui" || exit 1
-VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.0")
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.1")
 
 HOURS_PER_MONTH=730
 # Namespaces hidden unless --all or an explicit -n: platform components are not

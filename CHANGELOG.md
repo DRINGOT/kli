@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.1 (2026-12-22)
+
+### Fixes
+
+- krew: `kubectl krew install` failed. The manifest named a wrong API group (`krew.googlecontainertools.github.io` instead of `.github.com`), and the release archive held the `./kli` link, which krew cannot unpack. Release archives now leave that link out (`.gitattributes`); it stays in the repository for local runs.
+- With fzf 0.66 or later, a dark bar ran down the left of every list. The gutter is blank again.
+
 ## 1.0.0 (2026-12-22)
 
 Positioning: the Kubernetes TUI that teaches you kubectl, and operates GKE without breaking prod.

@@ -49,7 +49,7 @@ exec_detect_shell() {
 
 [[ -n "${KLI_SOURCE_ONLY:-}" ]] && return 0 2>/dev/null
 
-VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.0")
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.1")
 NAMESPACE=""; POD=""; CONTAINER=""; QUERY=""; EMBEDDED=0; DETECT=0
 while [[ $# -gt 0 ]]; do
     case "$1" in

@@ -7,7 +7,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # kli-ui finds kli-lib through SCRIPT_DIR.
 SCRIPT_DIR="$REPO_DIR/libexec"
 source "$SCRIPT_DIR/kli-ui" || exit 1
-VERSION=$(cat "$REPO_DIR/VERSION" 2>/dev/null || echo "1.0.0")
+VERSION=$(cat "$REPO_DIR/VERSION" 2>/dev/null || echo "1.0.1")
 
 PREFIX="/usr/local"
 [[ "${1:-}" == "--prefix" && -n "${2:-}" ]] && PREFIX="$2"
