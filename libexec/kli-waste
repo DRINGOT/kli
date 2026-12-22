@@ -1,0 +1,1497 @@
+#!/usr/bin/env bash
+# kli-waste - Requests vs usage, monthly cost estimate, right-sizing patches, idle resources
+#
+# Read-only by design: this module only ever runs `kubectl get`, `kubectl top`
+# and `kubectl describe`. Right-sizing output is YAML for Git, never a live patch.
+
+# BASH_SOURCE, not $0: unit tests source this file (KLI_SOURCE_ONLY=1).
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.0")
+
+HOURS_PER_MONTH=730
+# Namespaces hidden unless --all or an explicit -n: platform components are not
+# something the user can right-size, and they would bury the real offenders.
+SYSTEM_NS_RE='^(kube-system|kube-public|kube-node-lease|gke-.*|gmp-.*)$'
+TAB=$'\t'
+
+# --- PURE LOGIC (awk: bash has no floats) ---
+# Shared awk library: quantity parsing, rounding, percentile.
+read -r -d '' AWK_LIB <<'AWK' || true
+# Splits a Kubernetes quantity into number (returned) and suffix (QSUF).
+# "1e3" is an exponent, "1E" is one exabyte: the exponent needs digits.
+function qnum(q) {
+    QSUF = ""
+    if (!match(q, /^[0-9.]+([eE][-+]?[0-9]+)?/)) return -1
+    QSUF = substr(q, RLENGTH + 1)
+    return substr(q, 1, RLENGTH) + 0
+}
+# CPU quantity -> millicores.
+function cpu_m(q,   v) {
+    v = qnum(q); if (v < 0) return 0
+    if (QSUF == "m") return v
+    if (QSUF == "")  return v * 1000
+    if (QSUF == "u") return v / 1000
+    if (QSUF == "n") return v / 1000000
+    if (QSUF == "k") return v * 1000000
+    return 0
+}
+# Memory quantity -> Mi (binary and decimal suffixes, plain bytes, milli-bytes).
+function mem_mi(q,   v, b) {
+    v = qnum(q); if (v < 0) return 0
+    if      (QSUF == "")   b = v
+    else if (QSUF == "Ki") b = v * 1024
+    else if (QSUF == "Mi") b = v * 1048576
+    else if (QSUF == "Gi") b = v * 1073741824
+    else if (QSUF == "Ti") b = v * 1099511627776
+    else if (QSUF == "Pi") b = v * 1125899906842624
+    else if (QSUF == "Ei") b = v * 1152921504606846976
+    else if (QSUF == "k" || QSUF == "K") b = v * 1e3
+    else if (QSUF == "M")  b = v * 1e6
+    else if (QSUF == "G")  b = v * 1e9
+    else if (QSUF == "T")  b = v * 1e12
+    else if (QSUF == "P")  b = v * 1e15
+    else if (QSUF == "E")  b = v * 1e18
+    else if (QSUF == "m")  b = v / 1000
+    else return 0
+    return b / 1048576
+}
+function rnd(x) { return int(x + 0.5) }
+function max0(x) { return x > 0 ? x : 0 }
+function ceil(x,   i) { i = int(x); return (x > i) ? i + 1 : i }
+# The epsilon absorbs float noise (130.00000001 must not jump a whole step).
+function ceil_step(x, step) { return ceil(x / step - 0.000000001) * step }
+function cpu_step(v) { return v < 100 ? 5 : 10 }
+function mem_step(v) { return v <= 256 ? 8 : (v <= 2048 ? 32 : 128) }
+# Suggested request = usage x headroom, floored (10m / 16Mi), rounded up.
+function cpu_suggest(used, h,   v) { v = used * h; if (v < 10) v = 10; return ceil_step(v, cpu_step(v)) }
+function mem_suggest(used, h,   v) { v = used * h; if (v < 16) v = 16; return ceil_step(v, mem_step(v)) }
+# Max below 20 samples, nearest-rank p95 from 20 on: with a handful of samples
+# a percentile is just a slightly wrong max.
+function pstat(a, n,   i, j, t) {
+    if (n < 1) return -1
+    if (n < 20) { t = a[1]; for (i = 2; i <= n; i++) if (a[i] > t) t = a[i]; return t }
+    for (i = 2; i <= n; i++) { t = a[i]; for (j = i - 1; j >= 1 && a[j] > t; j--) a[j + 1] = a[j]; a[j + 1] = t }
+    return a[ceil(0.95 * n)]
+}
+function fmtnum(x,   s) {
+    if (x == int(x)) return sprintf("%d", x)
+    s = sprintf("%.3f", x); sub(/0+$/, "", s); sub(/\.$/, "", s); return s
+}
+# Pod owner -> workload. Sets WK (Kind), WA (apiVersion), WN (name).
+# A ReplicaSet named <x>-<pod-template-hash> is a Deployment's; Argo Rollouts
+# use their own hash label (carried as "R:<hash>").
+function workload(okind, oapi, oname, hash, pod,   h) {
+    if (okind == "-" || okind == "Node") { WK = "Pod"; WA = "v1"; WN = pod; return }
+    WK = okind; WA = oapi; WN = oname
+    if (okind == "ReplicaSet" && hash != "-") {
+        h = hash; sub(/^R:/, "", h)
+        if (length(oname) > length(h) + 1 && substr(oname, length(oname) - length(h)) == "-" h) {
+            WN = substr(oname, 1, length(oname) - length(h) - 1)
+            if (hash ~ /^R:/) { WK = "Rollout"; WA = "argoproj.io/v1alpha1" }
+            else              { WK = "Deployment"; WA = "apps/v1" }
+        }
+    }
+}
+AWK
+
+# Joins the pod table with the usage samples.
+# In : -v pods=<pods.tsv>, sample files as input (4 cols = pod level, 5 = per container).
+# Out: ns kind api name pod node container cpu_req_m mem_req_mi cpu_lim_m mem_lim_mi
+#      c_cpu_used c_mem_used p_cpu_used p_mem_used nsamples     (-1 = unset / no data)
+read -r -d '' AWK_JOIN <<'AWK' || true
+BEGIN {
+    OFS = "\t"
+    while ((getline line < pods) > 0) {
+        n = split(line, f, "\t"); if (n < 13) continue
+        if (f[8] != "Running") continue
+        if (nsf != "" && f[1] != nsf) continue
+        if (nsf == "" && all != 1 && f[1] ~ sysre) continue
+        R++
+        for (i = 1; i <= 13; i++) row[R, i] = f[i]
+    }
+    s = 0
+}
+FNR == 1 { s++ }
+/^---/ { s++; next }
+NF == 5 || NF == 4 {
+    pk = $1 SUBSEP $2
+    c = cpu_m($(NF - 1)); m = mem_mi($NF)
+    if (NF == 5) {
+        ck = pk SUBSEP $3
+        cn[ck]++; cc[ck, cn[ck]] = c; cm[ck, cn[ck]] = m
+    }
+    if (!((pk, s) in pseen)) { pseen[pk, s] = 1; pn[pk]++; pidx[pk, s] = pn[pk] }
+    pc[pk, pidx[pk, s]] += c; pm[pk, pidx[pk, s]] += m
+    if (s > smax) smax = s
+}
+END {
+    for (r = 1; r <= R; r++) {
+        pk = row[r, 1] SUBSEP row[r, 2]
+        pcu = -1; pmu = -1; ccu = -1; cmu = -1
+        if (pn[pk] > 0) {
+            for (i = 1; i <= pn[pk]; i++) { a[i] = pc[pk, i]; b[i] = pm[pk, i] }
+            pcu = pstat(a, pn[pk]); pmu = pstat(b, pn[pk])
+        }
+        ck = pk SUBSEP row[r, 9]
+        if (row[r, 9] == "*") { ccu = pcu; cmu = pmu }
+        else if (cn[ck] > 0) {
+            for (i = 1; i <= cn[ck]; i++) { a[i] = cc[ck, i]; b[i] = cm[ck, i] }
+            ccu = pstat(a, cn[ck]); cmu = pstat(b, cn[ck])
+        }
+        workload(row[r, 3], row[r, 4], row[r, 5], row[r, 6], row[r, 2])
+        print row[r, 1], WK, WA, WN, row[r, 2], row[r, 7], row[r, 9], \
+            cpu_m(row[r, 10]), mem_mi(row[r, 11]), \
+            (row[r, 12] == "-" ? -1 : cpu_m(row[r, 12])), (row[r, 13] == "-" ? -1 : mem_mi(row[r, 13])), \
+            ccu, cmu, pcu, pmu, pn[pk] + 0
+    }
+}
+AWK
+
+# Waste per workload. Waste is floored at 0 per pod and summed, so one starving
+# replica cannot hide an over-provisioned sibling. Pods without metrics are skipped.
+# Sort key ("absolute waste"): CPU waste in millicores + memory waste in Mi x 1000/4096,
+# i.e. 1 vCPU weighs as much as 4 GiB (the general-purpose shape ratio).
+read -r -d '' AWK_WASTE <<'AWK' || true
+BEGIN { FS = OFS = "\t" }
+$14 < 0 { next }
+{
+    pk = $1 SUBSEP $5
+    if (!(pk in seen)) { seen[pk] = 1; order[++np] = pk; pw[pk] = $1 OFS tolower($2) "/" $4; uc[pk] = $14; um[pk] = $15 }
+    rc[pk] += $8; rm[pk] += $9
+}
+END {
+    for (i = 1; i <= np; i++) {
+        pk = order[i]; wk = pw[pk]
+        pods[wk]++
+        wrc[wk] += rc[pk]; wuc[wk] += uc[pk]; wwc[wk] += max0(rc[pk] - uc[pk])
+        wrm[wk] += rm[pk]; wum[wk] += um[pk]; wwm[wk] += max0(rm[pk] - um[pk])
+    }
+    for (wk in pods) {
+        score = wwc[wk] + wwm[wk] * 1000 / 4096
+        denom = wrc[wk] + wrm[wk] * 1000 / 4096
+        printf "%.3f\t%s\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", score, wk, pods[wk], \
+            rnd(wrc[wk]), rnd(wuc[wk]), rnd(wwc[wk]), rnd(wrm[wk]), rnd(wum[wk]), rnd(wwm[wk]), \
+            (denom > 0 ? rnd(100 * score / denom) : 0)
+    }
+}
+AWK
+
+# Monthly cost. cost = (vCPU x vCPU-hour price + GB x GB-hour price) x hours.
+# A pod without a usable price makes its whole workload/namespace n/a: a partial
+# sum would look like a real number.
+read -r -d '' AWK_COST <<'AWK' || true
+function isnum(x) { return x ~ /^[0-9]+(\.[0-9]+)?$/ }
+function money(v) { return v < 0 ? "n/a" : sprintf("%.2f", v) }
+function merge(cur, v) { return cur == "" ? v : (cur == v ? cur : "mixed") }
+BEGIN {
+    FS = OFS = "\t"
+    if (pricing != "") while ((getline line < pricing) > 0) {
+        if (line ~ /^[ \t]*(#|$)/) continue
+        n = split(line, p, "\t"); if (p[1] == "family" || n < 6) continue
+        f = p[1]; P[f] = 1
+        od_c[f] = p[2]; od_m[f] = p[3]; sp_c[f] = p[4]; sp_m[f] = p[5]; pcur[f] = p[6]
+        if (cur == "" && p[6] != "n/a" && p[6] != "" && (isnum(p[2]) || isnum(p[4]))) cur = p[6]
+    }
+    if (labels != "") while ((getline line < labels) > 0) {
+        n = split(line, a, " "); if (n < 2 || a[1] == "NS") continue
+        plab[a[1] SUBSEP a[2]] = (a[3] == "" || a[3] == "<none>") ? "(none)" : a[3]
+    }
+    if (nodes != "") while ((getline line < nodes) > 0) {
+        n = split(line, a, " "); if (n < 2 || a[1] == "NAME") continue
+        fam = a[2]; if (fam == "<none>") fam = ""; else sub(/-.*/, "", fam)
+        nfam[a[1]] = fam; nspot[a[1]] = (a[3] == "true" || a[4] == "true")
+    }
+}
+{
+    pk = $1 SUBSEP $5
+    if (!(pk in seen)) {
+        seen[pk] = 1; order[++np] = pk; pw[pk] = $1 OFS tolower($2) "/" $4
+        pns[pk] = $1; ppod[pk] = $5; pnode[pk] = $6; uc[pk] = $14; um[pk] = $15
+        # Grouping by label reuses the namespace totals: the label value takes
+        # the place of the namespace, per pod (replicas may be labelled apart).
+        if (by == "label") {
+            pns[pk] = (pk in plab) ? plab[pk] : "(none)"
+            pw[pk] = pw[pk] "\034" pns[pk]
+        }
+    }
+    rc[pk] += $8; rm[pk] += $9
+}
+END {
+    for (i = 1; i <= np; i++) {
+        pk = order[i]; wk = pw[pk]; node = pnode[pk]
+        spot = (node in nspot) ? nspot[node] : 0
+        fam = (autopilot == 1) ? "autopilot" : (family != "" ? family : ((node in nfam) ? nfam[node] : ""))
+        prow = (fam != "" && (fam in P)) ? fam : (("default" in P) ? "default" : "")
+        pc = "n/a"; pm = "n/a"
+        # Rows in another currency than the file's are ignored rather than summed.
+        if (prow != "" && pcur[prow] == cur) { pc = spot ? sp_c[prow] : od_c[prow]; pm = spot ? sp_m[prow] : od_m[prow] }
+        label = prow != "" ? prow : (fam != "" ? fam : "-")
+        priced = isnum(pc) && isnum(pm)
+        hasuse = (uc[pk] >= 0)
+        qc = rc[pk]; qm = rm[pk]
+        if (usage == 1 && hasuse) { qc = uc[pk]; qm = um[pk] }
+        cost = (priced && (usage != 1 || hasuse)) ? (qc / 1000 * pc + qm / 1024 * pm) * hours : -1
+        waste = (priced && hasuse) ? (max0(rc[pk] - uc[pk]) / 1000 * pc + max0(rm[pk] - um[pk]) / 1024 * pm) * hours : -1
+        if (by == "pod") {
+            if (wk == want) print ppod[pk], (node == "" || node == "-" ? "-" : node), label, (spot ? "yes" : "no"), \
+                rnd(rc[pk]), rnd(rm[pk]), pc, pm, money(cost), money(waste)
+            continue
+        }
+        wns[wk] = pns[pk]; wpods[wk]++; wrc[wk] += rc[pk]; wrm[wk] += rm[pk]
+        if (cost < 0) wcna[wk] = 1; else wcost[wk] += cost
+        if (waste < 0) wwna[wk] = 1; else wwaste[wk] += waste
+        wfam[wk] = merge(wfam[wk], label); wspot[wk] = merge(wspot[wk], spot ? "yes" : "no")
+    }
+    if (by == "pod") exit
+    if (cur == "") cur = "n/a"
+    if (by == "namespace" || by == "label") {
+        for (wk in wpods) {
+            ns = wns[wk]; nwl[ns]++; npods[ns] += wpods[wk]; nrc[ns] += wrc[wk]; nrm[ns] += wrm[wk]
+            if (wk in wcna) ncna[ns] = 1; else ncost[ns] += wcost[wk]
+            if (wk in wwna) nwna[ns] = 1; else nwaste[ns] += wwaste[wk]
+        }
+        for (ns in nwl) {
+            c = (ns in ncna) ? -1 : ncost[ns]; w = (ns in nwna) ? -1 : nwaste[ns]
+            printf "%.4f\t%s\t%d\t%d\t%d\t%d\t%s\t%s\t%s\n", c, ns, nwl[ns], npods[ns], rnd(nrc[ns]), rnd(nrm[ns]), money(c), money(w), cur
+        }
+        exit
+    }
+    for (wk in wpods) {
+        c = (wk in wcna) ? -1 : wcost[wk]; w = (wk in wwna) ? -1 : wwaste[wk]
+        printf "%.4f\t%s\t%d\t%s\t%s\t%d\t%d\t%s\t%s\t%s\n", c, wk, wpods[wk], wfam[wk], wspot[wk], rnd(wrc[wk]), rnd(wrm[wk]), money(c), money(w), cur
+    }
+}
+AWK
+
+# Right-sizing. Per container: usage = busiest replica; a request is only ever
+# lowered (an under-provisioned resource keeps its value: that is another screen's
+# job). Limits keep their current limit/request ratio; unset limits stay unset.
+# Out: score ns workload container cpu_req cpu_new mem_req mem_new cpu_lim cpu_lim_new
+#      mem_lim mem_lim_new argocd_app Kind apiVersion name cpu_used mem_used nsamples
+read -r -d '' AWK_RIGHTSIZE <<'AWK' || true
+function qc(v) { return v < 0 ? "-" : rnd(v) "m" }
+function qm(v) { return v < 0 ? "-" : rnd(v) "Mi" }
+BEGIN {
+    FS = OFS = "\t"
+    if (apps != "") while ((getline line < apps) > 0) { n = split(line, a, " "); if (n >= 2) app[a[2]] = 1 }
+    if (wl != "") while ((getline line < wl) > 0) {
+        n = split(line, a, " "); if (n < 5 || a[1] == "KIND") continue
+        k = a[2] SUBSEP tolower(a[1]) SUBSEP a[3]
+        if (a[4] != "<none>") { t = a[4]; sub(/:.*/, "", t); argo[k] = t }
+        # The instance label alone is ambiguous (Helm sets it too): same rule as kli_argocd_app.
+        else if (a[5] != "<none>" && (a[5] in app)) argo[k] = a[5]
+    }
+}
+$12 < 0 { next }
+{
+    wk = $1 SUBSEP $2 SUBSEP $4; ck = wk SUBSEP $7
+    if (!(ck in seen)) {
+        seen[ck] = 1; corder[++nc] = ck; cw[ck] = wk; cname[ck] = $7
+        cr[ck] = 0; mr[ck] = 0; cl[ck] = -1; ml[ck] = -1; cu[ck] = 0; mu[ck] = 0
+    }
+    if (!(wk in wseen)) { wseen[wk] = 1; wns[wk] = $1; wkind[wk] = $2; wapi[wk] = $3; wname[wk] = $4 }
+    if (!((wk, $5) in pseen)) { pseen[wk, $5] = 1; wpods[wk]++ }
+    if ($8 > cr[ck]) cr[ck] = $8
+    if ($9 > mr[ck]) mr[ck] = $9
+    if ($10 > cl[ck]) cl[ck] = $10
+    if ($11 > ml[ck]) ml[ck] = $11
+    if ($12 > cu[ck]) cu[ck] = $12
+    if ($13 > mu[ck]) mu[ck] = $13
+    if ($16 > ns_max) ns_max = $16
+}
+END {
+    for (i = 1; i <= nc; i++) {
+        ck = corder[i]; wk = cw[ck]
+        nr_c[ck] = cr[ck]; nr_m[ck] = mr[ck]; nl_c[ck] = cl[ck]; nl_m[ck] = ml[ck]
+        if (cr[ck] > 0) {
+            v = cpu_suggest(cu[ck], headroom)
+            if (v < cr[ck]) {
+                nr_c[ck] = v
+                if (cl[ck] > 0) { l = v * cl[ck] / cr[ck]; l = ceil_step(l, cpu_step(l)); nl_c[ck] = (l < v ? v : l) }
+            }
+        }
+        if (mr[ck] > 0) {
+            v = mem_suggest(mu[ck], headroom)
+            if (v < mr[ck]) {
+                nr_m[ck] = v
+                if (ml[ck] > 0) { l = v * ml[ck] / mr[ck]; l = ceil_step(l, mem_step(l)); nl_m[ck] = (l < v ? v : l) }
+            }
+        }
+        saved = (cr[ck] - nr_c[ck]) + (mr[ck] - nr_m[ck]) * 1000 / 4096
+        if (saved <= 0) continue
+        keep[ck] = 1; score[wk] += saved * wpods[wk]
+    }
+    for (i = 1; i <= nc; i++) {
+        ck = corder[i]; if (!(ck in keep)) continue
+        wk = cw[ck]; k = wns[wk] SUBSEP tolower(wkind[wk]) SUBSEP wname[wk]
+        printf "%.3f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\n", score[wk], \
+            wns[wk], tolower(wkind[wk]) "/" wname[wk], cname[ck], \
+            qc(cr[ck]), qc(nr_c[ck]), qm(mr[ck]), qm(nr_m[ck]), \
+            qc(cl[ck]), qc(nl_c[ck]), qm(ml[ck]), qm(nl_m[ck]), \
+            ((k in argo) ? argo[k] : "-"), wkind[wk], wapi[wk], wname[wk], qc(cu[ck]), qm(cu[ck] < 0 ? -1 : mu[ck]), ns_max
+    }
+}
+AWK
+
+# Renders right-sizing rows (grouped by workload) as YAML snippets for Git.
+# With -v dir=DIR, writes one file per workload and prints the paths instead.
+read -r -d '' AWK_PATCH <<'AWK' || true
+function out(s) { if (dir != "") print s > file; else print s }
+function entry(key, old, new, used) {
+    if (old == new) return
+    out(ci "      " key ": " new "  # was " old (used != "" ? ", observed " used : ""))
+}
+BEGIN { FS = "\t" }
+{
+    id = $2 "\t" $3
+    if (id != last) {
+        if (last != "") { if (dir != "") { close(file); print file } else print "---" }
+        last = id
+        if (dir != "") { file = dir "/" $2 "-" tolower($14) "-" $16 ".yaml"; printf "" > file }
+        out("# kli rightsize: " $2 " " $3)
+        out("# Basis: " ($19 >= 20 ? "p95" : "max") " usage over " $19 " sample(s) x headroom " headroom ", rounded up (floors: 10m CPU, 16Mi memory).")
+        out("# Estimate from a short window: check a longer period before committing.")
+        out("# Apply through Git (manifest edit or kustomize strategic-merge patch). kli never changes the live object.")
+        if ($13 != "-") {
+            out("# ArgoCD: managed by application \"" $13 "\". A live change would be reverted on the next sync:")
+            out("#         this fix belongs in the GitOps repository.")
+        }
+        if ($14 == "Job") out("# Note: a Job template is immutable; change the Job/CronJob manifest for the next run.")
+        if ($14 == "Pod") out("# Note: bare pod; change its manifest and recreate it.")
+        out("apiVersion: " $15); out("kind: " $14)
+        out("metadata:"); out("  name: " $16); out("  namespace: " $2)
+        out("spec:")
+        # A Pod has no template level.
+        if ($14 == "Pod") { ci = "    "; out("  containers:") }
+        else { ci = "        "; out("  template:"); out("    spec:"); out("      containers:") }
+    }
+    # Strategic merge: only the keys that change are listed, the rest is kept.
+    out(ci "- name: " $4)
+    out(ci "  resources:")
+    if ($5 != $6 || $7 != $8) { out(ci "    requests:"); entry("cpu", $5, $6, $17); entry("memory", $7, $8, $18) }
+    if ($9 != $10 || $11 != $12) { out(ci "    limits:"); entry("cpu", $9, $10, ""); entry("memory", $11, $12, "") }
+}
+END { if (last != "" && dir != "") { close(file); print file } }
+AWK
+
+# Raw `kubectl get pods -o custom-columns` (no-jq path) -> pod table.
+# Request lists are summed per pod: custom-columns drops unset entries, so
+# per-container alignment is not recoverable. Container is "*", limits unknown.
+read -r -d '' AWK_PODS_TXT <<'AWK' || true
+function nn(v) { return v == "<none>" ? "-" : v }
+function sum(list, mem,   n, i, a, t) {
+    if (list == "<none>") return "-"
+    n = split(list, a, ","); t = 0
+    for (i = 1; i <= n; i++) if (a[i] != "<none>") t += mem ? mem_mi(a[i]) * 1048576 : cpu_m(a[i])
+    return mem ? sprintf("%.0f", t) : fmtnum(t) "m"
+}
+NF >= 11 && $1 != "NAMESPACE" {
+    hash = nn($6); if (hash == "-" && $7 != "<none>") hash = "R:" $7
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t*\t%s\t%s\t-\t-\n", $1, $2, nn($3), nn($4), nn($5), hash, nn($8), $9, sum($10, 0), sum($11, 1)
+}
+AWK
+
+# jq: PodList -> pod table (one row per container). Only the fields we need
+# leave jq, so env values and other spec content never reach the disk.
+read -r -d '' JQ_PODS <<'JQ' || true
+.items[]? | . as $p
+| (($p.metadata.ownerReferences // []) | (map(select(.controller == true))[0] // .[0])) as $o
+| ($p.metadata.labels // {}) as $l
+| $p.spec.containers[]
+| [ $p.metadata.namespace, $p.metadata.name,
+    ($o.kind // "-"), ($o.apiVersion // "-"), ($o.name // "-"),
+    ($l["pod-template-hash"] // (if $l["rollouts-pod-template-hash"] then "R:" + $l["rollouts-pod-template-hash"] else "-" end)),
+    ($p.spec.nodeName // "-"), ($p.status.phase // "-"), .name,
+    (.resources.requests.cpu // "-"), (.resources.requests.memory // "-"),
+    (.resources.limits.cpu // "-"), (.resources.limits.memory // "-") ]
+| map(tostring) | @tsv
+JQ
+
+# jq: idle findings from slurped lists.
+# Deployment "scaled to 0 since": the time the manager owning spec.replicas last
+# wrote the object (managedFields), else the newest condition timestamp, else
+# creation. No field records the scale-down itself, so this is a best estimate.
+read -r -d '' JQ_IDLE <<'JQ' || true
+def ts: if . == null then null else (sub("\\.[0-9]+Z$"; "Z") | try fromdateiso8601 catch null) end;
+def key: (.metadata.namespace // "") + "/" + .metadata.name;
+def podspec:
+    if .kind == "Pod" then .spec
+    elif .kind == "CronJob" then .spec.jobTemplate.spec.template.spec
+    else (.spec.template.spec? // empty) end;
+def cmnames: [ .. | objects | (.configMapRef?, .configMapKeyRef?, .configMap?) | objects | .name ] | map(strings) | .[];
+def secretnames:
+    [ (.imagePullSecrets[]?.name),
+      ( .. | objects
+        | ( ((.secretRef?, .secretKeyRef?, .nodePublishSecretRef?) | objects | .name),
+            (.secret? | objects | (.secretName, .name)),
+            .secretName? ) ) ]
+    | map(strings) | .[];
+def visible: select($all == "1" or $nsf != "" or ((.metadata.namespace // "") | test($sysre) | not));
+
+[ .[] | .items[]? ] as $all_items
+| ($now | tonumber) as $t | ($days | tonumber) as $d
+| [ $all_items[] | select(.kind != "Secret" and .kind != "ConfigMap") | . as $o
+    | (podspec | objects) as $s
+    | { ns: $o.metadata.namespace, pod: (if $o.kind == "Pod" then $o.metadata.name else null end), s: $s } ] as $specs
+| (reduce ($specs[] | .ns as $ns | .s | cmnames | $ns + "/" + .) as $k ({}; .[$k] = true)) as $cmref
+| (reduce (
+      ($specs[] | .ns as $ns | .s | secretnames | $ns + "/" + .),
+      ($all_items[] | select(.kind == "Ingress") | .metadata.namespace as $ns | .spec.tls[]?.secretName | strings | $ns + "/" + .),
+      ($all_items[] | select(.kind == "ServiceAccount") | .metadata.namespace as $ns | (.secrets[]?.name, .imagePullSecrets[]?.name) | strings | $ns + "/" + .)
+  ) as $k ({}; .[$k] = true)) as $secref
+| (reduce ($specs[] | .ns as $ns | .pod as $pod | .s.volumes[]?
+      | ( (.persistentVolumeClaim.claimName? // empty),
+          (if .ephemeral != null and $pod != null then $pod + "-" + .name else empty end) )
+      | $ns + "/" + .) as $k ({}; .[$k] = true)) as $pvcref
+| (reduce ($all_items[] | select(.kind == "EndpointSlice")
+      | { k: ((.metadata.namespace // "") + "/" + ((.metadata.labels // {})["kubernetes.io/service-name"] // "")),
+          n: ((.endpoints // []) | length) }) as $e ({}; .[$e.k] += $e.n)) as $eps
+| [ $all_items[] | visible
+    | if .kind == "PersistentVolumeClaim" then
+          select($pvcref[key] | not)
+          | [1, "pvc-unused", .metadata.namespace, "pvc/" + .metadata.name,
+             "not mounted by any pod or workload template; " + (.status.phase // "?") + ", "
+             + (.spec.resources.requests.storage // "?") + ", class " + (.spec.storageClassName // "-")]
+      elif .kind == "Service" and .spec.type == "LoadBalancer" then
+          select(($eps[key] // 0) == 0)
+          | [2, "lb-no-endpoints", .metadata.namespace, "service/" + .metadata.name,
+             "LoadBalancer with no endpoints; external address: "
+             + ([.status.loadBalancer.ingress[]? | (.ip // .hostname // empty)] | join(",") | if . == "" then "pending" else . end)]
+      elif .kind == "Deployment" and .spec.replicas == 0 then
+          ([.metadata.managedFields[]? | select(.fieldsV1["f:spec"]["f:replicas"]? != null) | .time | ts] | map(select(. != null)) | max) as $mf
+          | ([.status.conditions[]? | (.lastUpdateTime, .lastTransitionTime) | ts] | map(select(. != null)) | max) as $cond
+          | (if $mf then [$mf, "replicas owner last write"]
+             elif $cond then [$cond, "last condition change"]
+             else [(.metadata.creationTimestamp | ts) // $t, "creation"] end) as $since
+          | ((($t - $since[0]) / 86400) | floor | if . < 0 then 0 else . end) as $age
+          | select($age >= $d)
+          | [3, "deploy-scaled-zero", .metadata.namespace, "deployment/" + .metadata.name,
+             "replicas=0 for ~" + ($age | tostring) + "d (since " + ($since[0] | todateiso8601) + ", " + $since[1] + ")"]
+      elif .kind == "Job" then
+          select(any(.status.conditions[]?; .type == "Complete" and .status == "True"))
+          | select(.spec.ttlSecondsAfterFinished == null)
+          | select(any(.metadata.ownerReferences[]?; .kind == "CronJob") | not)
+          | [4, "job-no-ttl", .metadata.namespace, "job/" + .metadata.name,
+             "completed " + (.status.completionTime // "?") + ", ttlSecondsAfterFinished unset"]
+      elif .kind == "ConfigMap" then
+          select(((.metadata.ownerReferences // []) | length) == 0)
+          | select(.metadata.name as $n | ["kube-root-ca.crt", "istio-ca-root-cert", "openshift-service-ca.crt"] | index($n) | not)
+          | select($cmref[key] | not)
+          | [5, "orphan-configmap", .metadata.namespace, "configmap/" + .metadata.name,
+             "not referenced by any pod spec or workload template; may be referenced externally"]
+      elif .kind == "Secret" then
+          select(((.metadata.ownerReferences // []) | length) == 0)
+          | select(.type as $ty | ["kubernetes.io/service-account-token", "helm.sh/release.v1", "bootstrap.kubernetes.io/token"] | index($ty) | not)
+          | select(((.metadata.annotations // {})["cert-manager.io/certificate-name"]) == null)
+          | select($secref[key] | not)
+          | [6, "orphan-secret", .metadata.namespace, "secret/" + .metadata.name,
+             "type " + (.type // "Opaque") + "; not referenced by any pod spec, workload template, ServiceAccount or Ingress TLS; may be referenced externally"]
+      else empty end ]
+| sort | .[] | .[1:] | @tsv
+JQ
+
+# --- BASH WRAPPERS (unit-test surface) ---
+cpu_to_m()  { awk -v q="$1" "$AWK_LIB"'BEGIN { print fmtnum(cpu_m(q)) }'; }
+mem_to_mi() { awk -v q="$1" "$AWK_LIB"'BEGIN { print fmtnum(mem_mi(q)) }'; }
+suggest_cpu() { awk -v u="$1" -v h="${2:-1.3}" "$AWK_LIB"'BEGIN { print cpu_suggest(u, h) }'; }
+suggest_mem() { awk -v u="$1" -v h="${2:-1.3}" "$AWK_LIB"'BEGIN { print mem_suggest(u, h) }'; }
+# usage_stat V1 V2...: the statistic applied to a sample series.
+usage_stat() { printf '%s\n' "$@" | awk "$AWK_LIB"'{ a[NR] = $1 + 0 } END { print fmtnum(pstat(a, NR)) }'; }
+# monthly_cost CPU_M MEM_MI VCPU_HOUR GB_HOUR: n/a as soon as one price is unknown.
+monthly_cost() {
+    awk -v c="$1" -v m="$2" -v pc="$3" -v pm="$4" -v h="$HOURS_PER_MONTH" 'BEGIN {
+        if (pc !~ /^[0-9]+(\.[0-9]+)?$/ || pm !~ /^[0-9]+(\.[0-9]+)?$/) { print "n/a"; exit }
+        printf "%.2f\n", (c / 1000 * pc + m / 1024 * pm) * h }'
+}
+# workload_of OWNER_KIND OWNER_NAME HASH POD -> "kind/name"
+workload_of() {
+    awk -v k="$1" -v n="$2" -v h="$3" -v p="$4" "$AWK_LIB"'BEGIN { workload(k, "-", n, h, p); print tolower(WK) "/" WN }'
+}
+# node_family e2-standard-4 -> e2
+node_family() { local t="${1:-}"; [[ -z "$t" || "$t" == "<none>" ]] && return 0; printf '%s\n' "${t%%-*}"; }
+
+waste_has_jq() { [[ "${KLI_WASTE_NO_JQ:-0}" != "1" ]] && has_jq; }
+
+# pricing_file REGION: user override, then the table downloaded by
+# --update-prices, then the shipped one.
+pricing_file() {
+    local f
+    for f in "$KLI_CONFIG_DIR/pricing/gke-$1.tsv" "$(pricing_cache_file "$1")" "$KLI_DATA_DIR/pricing/gke-$1.tsv"; do
+        [[ -r "$f" ]] && { printf '%s' "$f"; return 0; }
+    done
+    return 1
+}
+
+# --- LIST PRICES FROM THE CLOUD BILLING CATALOG ---
+# Public list prices, read with the caller's gcloud session. The API must be
+# enabled on the project that pays the request quota; enabling is free but it
+# is a change to that project, so it is never done without a confirmation.
+PRICING_API_SERVICE="cloudbilling.googleapis.com"
+# 6F81-5844-456A is the Compute Engine service in the catalog.
+PRICING_API="${KLI_PRICING_API:-https://cloudbilling.googleapis.com/v1/services/6F81-5844-456A/skus}"
+# CCD8-9BF1-090E is Kubernetes Engine: the Autopilot pod prices live there.
+PRICING_API_GKE="${KLI_PRICING_API_GKE:-https://cloudbilling.googleapis.com/v1/services/CCD8-9BF1-090E/skus}"
+PRICING_ERR=""
+
+pricing_cache_file() { printf '%s/pricing/gke-%s.tsv' "$(kli_state_dir)" "$1"; }
+
+# One catalog page -> "family<TAB>od|spot<TAB>cpu|ram<TAB>price<TAB>currency".
+# Only the predefined per-family SKUs ("E2 Instance Core running in ..."):
+# custom, sole-tenancy, reserved and commitment SKUs have other wording and are
+# left out. Memory is billed per GiB except a few SKUs in decimal GB, converted
+# so the column keeps one unit. SKUs with several price tiers are skipped.
+# shellcheck disable=SC2016
+JQ_SKUS='
+.skus[]?
+| select(.category.resourceFamily == "Compute")
+| select(.category.usageType == "OnDemand" or .category.usageType == "Preemptible")
+| select((.serviceRegions // []) | index($region))
+| (.description | capture("^(?<spot>Spot Preemptible )?(?<fam>[A-Z][A-Z0-9]*)(?<pre> Predefined)?( AMD| Arm)? Instance (?<res>Core|Ram) running in ")) as $m
+| select(($m.pre == null) or ($m.fam == "N1"))
+| select(($m.spot != null) == (.category.usageType == "Preemptible"))
+| .pricingInfo[0].pricingExpression as $e
+| select(($e.tieredRates | length) == 1)
+| ($e.tieredRates[0].unitPrice | (((.units // "0") | tonumber) + ((.nanos // 0) / 1000000000))) as $p
+| select(($m.res == "Core" and $e.usageUnit == "h") or ($m.res == "Ram" and ($e.usageUnit == "GiBy.h" or $e.usageUnit == "GBy.h")))
+| [ ($m.fam | ascii_downcase),
+    (if .category.usageType == "OnDemand" then "od" else "spot" end),
+    (if $m.res == "Core" then "cpu" else "ram" end),
+    (if $e.usageUnit == "GBy.h" then $p * 1.073741824 else $p end),
+    $e.tieredRates[0].unitPrice.currencyCode ]
+| @tsv'
+
+# Autopilot general-purpose pods -> the "autopilot" family. The CPU SKU is
+# priced per mCPU-hour ("Autopilot Pod mCPU Requests"), hence the x1000.
+# Balanced, Scale-Out, Arm, Performance and accelerator classes are left out.
+# shellcheck disable=SC2016
+JQ_SKUS_AUTOPILOT='
+.skus[]?
+| select((.serviceRegions // []) | index($region))
+| (.description | capture("^Autopilot (?<spot>Spot )?Pod (?<res>mCPU|Memory) Requests \\(")) as $m
+| select(($m.spot != null) == (.category.usageType == "Preemptible"))
+| .pricingInfo[0].pricingExpression as $e
+| select(($e.tieredRates | length) == 1)
+| ($e.tieredRates[0].unitPrice | (((.units // "0") | tonumber) + ((.nanos // 0) / 1000000000))) as $p
+| select(($m.res == "mCPU" and $e.usageUnit == "h") or ($m.res == "Memory" and $e.usageUnit == "GiBy.h"))
+| [ "autopilot",
+    (if $m.spot == null then "od" else "spot" end),
+    (if $m.res == "mCPU" then "cpu" else "ram" end),
+    (if $m.res == "mCPU" then $p * 1000 else $p end),
+    $e.tieredRates[0].unitPrice.currencyCode ]
+| @tsv'
+
+# pricing_fetch REGION PROJECT OUT: every catalog page, filtered into OUT.
+# Returns 0, 4 (API not enabled on the quota project) or 5 (anything else;
+# PRICING_ERR says what).
+pricing_fetch() {
+    local region="$1" project="$2" out="$3" currency="${4:-USD}" token tok="" i=0 n=0 page hdr args rc=0 url filter
+    PRICING_ERR=""
+    token=$(gcloud auth print-access-token 2>/dev/null < /dev/null)
+    [[ -z "$token" ]] && { PRICING_ERR="gcloud has no usable credentials (gcloud auth login)"; return 5; }
+    page=$(mktemp) || return 5
+    hdr=$(mktemp) || { rm -f "$page"; return 5; }
+    # The token file must not outlive a Ctrl-C: the fetch can take minutes.
+    # Only --update-prices gets here, and it exits right after: no earlier
+    # trap to keep.
+    PRICING_TMP=("$page" "$hdr")
+    trap 'rm -f "${PRICING_TMP[@]}"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    # Headers go through a file: a token on the command line shows in ps.
+    chmod 600 "$hdr"
+    printf 'Authorization: Bearer %s\n' "$token" > "$hdr"
+    [[ -n "$project" ]] && printf 'x-goog-user-project: %s\n' "$project" >> "$hdr"
+    : > "$out"
+    # Kubernetes Engine first: one small page, and it fails fast when the API is off.
+    for url in "$PRICING_API_GKE" "$PRICING_API"; do
+        filter="$JQ_SKUS"; [[ "$url" == "$PRICING_API_GKE" ]] && filter="$JQ_SKUS_AUTOPILOT"
+        tok=""; i=0
+        while (( i < 60 )); do
+            i=$((i + 1)); n=$((n + 1))
+            [[ -t 2 ]] && printf '\r  %sreading the price catalog… page %s%s' "$D" "$n" "$NC" >&2
+            args=(--data-urlencode "pageSize=5000" --data-urlencode "currencyCode=$currency")
+            [[ -n "$tok" ]] && args+=(--data-urlencode "pageToken=$tok")
+            if ! curl -s -m 60 -G -H "@$hdr" "$url" "${args[@]}" > "$page" 2>/dev/null < /dev/null; then
+                PRICING_ERR="cannot reach $PRICING_API_SERVICE"; rc=5; break 2
+            fi
+            if [[ "$(jq -r 'if type == "object" and has("error") then "y" else "n" end' "$page" 2>/dev/null)" != "n" ]]; then
+                PRICING_ERR=$(jq -r '.error.message // "unreadable answer"' "$page" 2>/dev/null | head -n 1 | cut -c1-160)
+                if grep -q -E 'SERVICE_DISABLED|has not been used in project|it is disabled' "$page"; then rc=4; else rc=5; fi
+                break 2
+            fi
+            jq -r --arg region "$region" "$filter" "$page" >> "$out" 2>/dev/null
+            tok=$(jq -r '.nextPageToken // ""' "$page" 2>/dev/null)
+            [[ -z "$tok" ]] && break
+        done
+    done
+    [[ -t 2 ]] && printf '\r\033[K' >&2
+    rm -f "$page" "$hdr"
+    trap - EXIT INT TERM; PRICING_TMP=()
+    return "$rc"
+}
+
+# pricing_table REGION < fetched rows -> the TSV kli cost reads.
+pricing_table() {
+    local region="$1" today
+    today=$(date -u +%Y-%m-%d)
+    echo "# Compute Engine list prices for $region, downloaded by: kli cost --update-prices"
+    echo "# Per vCPU-hour and per GiB-hour, on-demand and Spot. Predefined machine families, and"
+    echo "# \"autopilot\" for Autopilot general-purpose pods."
+    printf 'family\tondemand_vcpu_hour\tondemand_gb_hour\tspot_vcpu_hour\tspot_gb_hour\tcurrency\tsource_url\tretrieved\n'
+    awk -F'\t' -v url="$PRICING_API" -v day="$today" '
+        function fmt(v,    t) { if (v == "") return "n/a"; t = sprintf("%.9f", v); sub(/0+$/, "", t); sub(/\.$/, "", t); return t }
+        # Two SKUs for one cell would make the price ambiguous: drop the cell.
+        { k = $1 SUBSEP $2 SUBSEP $3; if (k in v && v[k] != $4) bad[k] = 1; v[k] = $4; fam[$1] = 1; cur[$1] = $5 }
+        function cell(f, kind, res,    k) { k = f SUBSEP kind SUBSEP res; return (k in bad) ? "n/a" : fmt(v[k]) }
+        END {
+            for (f in fam)
+                printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", f, cell(f, "od", "cpu"), cell(f, "od", "ram"), cell(f, "spot", "cpu"), cell(f, "spot", "ram"), cur[f], url, day
+        }' | LC_ALL=C sort
+}
+
+# pricing_update REGION [ENABLE]: download and store the table. ENABLE=1 lets
+# it offer to enable the API when that is what is missing.
+pricing_update() {
+    local region="$1" enable="${2:-0}" currency="${3:-USD}" project rows file rc n cmd try
+    say() { echo -e "$*" >&2; }
+    if ! has_jq; then say "  ${Y}${ICON_WARN}${NC} Downloading prices needs jq."; return 1; fi
+    if ! command -v curl >/dev/null 2>&1; then say "  ${Y}${ICON_WARN}${NC} Downloading prices needs curl."; return 1; fi
+    if ! kli_gcloud_ready; then
+        say "  ${Y}${ICON_WARN}${NC} Downloading prices needs gcloud with an active account (gcloud auth login)."
+        return 1
+    fi
+    kli_gke_parse_context >/dev/null 2>&1
+    project="$KLI_GKE_PROJECT"
+    rows=$(mktemp) || return 1
+    if [[ ! "$currency" =~ ^[A-Z][A-Z][A-Z]$ ]]; then
+        say "  ${Y}${ICON_WARN}${NC} '$currency' is not a currency code (USD, EUR, GBP, ...)."; rm -f "$rows"; return 2
+    fi
+    say "  ${D}downloading list prices for $region in $currency from the public Cloud Billing catalog…${NC}"
+    pricing_fetch "$region" "$project" "$rows" "$currency"; rc=$?
+
+    if [[ $rc -eq 4 ]]; then
+        cmd="gcloud services enable $PRICING_API_SERVICE --project ${project:-<project>}"
+        say "\n  ${Y}${ICON_WARN}${NC} The Cloud Billing API is not enabled on ${B}${project:-your gcloud project}${NC}."
+        say "  ${D}It only serves the public price list. Enabling it is free, but it changes the project.${NC}"
+        if kli_is_readonly; then
+            say "  ${D}Read-only: kli will not do it. Run it yourself:${NC}\n    $cmd"
+            rm -f "$rows"; return 3
+        fi
+        if [[ "$enable" != "1" || -z "$project" ]]; then
+            say "  ${D}Enable it, then run this again:${NC}\n    $cmd"
+            say "  ${D}Or let kli do it after a confirmation: kli cost --update-prices --enable-api${NC}"
+            rm -f "$rows"; return 4
+        fi
+        say "\n    $cmd\n"
+        kli_confirm "$project" "Enable the Cloud Billing API on $project?" || { rm -f "$rows"; return 1; }
+        gcloud services enable "$PRICING_API_SERVICE" --project "$project" >/dev/null 2>&1 < /dev/null; rc=$?
+        kli_audit "$rc" "$cmd"
+        if [[ $rc -ne 0 ]]; then
+            say "  ${R}${ICON_ERR}${NC} Could not enable it (missing permission on $project?). Ask a project admin to run the command above."
+            rm -f "$rows"; return 1
+        fi
+        say "  ${G}${ICON_OK:-✔}${NC} Enabled. Downloading…"
+        # A freshly enabled API can refuse the first calls for a few seconds.
+        try=0
+        while (( try < 4 )); do
+            try=$((try + 1))
+            pricing_fetch "$region" "$project" "$rows" "$currency"; rc=$?
+            [[ $rc -ne 4 ]] && break
+            sleep "${KLI_PRICING_RETRY_SLEEP:-5}"
+        done
+    fi
+    if [[ $rc -ne 0 ]]; then
+        say "  ${R}${ICON_ERR}${NC} Could not download prices: ${PRICING_ERR:-unknown error}"
+        rm -f "$rows"; return 1
+    fi
+    n=$(cut -f1 "$rows" | sort -u | grep -c .)
+    if [[ "$n" -eq 0 ]]; then
+        say "  ${Y}${ICON_WARN}${NC} The catalog has no machine-family price for region $region: nothing written."
+        rm -f "$rows"; return 1
+    fi
+    file=$(pricing_cache_file "$region")
+    mkdir -p "$(dirname "$file")" && pricing_table "$region" < "$rows" > "$file.tmp" && mv "$file.tmp" "$file"
+    rm -f "$rows"
+    say "  ${G}${ICON_OK:-✔}${NC} $n machine families priced for $region in $currency ${D}→ $file${NC}"
+    [[ -r "$KLI_CONFIG_DIR/pricing/gke-$region.tsv" ]] && \
+        say "  ${D}Note: $KLI_CONFIG_DIR/pricing/gke-$region.tsv exists and wins over the downloaded table.${NC}"
+    return 0
+}
+
+# pricing_meta FILE -> "currency<TAB>sources<TAB>dates" (currency n/a when no price is usable).
+pricing_meta() {
+    [[ -r "${1:-}" ]] || { printf 'n/a\tn/a\tn/a\n'; return 0; }
+    awk -F'\t' '
+        /^[ \t]*(#|$)/ || $1 == "family" || NF < 6 { next }
+        {
+            if (cur == "" && $6 != "n/a" && $6 != "" && ($2 ~ /^[0-9.]+$/ || $4 ~ /^[0-9.]+$/)) cur = $6
+            if ($7 != "" && !($7 in s)) { s[$7] = 1; src = src (src == "" ? "" : ", ") $7 }
+            if ($8 != "" && !($8 in d)) { d[$8] = 1; dates = dates (dates == "" ? "" : ", ") $8 }
+        }
+        END { printf "%s\t%s\t%s\n", (cur == "" ? "n/a" : cur), (src == "" ? "n/a" : src), (dates == "" ? "n/a" : dates) }' "$1"
+}
+
+currency_symbol() {
+    case "$1" in
+        EUR) printf '€' ;;
+        USD) printf '$' ;;
+        GBP) printf '£' ;;
+        n/a|"") printf '?' ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+
+# ASSUMPTION: Autopilot node names start with "gk3-" (Standard uses "gke-").
+# Best effort only; --autopilot forces it.
+detect_autopilot() {
+    [[ -s "${1:-}" ]] || return 1
+    awk '$1 != "NAME" { n++; if ($1 !~ /^gk3-/) bad = 1 } END { exit !(n > 0 && !bad) }' "$1"
+}
+
+# --- COST HISTORY ---
+# One snapshot per day, context and grouping, written when the whole cluster
+# is costed. kli cannot see the past: the trend starts with the first run.
+# Rows: daynumber context scope group cost currency.
+cost_history_file() { printf '%s/cost-history.tsv' "$(kli_state_dir)"; }
+cost_today() { echo $(( ${KLI_NOW:-$(date +%s)} / 86400 )); }
+
+# cost_history_save SCOPE < "group<TAB>cost<TAB>currency"
+cost_history_save() {
+    local scope="$1" file today ctx
+    file=$(cost_history_file); today=$(cost_today); ctx=$(kli_context)
+    mkdir -p "$(dirname "$file")" 2>/dev/null || return 0
+    {
+        [[ -r "$file" ]] && awk -F'\t' -v d="$today" -v c="$ctx" -v s="$scope" \
+            '!($1 == d && $2 == c && $3 == s) && $1 > d - 400' "$file"
+        awk -F'\t' -v d="$today" -v c="$ctx" -v s="$scope" \
+            '$2 ~ /^[0-9]+(\.[0-9]+)?$/ { printf "%s\t%s\t%s\t%s\t%s\t%s\n", d, c, s, $1, $2, $3 }'
+    } > "$file.$$" 2>/dev/null && mv -f "$file.$$" "$file"
+    return 0
+}
+
+# cost_history_ref SCOPE DAYS CURRENCY: "age<TAB>group<TAB>cost" lines of the
+# newest snapshot at least DAYS days old, in the same currency. Nothing when
+# there is none.
+cost_history_ref() {
+    local file
+    file=$(cost_history_file)
+    [[ -r "$file" ]] || return 0
+    awk -F'\t' -v today="$(cost_today)" -v c="$(kli_context)" -v s="$1" -v days="$2" -v cur="$3" '
+        $2 == c && $3 == s && $6 == cur && $1 <= today - days { if ($1 > best) best = $1; g[$1 SUBSEP $4] = $5; seen[$1 SUBSEP $4] = 1 }
+        END {
+            if (best == "") exit
+            for (k in seen) { split(k, a, SUBSEP); if (a[1] == best) printf "%d\t%s\t%s\n", today - best, a[2], g[k] }
+        }' "$file"
+}
+
+# cost_history_first SCOPE: age in days of the oldest snapshot ("" when none).
+cost_history_first() {
+    local file
+    file=$(cost_history_file)
+    [[ -r "$file" ]] || return 0
+    awk -F'\t' -v today="$(cost_today)" -v c="$(kli_context)" -v s="$1" \
+        '$2 == c && $3 == s && (min == "" || $1 < min) { min = $1 } END { if (min != "") print today - min }' "$file"
+}
+
+# Appends the change against the reference to "group ... cost" rows.
+# In: -v col=N (cost column), ref file; rows on stdin. Adds: before, change.
+read -r -d '' AWK_TREND <<'AWK' || true
+BEGIN {
+    FS = OFS = "\t"
+    if (ref != "") while ((getline line < ref) > 0) { split(line, a, "\t"); before[a[2]] = a[3]; has = 1 }
+}
+{
+    b = "n/a"; ch = "n/a"
+    if (has && ($1 in before)) {
+        b = sprintf("%.2f", before[$1])
+        if ($col ~ /^[0-9.]+$/ && before[$1] > 0) ch = sprintf("%+.0f", ($col - before[$1]) * 100 / before[$1])
+        else if ($col ~ /^[0-9.]+$/ && $col + 0 == 0) ch = "+0"
+    } else if (has && $col ~ /^[0-9.]+$/) { ch = "new" }
+    print $0, b, ch
+}
+AWK
+
+if [[ "${KLI_SOURCE_ONLY:-0}" == "1" ]]; then
+    return 0 2>/dev/null || exit 0
+fi
+
+# --- ARGUMENTS ---
+usage() {
+    cat <<EOF
+Usage: kli-waste <waste|cost|rightsize|idle> [options]
+
+  waste       Requests vs actual usage per workload, sorted by absolute waste
+  cost        Estimated monthly cost per workload (--by namespace for totals)
+  rightsize   Suggested requests/limits as YAML for Git (never applied)
+  idle        Unused PVCs, empty LoadBalancers, parked Deployments, orphans
+
+  -n NS            Limit to one namespace
+  --all            Include system namespaces (kube-system, gke-*, ...)
+  --plain          TSV with a header (default when stdout is not a terminal)
+  --samples N      Usage samples (default $(kli_cfg waste_samples))
+  --interval S     Seconds between samples (default $(kli_cfg waste_interval))
+  --from-dir DIR   Offline: read pods.json|pods.tsv, top*.txt, nodes.txt, workloads.txt, idle.json
+  cost:      --region R, --pricing FILE, --family F, --autopilot, --usage
+             --by workload|namespace|label:KEY   (label key default: cost_label in the config)
+             -l, --selector K=V   only pods with this label
+             --trend [--trend-days N]   change against the snapshot kli kept N days ago (default 7)
+             --update-prices [--currency EUR]   download list prices for the region (gcloud + jq)
+             --enable-api      with --update-prices: offer to enable the Cloud Billing API
+  rightsize: --headroom X (default $(kli_cfg headroom)), --patch, --export DIR
+  idle:      --days N (default $(kli_cfg idle_days))
+EOF
+}
+
+SUB="${1:-}"
+case "$SUB" in
+    waste|cost|rightsize|idle) shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+esac
+
+NS=""; MODE=""; ALL=0; FROM_DIR=""; QUERY=""; RESUME=0
+SAMPLES="$(kli_cfg waste_samples)"; INTERVAL="$(kli_cfg waste_interval)"; SAMPLES_SET=0
+HEADROOM="$(kli_cfg headroom)"; REGION="$(kli_cfg pricing_region)"; DAYS="$(kli_cfg idle_days)"
+PRICING=""; FAMILY=""; AUTOPILOT=""; USAGE=0; BY="workload"; EXPORT_DIR=""; UPDATE_PRICES=0; ENABLE_API=0
+PV_NS=""; PV_OBJ=""; LABEL_KEY=""; SELECTOR=""; TREND=0; TREND_DAYS=7; CURRENCY="$(kli_cfg currency)"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -n|--namespace) NS="${2:-}"; shift; shift ;;
+        --plain)     MODE="plain"; shift ;;
+        --list)      MODE="list"; shift ;;
+        --patch)     MODE="patch"; shift ;;
+        --export)    MODE="export"; EXPORT_DIR="${2:-}"; shift; shift ;;
+        --preview)   MODE="preview"; PV_NS="${2:-}"; PV_OBJ="${3:-}"; shift; shift; shift ;;
+        --all)       ALL=1; shift ;;
+        --resume)    RESUME=1; shift ;;
+        --samples)   SAMPLES="${2:-}"; SAMPLES_SET=1; shift; shift ;;
+        --interval)  INTERVAL="${2:-}"; shift; shift ;;
+        --headroom)  HEADROOM="${2:-}"; shift; shift ;;
+        --region)    REGION="${2:-}"; shift; shift ;;
+        --pricing)   PRICING="${2:-}"; shift; shift ;;
+        --family)    FAMILY="${2:-}"; shift; shift ;;
+        --autopilot) AUTOPILOT=1; shift ;;
+        --update-prices) UPDATE_PRICES=1; shift ;;
+        --enable-api) ENABLE_API=1; shift ;;
+        --usage)     USAGE=1; shift ;;
+        --by)        BY="${2:-}"; shift; shift ;;
+        --label)     LABEL_KEY="${2:-}"; shift; shift ;;
+        -l|--selector) SELECTOR="${2:-}"; shift; shift ;;
+        --trend)     TREND=1; shift ;;
+        --trend-days) TREND_DAYS="${2:-}"; shift; shift ;;
+        --currency)  CURRENCY="$(printf '%s' "${2:-}" | tr '[:lower:]' '[:upper:]')"; shift; shift ;;
+        --days)      DAYS="${2:-}"; shift; shift ;;
+        --from-dir)  FROM_DIR="${2:-}"; shift; shift ;;
+        -h|--help)   usage; exit 0 ;;
+        -*)          shift ;;
+        *)           QUERY="$1"; shift ;;
+    esac
+done
+if [[ -z "$MODE" ]]; then
+    if [[ -t 1 ]]; then MODE="tui"; else MODE="plain"; fi
+fi
+[[ "$SAMPLES" =~ ^[0-9]+$ && "$SAMPLES" -ge 1 ]] || SAMPLES=1
+# One sample opens the screen in a second or two. A patch that goes to Git
+# deserves more than one reading unless the caller said otherwise.
+[[ "$SUB" == "rightsize" && "$SAMPLES_SET" == "0" && "$SAMPLES" -lt 3 ]] && SAMPLES=3
+[[ "$INTERVAL" =~ ^[0-9]+(\.[0-9]+)?$ ]] || INTERVAL=5
+[[ "$HEADROOM" =~ ^[0-9]+(\.[0-9]+)?$ ]] || HEADROOM=1.3
+awk -v h="$HEADROOM" 'BEGIN { exit !(h >= 1) }' || HEADROOM=1.3
+[[ "$DAYS" =~ ^[0-9]+$ ]] || DAYS=7
+[[ "$TREND_DAYS" =~ ^[0-9]+$ && "$TREND_DAYS" -ge 1 ]] || TREND_DAYS=7
+case "$BY" in
+    label:*) LABEL_KEY="${BY#label:}"; BY="label" ;;
+    label)   [[ -z "$LABEL_KEY" ]] && LABEL_KEY="$(kli_cfg cost_label)" ;;
+    namespace) ;;
+    *) BY="workload" ;;
+esac
+if [[ "$BY" == "label" ]]; then
+    if [[ -z "$LABEL_KEY" ]]; then
+        echo "kli cost: --by label needs a label key: --by label:team, or cost_label=team in the config." >&2; exit 2
+    fi
+    if [[ ! "$LABEL_KEY" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+        echo "kli cost: '$LABEL_KEY' is not a label key." >&2; exit 2
+    fi
+fi
+if [[ -n "$SELECTOR" && ! "$SELECTOR" =~ ^!?[A-Za-z0-9._/-]+(=[A-Za-z0-9._-]*)?$ ]]; then
+    echo "kli $SUB: '$SELECTOR' is not a label selector (key=value, or !key)." >&2; exit 2
+fi
+# A trend compares totals: workloads come and go too much to be compared.
+[[ "$TREND" == "1" && "$BY" == "workload" ]] && BY="namespace"
+BY_ARG="$BY"; [[ "$BY" == "label" ]] && BY_ARG="label:$LABEL_KEY"
+USER_FROM_DIR="$FROM_DIR"
+
+NS_ARGS=(-A); [[ -n "$NS" ]] && NS_ARGS=(-n "$NS")
+SEL_ARGS=(); [[ -n "$SELECTOR" ]] && SEL_ARGS=(-l "$SELECTOR")
+# What a capture covers: a resumed one must match.
+SCOPE="$NS${SELECTOR:+ -l $SELECTOR}"; [[ "$BY" == "label" ]] && SCOPE="$SCOPE label:$LABEL_KEY"
+
+msg() { echo -e "$*" >&2; }
+
+if [[ "$UPDATE_PRICES" == "1" ]]; then
+    pricing_update "$REGION" "$ENABLE_API" "${CURRENCY:-USD}"
+    exit $?
+fi
+
+# Options forwarded to the --list/--preview children and to the back link.
+PASS=()
+[[ -n "$NS" ]] && PASS+=(-n "$NS")
+[[ "$ALL" == "1" ]] && PASS+=(--all)
+[[ "$USAGE" == "1" ]] && PASS+=(--usage)
+[[ "$AUTOPILOT" == "1" ]] && PASS+=(--autopilot)
+[[ -n "$FAMILY" ]] && PASS+=(--family "$FAMILY")
+[[ -n "$PRICING" ]] && PASS+=(--pricing "$PRICING")
+[[ -n "$SELECTOR" ]] && PASS+=(--selector "$SELECTOR")
+PASS+=(--region "$REGION" --headroom "$HEADROOM" --samples "$SAMPLES" --interval "$INTERVAL" --days "$DAYS" --trend-days "$TREND_DAYS" --by "$BY_ARG")
+
+# --- DATA COLLECTION ---
+# kubectl calls: 1 x get pods + N x top pods (+1 get nodes for cost,
+# +1 get deploy,sts,ds [+1 applications] for rightsize).
+# Returns 2 when metrics-server is unavailable (the capture still holds pods).
+capture() {
+    local dir="$1" i rc=0
+    mkdir -p "$dir" || return 1
+    rm -f "$dir"/top-*.txt "$dir"/pods.tsv "$dir"/pods.txt "$dir"/nodes.txt "$dir"/workloads.txt "$dir"/argoapps.txt "$dir"/labels.txt "$dir"/meta
+
+    top_sample() {
+        if [[ -n "$NS" ]]; then
+            kubectl top pods -n "$NS" "${SEL_ARGS[@]}" --containers --no-headers 2>/dev/null | awk -v ns="$NS" '{ print ns, $0 }'
+            return "${PIPESTATUS[0]}"
+        fi
+        kubectl top pods -A "${SEL_ARGS[@]}" --containers --no-headers 2>/dev/null
+    }
+    top_sample > "$dir/top-1.txt" || { rc=2; rm -f "$dir/top-1.txt"; }
+
+    if waste_has_jq; then
+        kubectl get pods "${NS_ARGS[@]}" "${SEL_ARGS[@]}" -o json 2>/dev/null | jq -r "$JQ_PODS" > "$dir/pods.tsv" 2>/dev/null
+    else
+        kubectl get pods "${NS_ARGS[@]}" "${SEL_ARGS[@]}" --no-headers -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name,OKIND:.metadata.ownerReferences[0].kind,OAPI:.metadata.ownerReferences[0].apiVersion,ONAME:.metadata.ownerReferences[0].name,HASH:.metadata.labels.pod-template-hash,RHASH:.metadata.labels.rollouts-pod-template-hash,NODE:.spec.nodeName,PHASE:.status.phase,CPU:.spec.containers[*].resources.requests.cpu,MEM:.spec.containers[*].resources.requests.memory' \
+            > "$dir/pods.txt" 2>/dev/null
+    fi
+
+    if [[ "$SUB" == "cost" ]]; then
+        kubectl get nodes --no-headers -o custom-columns='NAME:.metadata.name,TYPE:.metadata.labels.node\.kubernetes\.io/instance-type,SPOT:.metadata.labels.cloud\.google\.com/gke-spot,PREEMPT:.metadata.labels.cloud\.google\.com/gke-preemptible,REGION:.metadata.labels.topology\.kubernetes\.io/region' \
+            > "$dir/nodes.txt" 2>/dev/null
+    fi
+    if [[ "$SUB" == "cost" && "$BY" == "label" ]]; then
+        # Dots in a key are path separators for custom-columns.
+        kubectl get pods "${NS_ARGS[@]}" "${SEL_ARGS[@]}" --no-headers \
+            -o custom-columns="NS:.metadata.namespace,NAME:.metadata.name,LABEL:.metadata.labels.${LABEL_KEY//./\\.}" \
+            > "$dir/labels.txt" 2>/dev/null
+    fi
+    if [[ "$SUB" == "rightsize" ]]; then
+        kubectl get deployments.apps,statefulsets.apps,daemonsets.apps "${NS_ARGS[@]}" --no-headers \
+            -o custom-columns='KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name,TRACK:.metadata.annotations.argocd\.argoproj\.io/tracking-id,INST:.metadata.labels.app\.kubernetes\.io/instance' \
+            > "$dir/workloads.txt" 2>/dev/null
+        # Only worth a call when a bare instance label needs disambiguation.
+        if awk '$4 == "<none>" && $5 != "<none>" { f = 1 } END { exit !f }' "$dir/workloads.txt" \
+            && kli_has_crd applications.argoproj.io; then
+            kubectl get applications.argoproj.io -A --no-headers > "$dir/argoapps.txt" 2>/dev/null
+        fi
+    fi
+
+    # A single cost sample is enough: it only feeds the waste column.
+    local n="$SAMPLES"; [[ "$SUB" == "cost" ]] && n=1
+    if [[ $rc -eq 0 ]]; then
+        for (( i = 2; i <= n; i++ )); do
+            sleep "$INTERVAL"
+            top_sample > "$dir/top-$i.txt" || rm -f "$dir/top-$i.txt"
+        done
+    fi
+    printf '%s|%s|%s|%s\n' "$SUB" "$SCOPE" "$(kli_context)" "$rc" > "$dir/meta"
+    return "$rc"
+}
+
+WORK=""
+cleanup() { [[ -n "$WORK" ]] && rm -rf "$WORK"; }
+
+# load_dir DIR: resolves the files of a capture (ours or user-provided).
+D_PODS=""; D_NODES=""; D_WL=""; D_APPS=""; D_LABELS=""; D_SAMPLES=()
+load_dir() {
+    local dir="$1" f
+    D_PODS=""; D_NODES=""; D_WL=""; D_APPS=""; D_LABELS=""; D_SAMPLES=()
+    if [[ -s "$dir/pods.tsv" ]]; then
+        D_PODS="$dir/pods.tsv"
+    elif [[ -s "$dir/pods.json" ]]; then
+        if ! waste_has_jq; then
+            msg "kli waste: reading pods.json requires jq."
+            return 1
+        fi
+        WORK="${WORK:-$(mktemp -d)}"
+        jq -r "$JQ_PODS" "$dir/pods.json" > "$WORK/pods.tsv" 2>/dev/null
+        D_PODS="$WORK/pods.tsv"
+    elif [[ -s "$dir/pods.txt" ]]; then
+        WORK="${WORK:-$(mktemp -d)}"
+        awk "$AWK_LIB$AWK_PODS_TXT" "$dir/pods.txt" > "$WORK/pods.tsv"
+        D_PODS="$WORK/pods.tsv"
+    fi
+    for f in "$dir"/top*.txt; do
+        [[ -s "$f" ]] && D_SAMPLES+=("$f")
+    done
+    [[ -s "$dir/nodes.txt" ]] && D_NODES="$dir/nodes.txt"
+    [[ -s "$dir/labels.txt" ]] && D_LABELS="$dir/labels.txt"
+    [[ -s "$dir/workloads.txt" ]] && D_WL="$dir/workloads.txt"
+    [[ -s "$dir/argoapps.txt" ]] && D_APPS="$dir/argoapps.txt"
+    [[ -n "$D_PODS" ]]
+}
+
+join_rows() {
+    local files=("${D_SAMPLES[@]}")
+    [[ ${#files[@]} -eq 0 ]] && files=(/dev/null)
+    awk -v pods="$D_PODS" -v nsf="$NS" -v all="$ALL" -v sysre="$SYSTEM_NS_RE" "$AWK_LIB$AWK_JOIN" "${files[@]}"
+}
+
+sort_rows() { LC_ALL=C sort -t "$TAB" -k1,1nr -k2,2 -k3,3 -k4,4 | cut -f2-; }
+
+# --- PER-SUBCOMMAND ROWS (TSV, no header) ---
+waste_rows() { join_rows | awk "$AWK_LIB$AWK_WASTE" | sort_rows; }
+
+PRICE_FILE=""; PRICE_CUR="n/a"; PRICE_SRC="n/a"; PRICE_DATE="n/a"; AP=0
+cost_setup() {
+    local meta
+    PRICE_FILE="$PRICING"
+    [[ -z "$PRICE_FILE" ]] && PRICE_FILE=$(pricing_file "$REGION")
+    [[ -r "$PRICE_FILE" ]] || PRICE_FILE=""
+    meta=$(pricing_meta "$PRICE_FILE")
+    IFS="$TAB" read -r PRICE_CUR PRICE_SRC PRICE_DATE <<< "$meta"
+    AP=0
+    if [[ "$AUTOPILOT" == "1" ]] || detect_autopilot "$D_NODES"; then AP=1; fi
+}
+
+# cost_rows BY [WORKLOAD-FILTER]
+cost_rows() {
+    join_rows | awk -v pricing="$PRICE_FILE" -v nodes="$D_NODES" -v labels="$D_LABELS" -v autopilot="$AP" -v family="$FAMILY" \
+        -v usage="$USAGE" -v by="$1" -v want="${2:-}" -v hours="$HOURS_PER_MONTH" "$AWK_LIB$AWK_COST" |
+        if [[ "$1" == "pod" ]]; then cat; else sort_rows; fi
+}
+
+cost_disclaimer() {
+    local mode="standard" basis="requests" regions
+    [[ "$AP" == "1" ]] && mode="autopilot"
+    [[ "$USAGE" == "1" ]] && basis="observed usage"
+    echo "# ESTIMATE ONLY: list price x $basis x $HOURS_PER_MONTH h/month. Excludes discounts (CUD/SUD), cluster fee, storage, network, GPUs."
+    echo "# pricing: ${PRICE_FILE:-none found for region $REGION} | region: $REGION | currency: $PRICE_CUR | mode: $mode"
+    echo "# source: $PRICE_SRC"
+    echo "# retrieved: $PRICE_DATE"
+    [[ "$PRICE_CUR" == "n/a" ]] && echo "# no usable price in this table: amounts show n/a. Download list prices with: kli cost --update-prices"
+    # Only when a currency was asked for: no preference means "whatever the table has".
+    [[ -n "$CURRENCY" && "$PRICE_CUR" != "n/a" && "$PRICE_CUR" != "$CURRENCY" ]] && echo "# prices are in $PRICE_CUR, the configured currency is $CURRENCY: kli cost --update-prices --currency $CURRENCY"
+    [[ "$BY" == "label" ]] && echo "# grouped by pod label: $LABEL_KEY ((none) = pods without it)"
+    [[ -n "$SELECTOR" ]] && echo "# only pods matching: $SELECTOR"
+    if [[ -n "$D_NODES" ]]; then
+        regions=$(awk '$5 != "<none>" && $5 != "" && !($5 in s) { s[$5] = 1; printf "%s%s", (n++ ? "," : ""), $5 }' "$D_NODES")
+        [[ -n "$regions" && "$regions" != "$REGION" ]] && echo "# warning: nodes are in $regions but the pricing table is for $REGION (use --region)."
+    fi
+    return 0
+}
+
+rightsize_rows() {
+    join_rows | awk -v headroom="$HEADROOM" -v wl="$D_WL" -v apps="$D_APPS" "$AWK_LIB$AWK_RIGHTSIZE" |
+        LC_ALL=C sort -t "$TAB" -k1,1nr -k2,2 -k3,3 -k4,4
+}
+
+idle_rows() {
+    local now="${KLI_WASTE_NOW:-$(date +%s)}"
+    local args=(-r -s --arg now "$now" --arg days "$DAYS" --arg all "$ALL" --arg nsf "$NS" --arg sysre "$SYSTEM_NS_RE")
+    if [[ -n "$FROM_DIR" ]]; then
+        [[ -r "$FROM_DIR/idle.json" ]] || return 0
+        jq "${args[@]}" "$JQ_IDLE" "$FROM_DIR/idle.json" 2>/dev/null |
+            awk -F'\t' -v ns="$NS" 'ns == "" || $2 == ns'
+        return 0
+    fi
+    # 2 kubectl calls. Deployments are fetched apart because only they need
+    # managedFields; asking for them on every pod would bloat the payload.
+    {
+        kubectl get persistentvolumeclaims,services,endpointslices.discovery.k8s.io,jobs.batch,cronjobs.batch,statefulsets.apps,daemonsets.apps,configmaps,secrets,serviceaccounts,ingresses.networking.k8s.io,pods \
+            "${NS_ARGS[@]}" -o json 2>/dev/null
+        kubectl get deployments.apps "${NS_ARGS[@]}" -o json --show-managed-fields 2>/dev/null
+    } | jq "${args[@]}" "$JQ_IDLE" 2>/dev/null
+}
+
+# --- OUTPUT ---
+HDR_WASTE="NAMESPACE${TAB}WORKLOAD${TAB}PODS${TAB}CPU_REQ_M${TAB}CPU_USED_M${TAB}CPU_WASTE_M${TAB}MEM_REQ_MI${TAB}MEM_USED_MI${TAB}MEM_WASTE_MI${TAB}WASTE_PCT"
+HDR_COST="NAMESPACE${TAB}WORKLOAD${TAB}PODS${TAB}FAMILY${TAB}SPOT${TAB}CPU_REQ_M${TAB}MEM_REQ_MI${TAB}COST_MONTH${TAB}WASTE_MONTH${TAB}CURRENCY"
+HDR_COST_NS="NAMESPACE${TAB}WORKLOADS${TAB}PODS${TAB}CPU_REQ_M${TAB}MEM_REQ_MI${TAB}COST_MONTH${TAB}WASTE_MONTH${TAB}CURRENCY"
+HDR_COST_LABEL="LABEL_VALUE${TAB}WORKLOADS${TAB}PODS${TAB}CPU_REQ_M${TAB}MEM_REQ_MI${TAB}COST_MONTH${TAB}WASTE_MONTH${TAB}CURRENCY"
+HDR_RIGHTSIZE="NAMESPACE${TAB}WORKLOAD${TAB}CONTAINER${TAB}CPU_REQ${TAB}CPU_SUGGESTED${TAB}MEM_REQ${TAB}MEM_SUGGESTED${TAB}CPU_LIM${TAB}CPU_LIM_SUGGESTED${TAB}MEM_LIM${TAB}MEM_LIM_SUGGESTED${TAB}ARGOCD_APP"
+HDR_IDLE="CATEGORY${TAB}NAMESPACE${TAB}KIND/NAME${TAB}DETAIL"
+
+# The whole cluster, live, on requests: the only totals worth comparing over time.
+cost_history_scope() {
+    [[ "$SUB" == "cost" && "$BY" != "workload" && -z "$NS" && -z "$SELECTOR" && -z "$USER_FROM_DIR" && "$USAGE" != "1" ]] || return 1
+    [[ "$PRICE_CUR" != "n/a" ]] || return 1
+    printf '%s%s' "$BY_ARG" "$([[ "$ALL" == "1" ]] && echo "+all")"
+}
+
+# Rows of a grouped cost view plus COST_BEFORE and CHANGE_PCT, and the snapshot
+# of the day.
+TREND_REF=""
+cost_trend_rows() {
+    local scope rows
+    rows=$(cost_rows "$BY")
+    TREND_REF=""
+    if scope=$(cost_history_scope); then
+        WORK="${WORK:-$(mktemp -d)}"
+        cost_history_ref "$scope" "$TREND_DAYS" "$PRICE_CUR" > "$WORK/trend-ref"
+        if [[ -s "$WORK/trend-ref" ]]; then
+            TREND_REF="$WORK/trend-ref"
+        fi
+        printf '%s\n' "$rows" | cut -f1,6,8 | cost_history_save "$scope"
+    fi
+    [[ -n "$rows" ]] && printf '%s\n' "$rows" | awk -v ref="$TREND_REF" -v col=6 "$AWK_TREND"
+}
+
+cost_trend_note() {
+    local scope first age
+    if ! scope=$(cost_history_scope); then
+        echo "# trend: only for the whole cluster, live, on requests (no -n, -l, --usage or --from-dir) and with prices"
+    elif age=$(cost_history_ref "$scope" "$TREND_DAYS" "$PRICE_CUR" | head -n 1 | cut -f1) && [[ -n "$age" ]]; then
+        echo "# trend: compared with the snapshot kli kept $age day(s) ago"
+    else
+        first=$(cost_history_first "$scope")
+        echo "# trend: no snapshot at least $TREND_DAYS day(s) old yet (oldest: ${first:-0} day(s)). kli keeps one per day when kli cost runs on the whole cluster."
+    fi
+}
+
+plain_rows() {
+    case "$SUB" in
+        waste) waste_rows ;;
+        cost)
+            if [[ "$TREND" == "1" ]]; then
+                cost_trend_rows > "${WORK:=$(mktemp -d)}/trend-rows"
+                cost_trend_note
+                printf 'GROUP\tCOST_MONTH\tCOST_BEFORE\tCHANGE_PCT\tCURRENCY\n'
+                awk -F'\t' -v ref="$TREND_REF" '
+                    BEGIN { if (ref != "") while ((getline line < ref) > 0) { split(line, a, "\t"); before += a[3]; has = 1 } }
+                    { printf "%s\t%s\t%s\t%s\t%s\n", $1, $6, $9, $10, $8; cur = $8; if ($6 ~ /^[0-9.]+$/) now += $6; else partial = 1 }
+                    END {
+                        if (NR == 0) exit
+                        # A total with an unpriced group in it would look like a real number.
+                        ch = (has && before > 0 && !partial) ? sprintf("%+.0f", (now - before) * 100 / before) : "n/a"
+                        printf "TOTAL\t%s\t%s\t%s\t%s\n", (partial ? "n/a" : sprintf("%.2f", now)), (has ? sprintf("%.2f", before) : "n/a"), ch, cur
+                    }' "$WORK/trend-rows"
+            else
+                cost_rows "$BY"
+                # Keep the daily snapshot even when nobody asks for the trend.
+                [[ "$BY" != "workload" ]] && cost_trend_rows >/dev/null
+            fi ;;
+        rightsize) rightsize_rows | cut -f2-13 ;;
+        idle) idle_rows ;;
+    esac
+}
+
+plain_header() {
+    case "$SUB" in
+        waste) echo "$HDR_WASTE" ;;
+        cost)
+            cost_disclaimer
+            if [[ "$TREND" == "1" ]]; then :
+            elif [[ "$BY" == "namespace" ]]; then echo "$HDR_COST_NS"
+            elif [[ "$BY" == "label" ]]; then echo "$HDR_COST_LABEL"
+            else echo "$HDR_COST"; fi ;;
+        rightsize) echo "$HDR_RIGHTSIZE" ;;
+        idle) echo "$HDR_IDLE" ;;
+    esac
+}
+
+# fzf rows: first two fields are always namespace and kind/name ({1} {2}).
+tui_rows() {
+    case "$SUB" in
+        waste)
+            waste_rows | awk -F'\t' -v r="$R" -v y="$Y" -v d="$D" -v nc="$NC" '{
+                c = $10 >= 50 ? r : ($10 >= 20 ? y : d)
+                printf "  %-22s %-42s %4s  %7sm %7sm %s%7sm%s  %7sMi %7sMi %s%7sMi%s  %s%3s%%%s\n", \
+                    $1, $2, $3, $4, $5, c, $6, nc, $7, $8, c, $9, nc, c, $10, nc }' ;;
+        cost)
+            # Amounts are padded before coloring, and the currency lives in the header:
+            # awk pads by bytes, so a multi-byte symbol in a cell would shift the column.
+            if [[ "$BY" != "workload" ]]; then
+                cost_trend_rows | awk -F'\t' -v d="$D" -v r="$R" -v g="$G" -v nc="$NC" '
+                    function cell(v) { return v == "n/a" ? d sprintf("%13s", v) nc : sprintf("%13s", v) }
+                    function trend(v,    t) {
+                        if (v == "n/a") return d sprintf("%7s", "-") nc
+                        if (v == "new") return sprintf("%7s", "new")
+                        t = sprintf("%6s%%", v)
+                        return (v + 0 >= 10) ? r t nc : ((v + 0 <= -10) ? g t nc : t)
+                    }
+                    { printf "  %-22s %-42s %4s  %7sm %7sMi  %s  %s  %s\n", $1, $2 " workload(s)", $3, $4, $5, cell($6), cell($7), trend($10) }'
+            else
+                cost_rows workload | awk -F'\t' -v d="$D" -v nc="$NC" '
+                    function cell(v) { return v == "n/a" ? d sprintf("%13s", v) nc : sprintf("%13s", v) }
+                    { printf "  %-22s %-42s %4s  %-10s %-5s %7sm %7sMi  %s  %s\n", $1, $2, $3, $4, $5, $6, $7, cell($8), cell($9) }'
+            fi ;;
+        rightsize)
+            rightsize_rows | awk -F'\t' -v g="$G" -v y="$Y" -v d="$D" -v nc="$NC" '{
+                printf "  %-22s %-42s %-20s  %7s %s›%s %s%-7s%s  %8s %s›%s %s%-8s%s  %s\n", $2, $3, $4, \
+                    $5, d, nc, ($5 == $6 ? d : g), $6, nc, $7, d, nc, ($7 == $8 ? d : g), $8, nc, \
+                    ($13 == "-" ? "" : y "ArgoCD: " $13 nc) }' ;;
+        idle)
+            idle_rows | awk -F'\t' -v y="$Y" -v d="$D" -v nc="$NC" '{
+                printf "  %-22s %-42s %s%-20s%s %s%s%s\n", $2, $3, y, $1, nc, d, $4, nc }' ;;
+    esac
+}
+
+tui_header() {
+    case "$SUB" in
+        waste) printf "  %-22s %-42s %4s  %8s %8s %8s  %9s %9s %9s  %s\n" NAMESPACE WORKLOAD PODS CPU-REQ CPU-USED CPU-WASTE MEM-REQ MEM-USED MEM-WASTE WASTE ;;
+        cost)
+            cost_disclaimer | sed -E 's/^# /  /'
+            # "@" holds the place of the currency symbol so padding stays byte-exact.
+            if [[ "$BY" != "workload" ]]; then
+                printf "  %-22s %-42s %4s  %8s %9s  %13s  %13s  %7s\n" "$([[ "$BY" == "label" ]] && printf '%s' "$LABEL_KEY" | tr '[:lower:]' '[:upper:]' | cut -c1-22 || echo NAMESPACE)" \
+                    WORKLOADS PODS CPU-REQ MEM-REQ "COST @/MONTH" "WASTE @/MONTH" "VS ${TREND_DAYS}D"
+            else
+                printf "  %-22s %-42s %4s  %-10s %-5s %8s %9s  %13s  %13s\n" NAMESPACE WORKLOAD PODS FAMILY SPOT CPU-REQ MEM-REQ "COST @/MONTH" "WASTE @/MONTH"
+            fi | sed "s|@|$(currency_symbol "$PRICE_CUR")|g" ;;
+        rightsize) printf "  %-22s %-42s %-20s  %-17s  %-19s  %s\n" NAMESPACE WORKLOAD CONTAINER "CPU REQUEST" "MEMORY REQUEST" "" ;;
+        idle) printf "  %-22s %-42s %-20s %s\n" NAMESPACE KIND/NAME CATEGORY DETAIL ;;
+    esac
+}
+
+# kind (lowercase) -> resource name understood by the action menu.
+resource_of() {
+    case "$1" in
+        pod) echo pods ;; deployment) echo deployments ;; statefulset) echo statefulsets ;;
+        daemonset) echo daemonsets ;; replicaset) echo replicasets ;; job) echo jobs ;;
+        service) echo services ;; pvc) echo persistentvolumeclaims ;; configmap) echo configmaps ;;
+        secret) echo secrets ;; rollout) echo rollouts.argoproj.io ;;
+        *) echo "${1}s" ;;
+    esac
+}
+
+preview() {
+    local ns="$PV_NS" obj="$PV_OBJ" rows
+    printf "${B}%s${NC}  ${D}ns: %s${NC}\n\n" "$obj" "$ns"
+    case "$SUB" in
+        waste)
+            printf "  ${D}%-52s %10s %10s %10s %10s${NC}\n" POD CPU-REQ CPU-USED MEM-REQ MEM-USED
+            join_rows | awk -F'\t' -v ns="$ns" -v o="$obj" "$AWK_LIB"'
+                $1 == ns && tolower($2) "/" $4 == o {
+                    if (!($5 in s)) { s[$5] = 1; ord[++n] = $5; uc[$5] = $14; um[$5] = $15 }
+                    rc[$5] += $8; rm[$5] += $9 }
+                END { for (i = 1; i <= n; i++) { p = ord[i]
+                    printf "  %-52s %9dm %10s %8dMi %10s\n", p, rnd(rc[p]), (uc[p] < 0 ? "no data" : rnd(uc[p]) "m"), rnd(rm[p]), (um[p] < 0 ? "no data" : rnd(um[p]) "Mi") } }'
+            printf "\n  ${D}Usage = max over the samples (p95 from 20 samples). enter: actions • run 'kli rightsize' for a patch.${NC}\n" ;;
+        cost)
+            if [[ "$obj" == *" workload(s)" || "$obj" != */* ]]; then
+                printf "  ${D}enter: workloads of this namespace${NC}\n\n"
+                cost_disclaimer | sed -E 's/^# /  /'
+                return 0
+            fi
+            # Pod and node names are long: the node goes on the detail line.
+            printf "  ${D}%-56s %-7s %-4s %8s %9s %11s %12s${NC}\n" POD FAMILY SPOT CPU-REQ MEM-REQ COST/MONTH WASTE/MONTH
+            cost_rows pod "$ns$TAB$obj" | awk -F'\t' -v cur="$PRICE_CUR" -v d="$D" -v nc="$NC" '{
+                printf "  %-56s %-7s %-4s %7sm %7sMi %11s %12s\n    %son %s · unit price (%s): %s /vCPU-hour, %s /GB-hour%s\n", $1, $3, $4, $5, $6, $9, $10, d, $2, cur, $7, $8, nc }'
+            echo
+            cost_disclaimer | sed -E 's/^# /  /' ;;
+        rightsize)
+            rows=$(rightsize_rows | awk -F'\t' -v ns="$ns" -v o="$obj" '$2 == ns && $3 == o')
+            if [[ -z "$rows" ]]; then
+                echo "  Nothing to lower for this workload."
+                return 0
+            fi
+            if [[ "$(printf '%s\n' "$rows" | head -n 1 | cut -f13)" != "-" ]]; then
+                printf "  ${Y}${ICON_WARN} ArgoCD-managed: a live change would be reverted. Commit this in the GitOps repo.${NC}\n\n"
+            fi
+            printf '%s\n' "$rows" | awk -v dir="" -v headroom="$HEADROOM" "$AWK_PATCH" ;;
+        idle)
+            # describe never prints Secret values, unlike -o yaml.
+            kubectl describe "$(resource_of "${obj%%/*}")" "${obj#*/}" -n "$ns" 2>/dev/null | head -n 60
+            ;;
+    esac
+}
+
+no_metrics_msg() {
+    echo "Metrics Server not available: $SUB needs live usage (kubectl top). Install metrics-server, then retry."
+}
+
+# --- NON-INTERACTIVE MODES ---
+needs_metrics() { [[ "$SUB" == "waste" || "$SUB" == "rightsize" ]]; }
+
+# prepare: fills D_* from --from-dir or a fresh capture. Returns 2 = no metrics, 1 = no data.
+prepare() {
+    local dir="$1" rc=0
+    if [[ -z "$FROM_DIR" ]]; then
+        capture "$dir"; rc=$?
+        [[ $rc -eq 1 ]] && return 1
+        FROM_DIR="$dir"
+        # No metrics is the more useful message, even when no pod was listed.
+        if [[ $rc -eq 2 ]] && needs_metrics; then return 2; fi
+    fi
+    load_dir "$FROM_DIR" || return 1
+    if needs_metrics && [[ ${#D_SAMPLES[@]} -eq 0 ]]; then return 2; fi
+    [[ "$SUB" == "cost" ]] && cost_setup
+    return 0
+}
+
+trap cleanup EXIT
+
+if [[ "$SUB" == "idle" ]]; then
+    if ! waste_has_jq; then
+        msg "kli idle: requires jq (cross-referencing pods, workloads and config objects)."
+        exit 0
+    fi
+    case "$MODE" in
+        plain) plain_header; idle_rows; exit 0 ;;
+        list) tui_rows; exit 0 ;;
+        preview) preview; exit 0 ;;
+    esac
+elif [[ "$MODE" != "tui" ]]; then
+    if [[ "$SUB" == "rightsize" ]] && ! waste_has_jq && [[ -z "$FROM_DIR" || ! -s "$FROM_DIR/pods.tsv" ]]; then
+        msg "kli rightsize: requires jq (per-container requests and limits)."
+        exit 0
+    fi
+    if [[ -z "$FROM_DIR" ]]; then
+        WORK=$(mktemp -d)
+        prepare "$WORK/capture"; prc=$?
+    else
+        prepare ""; prc=$?
+    fi
+    if [[ $prc -eq 2 ]]; then msg "$(no_metrics_msg)"; exit 0; fi
+    if [[ $prc -ne 0 ]]; then msg "kli $SUB: no pod data (cluster unreachable, missing permission or empty capture)."; exit 0; fi
+    case "$MODE" in
+        plain) plain_header; plain_rows ;;
+        list) tui_rows ;;
+        preview) preview ;;
+        patch)
+            [[ "$SUB" == "rightsize" ]] || { msg "kli-waste: --patch only applies to rightsize."; exit 2; }
+            rightsize_rows | awk -v dir="" -v headroom="$HEADROOM" "$AWK_PATCH" ;;
+        export)
+            [[ "$SUB" == "rightsize" ]] || { msg "kli-waste: --export only applies to rightsize."; exit 2; }
+            [[ -n "$EXPORT_DIR" ]] || { msg "kli-waste: --export needs a directory."; exit 2; }
+            mkdir -p "$EXPORT_DIR" || exit 1
+            rightsize_rows | awk -v dir="$EXPORT_DIR" -v headroom="$HEADROOM" "$AWK_PATCH" ;;
+    esac
+    exit 0
+fi
+
+# --- INTERACTIVE ---
+SELF="bash $SCRIPT_DIR/kli-waste $SUB"
+PASS_STR=$(kli_cmdline "${PASS[@]}")
+kli_clear; draw_logo "$VERSION"; draw_status_bar "$SUB"
+
+bail() {
+    echo -e "\n  ${Y}${ICON_WARN}${NC} $1"
+    [[ -t 0 ]] && kli_pause
+    exit 0
+}
+
+case "$SUB" in
+    waste)     TITLE="WASTE — REQUESTS vs USAGE (sorted by absolute waste)" ;;
+    cost)      TITLE="COST — MONTHLY ESTIMATE" ;;
+    rightsize) TITLE="RIGHT-SIZING — PATCHES FOR GIT (nothing is applied)" ;;
+    idle)      TITLE="IDLE RESOURCES (scaled to 0 for >= ${DAYS}d)" ;;
+esac
+[[ -n "$NS" ]] && TITLE="$TITLE · ns: $NS"
+[[ -n "$SELECTOR" ]] && TITLE="$TITLE · $SELECTOR"
+[[ "$SUB" == "cost" && "$BY" == "label" ]] && TITLE="$TITLE · by label $LABEL_KEY"
+
+if [[ "$SUB" == "idle" ]]; then
+    LIST=$(tui_rows)
+    [[ -z "$LIST" ]] && bail "No idle resources found."
+    DIR_STR=""
+    [[ -n "$FROM_DIR" ]] && DIR_STR="--from-dir $(kli_cmdline "$FROM_DIR")"
+    PV_WIN="down:14:border-top"
+    KEYS="enter: actions • ctrl+r: refresh"
+else
+    if [[ "$SUB" == "rightsize" ]] && ! waste_has_jq; then
+        bail "Right-sizing requires jq (per-container requests and limits)."
+    fi
+    USER_DIR="$FROM_DIR"
+    CAP="$(kli_state_dir)/waste-capture-$SUB"
+    if [[ -z "$FROM_DIR" ]]; then
+        # Coming back from the action menu: reuse a recent capture instead of
+        # making the user wait for a new sampling window.
+        fresh=0
+        if [[ "$RESUME" == "1" && -r "$CAP/meta" ]]; then
+            age=$(( $(date +%s) - $(kli_mtime "$CAP/meta") ))
+            [[ "$(cut -d'|' -f1-3 "$CAP/meta")" == "$SUB|$SCOPE|$(kli_context)" && $age -lt 600 ]] && fresh=1
+        fi
+        if [[ $fresh -eq 0 ]]; then
+            echo -e "\n  ${D}Sampling usage: $SAMPLES sample(s), ${INTERVAL}s apart...${NC}"
+            capture "$CAP"
+        fi
+        FROM_DIR="$CAP"
+    fi
+    prepare ""; prc=$?
+    [[ $prc -eq 2 ]] && bail "$(no_metrics_msg)"
+    [[ $prc -ne 0 ]] && bail "No pod data (cluster unreachable or missing permission)."
+    LIST=$(tui_rows)
+    case "$SUB" in
+        waste) [[ -z "$LIST" ]] && bail "No running pods with metrics." ;;
+        cost) [[ -z "$LIST" ]] && bail "No running pods." ;;
+        rightsize) [[ -z "$LIST" ]] && bail "Nothing to lower: no request is above usage x $HEADROOM." ;;
+    esac
+    DIR_STR="--from-dir $(kli_cmdline "$FROM_DIR")"
+    PV_WIN="down:12:border-top"
+    [[ "$SUB" == "rightsize" ]] && PV_WIN="down:60%:border-top"
+    KEYS="enter: actions"
+    [[ "$SUB" == "cost" ]] && KEYS="enter: actions/drill • tab: namespace/workload • ctrl+p: update prices"
+    [[ "$SUB" == "cost" && "$BY" == "label" ]] && KEYS="enter: workloads of this value • tab: by namespace • ctrl+p: update prices"
+fi
+
+HEADER=$(tui_header)
+# The fzf wrapper adds the prod / read-only tag itself.
+FOOTER=" esc: return • ctrl+c: quit • $KEYS "
+
+FZF_ARGS=(
+    "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}"
+    --header-label=" $TITLE "
+    --input-label=" Search "
+    --header="$HEADER"
+    --border-label="$FOOTER"
+    --query "$QUERY"
+    --preview-window="$PV_WIN"
+    --preview "$SELF --preview {1} {2} $PASS_STR $DIR_STR"
+)
+[[ "$SUB" == "idle" ]] && FZF_ARGS+=(--bind "ctrl-r:reload($SELF --list $PASS_STR $DIR_STR)")
+if [[ "$SUB" == "cost" ]]; then
+    # Not become(): fzf runs inside $(...), so the next screen would see a pipe.
+    FZF_ARGS+=(--bind "tab:print(@toggle)+accept")
+    FZF_ARGS+=(--bind "ctrl-p:print(@prices)+accept")
+fi
+
+# shellcheck disable=SC2086
+SEL=$(printf '%s\n' "$LIST" | fzf "${FZF_ARGS[@]}" $FZF_COLOR_OPTS)
+[[ -z "$SEL" ]] && exit 0
+
+if [[ "$SEL" == "@prices"* ]]; then
+    DRILL=(); [[ -n "$USER_DIR" ]] && DRILL=(--from-dir "$USER_DIR")
+    kli_clear
+    echo -e "\n  ${B}Update list prices${NC}\n"
+    pricing_update "$REGION" 1 "${CURRENCY:-USD}"
+    kli_pause
+    cleanup
+    exec "$SCRIPT_DIR/kli-waste" cost "${PASS[@]}" "${DRILL[@]}"
+fi
+
+if [[ "$SEL" == "@toggle"* ]]; then
+    OTHER="namespace"; [[ "$BY" == "namespace" ]] && OTHER="workload"
+    DRILL=(); [[ -n "$USER_DIR" ]] && DRILL=(--from-dir "$USER_DIR")
+    cleanup
+    exec "$SCRIPT_DIR/kli-waste" cost "${PASS[@]}" --by "$OTHER" --resume "${DRILL[@]}"
+fi
+
+SEL_NS=$(printf '%s' "$SEL" | awk '{print $1}')
+SEL_OBJ=$(printf '%s' "$SEL" | awk '{print $2}')
+BACK="kli-waste:$SUB:--resume"
+for a in "${PASS[@]}"; do BACK="$BACK:$a"; done
+[[ "$SUB" != "idle" && -n "$USER_DIR" ]] && BACK="$BACK:--from-dir:$USER_DIR"
+[[ "$SUB" == "idle" && -n "$FROM_DIR" ]] && BACK="$BACK:--from-dir:$FROM_DIR"
+
+cleanup
+if [[ "$SUB" == "cost" && "$BY" == "namespace" ]]; then
+    DRILL=()
+    [[ -n "$USER_DIR" ]] && DRILL=(--from-dir "$USER_DIR")
+    exec "$SCRIPT_DIR/kli-waste" cost "${PASS[@]}" -n "$SEL_NS" --by workload "${DRILL[@]}"
+fi
+if [[ "$SUB" == "cost" && "$BY" == "label" ]]; then
+    # The first column is the label value: its workloads, through a selector.
+    # An offline capture cannot be filtered again: stay on the totals.
+    [[ -n "$USER_DIR" ]] && exec "$SCRIPT_DIR/kli-waste" cost "${PASS[@]}" --from-dir "$USER_DIR"
+    if [[ "$SEL_NS" == "(none)" ]]; then DRILL_SEL="!$LABEL_KEY"; else DRILL_SEL="$LABEL_KEY=$SEL_NS"; fi
+    exec "$SCRIPT_DIR/kli-waste" cost "${PASS[@]}" --selector "$DRILL_SEL" --by workload
+fi
+echo -e "\n${G}${ICON_ARROW}${NC} ${B}$SEL_OBJ${NC}  ${D}·${NC}  ${CY}$SEL_NS${NC}"
+exec "$SCRIPT_DIR/kli" -n "$SEL_NS" --resource "$(resource_of "${SEL_OBJ%%/*}")" --instance "${SEL_OBJ#*/}" --back "$BACK"

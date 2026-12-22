@@ -1,0 +1,161 @@
+# Gateway API objects for `kli gke gateway`. No controller runs on kind:
+# status is written by tests/fixtures/gke-status.sh.
+#   web-route    -> web-svc     healthy path (ready endpoints, NEG)
+#   dead-route   -> dead-svc    selector matches nothing: no ready endpoints
+#   noneg-route  -> noneg-svc   endpoints but no NEG annotation
+#   broken-route -> missing-svc backendRef does not resolve
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gke-gateway
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: kli-test-gke-l7
+spec:
+  controllerName: networking.gke.io/gateway
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: web-gw
+  namespace: gke-gateway
+spec:
+  gatewayClassName: kli-test-gke-l7
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: stuck-gw
+  namespace: gke-gateway
+spec:
+  gatewayClassName: kli-test-gke-l7
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: gke-gateway
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: web
+          image: busybox:1.36
+          command: ["sh", "-c", "mkdir -p /www && echo ok > /www/healthz && exec httpd -f -p 8080 -h /www"]
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: web-svc
+  namespace: gke-gateway
+  annotations:
+    cloud.google.com/neg-status: '{"network_endpoint_groups":{"80":"k8s1-1a2b3c4d-gke-gateway-web-svc-80-5e6f7a8b"},"zones":["europe-west4-a","europe-west4-b"]}'
+spec:
+  selector:
+    app: web
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dead-svc
+  namespace: gke-gateway
+  annotations:
+    cloud.google.com/neg-status: '{"network_endpoint_groups":{"80":"k8s1-1a2b3c4d-gke-gateway-dead-svc-80-9c8d7e6f"},"zones":["europe-west4-a"]}'
+spec:
+  selector:
+    app: nothing-matches
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: noneg-svc
+  namespace: gke-gateway
+spec:
+  selector:
+    app: web
+  ports:
+    - port: 80
+      targetPort: 8080
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: web-route
+  namespace: gke-gateway
+spec:
+  parentRefs:
+    - name: web-gw
+  rules:
+    - backendRefs:
+        - name: web-svc
+          port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: dead-route
+  namespace: gke-gateway
+spec:
+  parentRefs:
+    - name: web-gw
+  rules:
+    - backendRefs:
+        - name: dead-svc
+          port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: noneg-route
+  namespace: gke-gateway
+spec:
+  parentRefs:
+    - name: web-gw
+  rules:
+    - backendRefs:
+        - name: noneg-svc
+          port: 80
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: broken-route
+  namespace: gke-gateway
+spec:
+  parentRefs:
+    - name: web-gw
+  rules:
+    - backendRefs:
+        - name: missing-svc
+          port: 80

@@ -1,0 +1,6 @@
+title=CrashLoopBackOff: el contenedor arranca, termina y se reinicia con una espera creciente
+summary=El contenedor {container} termina una y otra vez. Kubernetes lo reinicia con un back-off de hasta 5 minutos; el motivo está en los logs de la ejecución anterior.
+cause=La aplicación termina al arrancar (configuración incorrecta, falta una variable de entorno, dependencia inaccesible): lee los logs anteriores
+cause=Comando o args incorrectos en el spec del pod, por lo que el proceso termina de inmediato
+cause=Una liveness probe mata un contenedor que tarda demasiado en arrancar (busca eventos "Killing")
+cause=El proceso muere por falta de memoria (código de salida 137): consulta la regla OOMKilled

@@ -1,0 +1,5 @@
+title=فشل الـ Job: DeadlineExceeded (استمر أطول من activeDeadlineSeconds)
+summary=أوقف الـ Job {job} لأنه كان لا يزال يعمل بعد spec.activeDeadlineSeconds.
+cause=المهمة أبطأ من المتوقع (بيانات أكثر، تبعية بطيئة، CPU مقيد)
+cause=قيمة activeDeadlineSeconds قصيرة جدا لتشغيل عادي
+cause=لم يبدأ الـ Pod في الوقت المناسب (غير قابل للجدولة أو مشكلة في سحب الصورة)

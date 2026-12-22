@@ -1,0 +1,5 @@
+title=ImagePullBackOff: رفض السجل (registry) بيانات الاعتماد
+summary=رفض السجل سحب {image}: بيانات اعتماد مفقودة أو خاطئة.
+cause=لا توجد imagePullSecrets على الـ Pod أو على الـ ServiceAccount {sa} الخاص به (تجيب السجلات أيضا بـ "access denied" عن مستودع غير موجود: تحقق من مسار الصورة)
+cause=سر السحب (pull secret) موجود لكنه يحمل بيانات اعتماد منتهية أو خاطئة، أو يستهدف مضيف سجل آخر
+cause=سر السحب موجود في namespace آخر (الـ Secrets مقيدة بـ namespace)

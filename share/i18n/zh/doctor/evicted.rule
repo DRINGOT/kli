@@ -1,0 +1,5 @@
+title=Evicted：节点资源不足，kubelet 移除了该 Pod
+summary=节点面临内存、磁盘或 PID 压力，kubelet 驱逐了此 Pod。被驱逐的 Pod 不会原地重启；由其控制器创建新的 Pod。
+cause=Pod 使用的内存或临时存储超过了其请求量，而所在节点面临资源压力
+cause=Pod 超出了其 ephemeral-storage 限制（日志、emptyDir、可写层）
+cause=相对于调度到其上的工作负载，节点太小或已超额分配

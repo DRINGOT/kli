@@ -1,0 +1,19 @@
+{
+  "_note": "handwritten",
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "type": "Warning",
+      "reason": "Unhealthy",
+      "count": 12,
+      "message": "Liveness probe failed: Get \"http://10.244.1.12:8080/healthz\": context deadline exceeded (Client.Timeout exceeded while awaiting headers)"
+    },
+    {
+      "type": "Normal",
+      "reason": "Killing",
+      "count": 4,
+      "message": "Container app failed liveness probe, will be restarted"
+    }
+  ]
+}

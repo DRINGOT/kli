@@ -1,0 +1,8 @@
+Namespace (ns) · v1
+
+1つのクラスター内の名前付きのスコープ: 名前はnamespaceごとに一意で、
+RBAC、クォータ、ネットワークポリシーは通常namespace単位で
+適用されます。NodeとPersistentVolumeはnamespaceに属しません。
+
+確認: kubectl -n <namespace>。削除すると中のものがすべて削除されます。
+Docs: https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/

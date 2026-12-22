@@ -1,0 +1,14 @@
+id=unschedulable-taint
+title=Unschedulable: the nodes have taints this pod does not tolerate
+priority=50
+match_kind=pod
+match_condition=^PodScheduled=False:Unschedulable
+match_message=untolerated taint|had taints? .*that the pod didn't tolerate
+summary=Nodes are reserved by taints and the pod has no matching toleration. Control-plane nodes always count here, so read the other reasons of the scheduler message first.
+cause=The pod is missing a toleration for a dedicated node pool (spot, GPU, team taint)
+cause=Nodes are cordoned or NotReady (node.kubernetes.io/unschedulable, not-ready, unreachable)
+cause=Only tainted nodes are left because the untainted ones are full
+command=kubectl get nodes -o custom-columns=NAME:.metadata.name,TAINTS:.spec.taints
+command=kubectl get pod {pod} -n {ns} -o jsonpath='{.spec.tolerations}'
+command=kubectl describe pod {pod} -n {ns}
+learn_more=https://kubernetes.io/docs/concepts/scheduling-eviction/taint-and-toleration/

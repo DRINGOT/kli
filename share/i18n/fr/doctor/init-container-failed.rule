@@ -1,0 +1,5 @@
+title=Init container en échec : le pod n'atteint jamais ses conteneurs principaux
+summary=L'init container {container} s'arrête en erreur. Les conteneurs principaux restent en PodInitializing tant que tous les init containers n'ont pas réussi.
+cause=La tâche d'init échoue elle-même (migration, attente d'une dépendance, téléchargement) : lisez ses logs
+cause=Mauvaise commande ou mauvais args pour l'init container
+cause=Une dépendance attendue par l'init container est injoignable

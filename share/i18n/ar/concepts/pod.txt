@@ -1,0 +1,9 @@
+Pod (po) · v1
+
+أصغر وحدة يشغلها Kubernetes: حاوية واحدة أو أكثر تتشارك
+عنوان شبكة ووحدات تخزين، وتجدول معا على عقدة واحدة.
+الـ Pods قابلة للاستبدال. متحكم (Deployment، StatefulSet، Job...)
+ينشئها ويستبدلها عادة؛ ونادرا ما تنشئ واحدا يدويا.
+
+راقب: STATUS، RESTARTS، ثم describe + logs عندما لا يكون Running.
+Docs: https://kubernetes.io/docs/concepts/workloads/pods/

@@ -1,0 +1,8 @@
+Service (svc) · v1 (خدمة)
+
+اسم ثابت و IP افتراضي أمام مجموعة متغيرة من الـ Pods،
+يختارها label selector. الأنواع: ClusterIP (داخل الكتلة)،
+NodePort، LoadBalancer (خارجي)، ExternalName (اسم مستعار DNS).
+
+راقب: يجب أن يطابق الـ selector تسميات الـ Pods، وإلا فلا توجد endpoints.
+Docs: https://kubernetes.io/docs/concepts/services-networking/service/

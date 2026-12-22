@@ -1,0 +1,26 @@
+2026-12-01T09:00:00Z	gke_acme-prod_europe-west4_payments	crashloop	0	kubectl logs crasher-7d9f-abcde -n crashloop --previous
+2026-12-01T09:00:10Z	gke_acme-prod_europe-west4_payments	crashloop	0	kubectl logs crasher-7d9f-zzzzz -n crashloop --previous
+2026-12-01T09:01:00Z	gke_acme-prod_europe-west4_payments	hpa	0	kubectl scale deployments web --replicas=3 -n hpa
+2026-12-01T09:02:00Z	gke_acme-prod_europe-west4_payments	billing	0	kubectl get pods -n billing
+2026-12-01T09:02:10Z	gke_acme-prod_europe-west4_payments	checkout	0	kubectl get po -n checkout
+2026-12-01T09:02:20Z	gke_acme-prod_europe-west4_payments	checkout	0	kubectl get pod -n checkout
+2026-12-01T09:03:00Z	gke_acme-prod_europe-west4_payments	billing	0	kubectl get deployments invoice-api -n billing -o yaml
+2026-12-01T09:04:00Z	gke_acme-prod_europe-west4_payments	billing	1	kubectl describe pods invoice-api-5c7d8-x2x4q -n billing
+2026-12-01T09:05:00Z	gke_acme-prod_europe-west4_payments	billing	0	kubectl rollout restart deployments/invoice-api -n billing
+2026-12-01T09:06:00Z	gke_acme-prod_europe-west4_payments	billing	0	kubectl exec -it invoice-api-5c7d8-x2x4q -n billing -c sidecar-proxy -- sh
+2026-12-01T09:07:00Z	gke_acme-prod_europe-west4_payments	billing	0	kubectl exec invoice-api-5c7d8-x2x4q -n billing -- sh -c 'curl -H token=hunter2 http://vault.internal'
+2026-12-01T09:08:00Z	gke_acme-prod_europe-west4_payments	billing	0	kubectl port-forward svc/invoice-api 8080:80 -n billing
+2026-12-01T09:09:00Z	gke_acme-prod_europe-west4_payments	billing	0	kubectl patch deployments invoice-api -n billing --type=merge -p '{"spec":{"replicas":5}}'
+2026-12-01T09:10:00Z	gke_acme-prod_europe-west4_payments	-	0	kubectl drain gke-payments-pool-1-abcd --ignore-daemonsets --delete-emptydir-data
+2026-12-01T09:11:00Z	gke_acme-prod_europe-west4_payments	billing	0	kubectl create job nightly-manual --from=cronjob/nightly-export -n billing
+2026-12-01T09:12:00Z	gke_acme-prod_europe-west4_payments	billing	0	kubectl get events -n billing --sort-by=.lastTimestamp
+2026-12-01T09:13:00Z	gke_acme-prod_europe-west4_payments	*	0	kubectl get events -A --field-selector involvedObject.name=invoice-api,type=Warning
+2026-12-01T09:14:00Z	gke_acme-prod_europe-west4_payments	billing	0	kubectl get widgets.acme.io special-widget -n billing -o jsonpath='{.spec.owner}'
+2026-12-01T09:15:00Z	gke_acme-prod_europe-west4_payments	billing	0	kubectl create secret generic db-creds --from-literal=password=*** -n billing --dry-run=client -o yaml
+2026-12-01T09:16:00Z	gke_acme-prod_europe-west4_payments	-	0	kubectl explain deploy.spec.strategy
+2026-12-01T09:17:00Z	gke_acme-prod_europe-west4_payments	-	0	kubectl top nodes
+2026-12-01T09:18:00Z	gke_acme-prod_europe-west4_payments	billing	0	kubectl top pods invoice-api-5c7d8-x2x4q -n billing --containers
+2026-12-01T09:19:00Z	gke_acme-prod_europe-west4_payments	-	0	gcloud container clusters list --project acme-prod
+2026-12-01T09:20:00Z	gke_acme-prod_europe-west4_payments	billing	0	kubectl debug -it invoice-api-5c7d8-x2x4q -n billing --image=busybox --target=invoice-api
+2026-12-01T09:21:00Z	gke_acme-prod_europe-west4_payments	billing	0	kubectl logs deploy/invoice-api -n billing --tail=50 --since=10m -f
+2026-12-01T09:22:00Z	gke_acme-prod_europe-west4_payments	billing	0	kubectl get pods --namespace=billing -l app=invoice-api --unknown-flag=invoice-secret -oyaml

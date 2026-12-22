@@ -1,0 +1,5 @@
+title=GKE Gateway / Ingress：后端不健康，负载均衡器对此 Pod 的健康检查失败
+summary=该 Pod 是某个网络端点组（Gateway 或容器原生 Ingress）的端点，而 Google 负载均衡器认为它不健康，因此它收不到流量。
+cause=负载均衡器的健康检查探测的端口或路径与应用实际提供服务的不同（没有 HealthCheckPolicy 时，默认对服务端口执行 GET /）
+cause=没有防火墙规则允许 Google 健康检查的 IP 范围（35.191.0.0/16、130.211.0.0/22）访问 Pod 端口
+cause=应用以非 200 状态码响应健康检查（重定向、身份验证）

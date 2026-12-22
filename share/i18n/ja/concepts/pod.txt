@@ -1,0 +1,9 @@
+Pod (po) · v1
+
+Kubernetesが実行する最小単位: ネットワークアドレスとボリュームを共有する
+1つ以上のコンテナで、1つのノードにまとめてスケジュールされます。
+Podは使い捨てです。通常はコントローラー (Deployment、StatefulSet、Job...) が
+作成・置き換えを行い、手動で作成することはまれです。
+
+確認: STATUS、RESTARTS。Running でなければ describe と logs を見ます。
+Docs: https://kubernetes.io/docs/concepts/workloads/pods/

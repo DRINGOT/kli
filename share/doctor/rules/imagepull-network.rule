@@ -1,0 +1,14 @@
+id=imagepull-network
+title=ImagePullBackOff: the node cannot reach the registry
+priority=56
+match_kind=pod
+match_status=^(Init:)?(ImagePullBackOff|ErrImagePull)$
+match_text=no such host|i/o timeout|connection refused|TLS handshake timeout|x509: |toomanyrequests|429 Too Many Requests
+summary=The pull of {image} failed before the registry could answer: name resolution, network, TLS or rate limiting.
+cause=Wrong registry hostname in the image path (DNS lookup fails)
+cause=Nodes have no route to the registry (private nodes without NAT, firewall, proxy)
+cause=Registry certificate not trusted by the node, or registry rate limit reached
+command=kubectl get pod {pod} -n {ns} -o jsonpath='{.spec.containers[*].image}'
+command=kubectl get events -n {ns} --field-selector involvedObject.name={pod}
+command=kubectl describe node {node}
+learn_more=https://kubernetes.io/docs/concepts/containers/images/

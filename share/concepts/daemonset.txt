@@ -1,0 +1,8 @@
+DaemonSet (ds) · apps/v1
+
+Runs one copy of a pod on every node (or every node matching a
+selector). Used for node-level agents: log collectors, monitoring,
+network plugins. New nodes get the pod automatically.
+
+Look at: DESIRED vs READY; kubectl drain needs --ignore-daemonsets.
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/

@@ -1,0 +1,13 @@
+id=job-deadline-exceeded
+title=Job failed: DeadlineExceeded (ran longer than activeDeadlineSeconds)
+priority=68
+match_kind=job
+match_condition=^Failed=True:DeadlineExceeded
+summary=Job {job} was stopped because it was still running after spec.activeDeadlineSeconds.
+cause=The task is slower than expected (more data, slow dependency, throttled CPU)
+cause=activeDeadlineSeconds is too short for a normal run
+cause=The pod never started in time (unschedulable or image pull problem)
+command=kubectl describe job {job} -n {ns}
+command=kubectl get job {job} -n {ns} -o jsonpath='{.spec.activeDeadlineSeconds}'
+command=kubectl get pods -n {ns} -l job-name={job}
+learn_more=https://kubernetes.io/docs/concepts/workloads/controllers/job/

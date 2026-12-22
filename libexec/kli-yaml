@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+# kli-yaml - YAML field explain: pick a line, get `kubectl explain` for it
+#
+# Usage: kli-yaml RESOURCE NAME [-n NS] [--path-at LINE] [--plain]
+#        kli-yaml --file MANIFEST.yaml [--path-at LINE] [--plain]
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=kli-ui
+source "$SCRIPT_DIR/kli-ui" || exit 1
+
+# --- PATH RESOLUTION ---
+# yaml_paths FILE: one row per line, "LINE<TAB>PATH<TAB>KIND". KIND is
+# field (the line holds a key), item (scalar list entry), block (inside a
+# multi-line scalar: not a field of its own) or none (blank, comment, ---).
+# List levels add no path segment: kubectl explain has no index syntax.
+yaml_paths() {
+    awk '
+    function path(   i, p) {
+        p = ""
+        for (i = 1; i <= depth; i++) p = p (i > 1 ? "." : "") key[i]
+        return p
+    }
+    function quotes_open(v, q,   n, tmp) {
+        tmp = v
+        if (q == "\"") gsub(/\\./, "", tmp)
+        n = gsub(q, "", tmp)
+        return n % 2
+    }
+    {
+        raw = $0
+        if (inquote) {
+            if (quotes_open(raw, qchar)) inquote = 0
+            print NR "\t" path() "\tblock"; next
+        }
+        if (raw ~ /^[ \t]*$/) {
+            print NR "\t" (inblock ? path() : "") "\t" (inblock ? "block" : "none"); next
+        }
+        match(raw, /^ */); indent = RLENGTH
+        if (inblock) {
+            if (indent > blockindent) { print NR "\t" path() "\tblock"; next }
+            inblock = 0
+        }
+        content = substr(raw, indent + 1)
+        if (content ~ /^(---|\.\.\.)( |$)/) { depth = 0; print NR "\t\tnone"; next }
+        if (content ~ /^#/) { print NR "\t\tnone"; next }
+
+        eff = indent; item = 0
+        while (content ~ /^-( |$)/) {
+            item = 1
+            content = substr(content, 2); eff++
+            match(content, /^ */); eff += RLENGTH; content = substr(content, RLENGTH + 1)
+        }
+
+        k = ""; found = 0
+        if (content ~ /^"/) {
+            if (match(content, /^"([^"\\]|\\.)*" *:( |$)/)) {
+                k = substr(content, 2, RLENGTH); sub(/" *:( |$).*/, "", k); found = 1
+                val = substr(content, RLENGTH + 1)
+            }
+        } else if (content ~ /^\047/) {
+            if (match(content, /^\047[^\047]*\047 *:( |$)/)) {
+                k = substr(content, 2, RLENGTH); sub(/\047 *:( |$).*/, "", k); found = 1
+                val = substr(content, RLENGTH + 1)
+            }
+        } else if (content !~ /^[\[{]/ && match(content, /:( |$)/)) {
+            k = substr(content, 1, RSTART - 1); sub(/ +$/, "", k); found = 1
+            val = substr(content, RSTART + 1)
+        }
+
+        while (depth > 0 && ind[depth] >= eff) depth--
+        if (!found) {
+            print NR "\t" path() "\t" (item ? "item" : "block"); next
+        }
+        depth++; key[depth] = k; ind[depth] = eff
+        sub(/^ +/, "", val); sub(/ +$/, "", val)
+        if (val ~ /^[|>][-+0-9]*$/) { inblock = 1; blockindent = eff }
+        else if (val ~ /^"/ && quotes_open(val, "\"")) { inquote = 1; qchar = "\"" }
+        else if (val ~ /^\047/ && quotes_open(val, "\047")) { inquote = 1; qchar = "\047" }
+        print NR "\t" path() "\tfield"
+    }' "$1" 2>/dev/null
+}
+
+# yaml_path_at FILE LINE: the raw dotted path of that line (empty when the
+# line is not inside any key).
+yaml_path_at() {
+    yaml_paths "$1" | awk -F'\t' -v n="$2" '$1 == n { print $2; exit }'
+}
+
+# Keys below these maps are user data (label names, resource names...), not
+# API fields: explain stops at the map itself.
+yaml_field_path() {
+    printf '%s\n' "$1" | awk '{
+        n = split($0, seg, "."); out = ""
+        for (i = 1; i <= n; i++) {
+            out = out (i > 1 ? "." : "") seg[i]
+            if (seg[i] ~ /^(annotations|labels|matchLabels|data|stringData|binaryData|nodeSelector|limits|requests|capacity|allocatable)$/) break
+        }
+        print out
+    }'
+}
+
+# First top-level value of KEY (apiVersion, kind) in a manifest.
+yaml_top() {
+    awk -v k="$2" '$1 == k ":" && /^[A-Za-z]/ { print $2; exit }' "$1" 2>/dev/null
+}
+
+# yaml_explain_args RESOURCE PATH APIVERSION: prints the kubectl argv, one
+# argument per line.
+yaml_explain_args() {
+    local res="${1%%.*}" path="$2" ver="$3"
+    printf '%s\n' kubectl explain "$res${path:+.$path}"
+    [[ -n "$ver" ]] && printf '%s\n' "--api-version=$ver"
+    return 0
+}
+
+# Resolve the deepest prefix of PATH that the API schema knows: free-form
+# maps and CRDs with open schemas have keys explain cannot describe.
+# Prints "RESOLVED_PATH" on the first line, then the explain text.
+yaml_explain_resolve() {
+    local res="$1" path="$2" ver="$3" out args=() a tries=0
+    while :; do
+        args=()
+        while IFS= read -r a; do args+=("$a"); done < <(yaml_explain_args "$res" "$path" "$ver")
+        if out=$("${args[@]}" 2>/dev/null) && [[ -n "$out" ]]; then
+            printf '%s\n%s\n' "$path" "$out"
+            return 0
+        fi
+        [[ -z "$path" || $tries -ge 12 ]] && return 1
+        tries=$((tries + 1))
+        if [[ "$path" == *.* ]]; then path="${path%.*}"; else path=""; fi
+    done
+}
+
+yaml_explain_cached() {
+    kli_cache "explain-$1-$3-$2" 3600 yaml_explain_resolve "$1" "$2" "$3"
+}
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+# --- FZF SUB-MODES ---
+# --preview FILE RESOURCE APIVERSION LINE
+if [[ "${1:-}" == "--preview" || "${1:-}" == "--explain-full" ]]; then
+    SUB="$1"; FILE="$2"; RES="$3"; VER="$4"; LINE="$5"
+    [[ "$VER" == "-" ]] && VER=""
+    ROW=$(yaml_paths "$FILE" | awk -F'\t' -v n="$LINE" '$1 == n')
+    RAW=$(printf '%s' "$ROW" | cut -f2); KIND=$(printf '%s' "$ROW" | cut -f3)
+    FPATH=$(yaml_field_path "$RAW")
+    if [[ "$KIND" == "none" || -z "$ROW" ]]; then
+        echo -e "${D}${ICON_PREFIX} Not a field: move to a line with a key.${NC}"
+        exit 0
+    fi
+    RESULT=$(yaml_explain_cached "$RES" "$FPATH" "$VER")
+    if [[ -z "$RESULT" ]]; then
+        echo -e "${Y}${ICON_WARN}${NC} No API documentation for ${B}${RES%%.*}${FPATH:+.$FPATH}${NC} ${D}(unknown type or no access).${NC}"
+        exit 0
+    fi
+    USED=$(printf '%s\n' "$RESULT" | head -n 1)
+    if [[ "$SUB" == "--explain-full" ]]; then
+        ARGS=()
+        while IFS= read -r a; do ARGS+=("$a"); done < <(yaml_explain_args "$RES" "$USED" "$VER")
+        kli_clear
+        KLI_RUN_PAGER=1 kli_run "${ARGS[@]}"
+        exit 0
+    fi
+    echo -e "${BL}${ICON_PREFIX}${NC} ${B}${RES%%.*}${USED:+.$USED}${NC}"
+    if [[ "$KIND" == "block" ]]; then
+        echo -e "  ${D}This line is the content of a multi-line value, not a field.${NC}"
+    elif [[ "$USED" != "$RAW" ]]; then
+        echo -e "  ${D}This key is user data, not an API field: showing the closest documented field.${NC}"
+    fi
+    draw_line "kubectl explain ${RES%%.*}${USED:+.$USED}"
+    printf '%s\n' "$RESULT" | sed '1d; s/^/  /'
+    exit 0
+fi
+
+RESOURCE=""; NAME=""; NS=""; LINE=""; PLAIN=0; SRC=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -n|--namespace) NS="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        --path-at)      LINE="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        --file)         SRC="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        --plain)        PLAIN=1; shift ;;
+        -h|--help)
+            echo "Usage: kli-yaml RESOURCE NAME [-n namespace] [--path-at LINE] [--plain]"
+            echo "       kli-yaml --file manifest.yaml [--path-at LINE] [--plain]"
+            exit 0 ;;
+        -*) shift ;;
+        *)  if [[ -z "$RESOURCE" ]]; then RESOURCE="$1"; elif [[ -z "$NAME" ]]; then NAME="$1"; fi; shift ;;
+    esac
+done
+[[ -t 1 ]] || PLAIN=1
+
+TMP=$(mktemp -d) || exit 1
+trap 'rm -rf "$TMP"' EXIT
+YAML="$TMP/object.yaml"
+
+if [[ -n "$SRC" ]]; then
+    if [[ ! -r "$SRC" ]]; then
+        echo "kli: cannot read $SRC" >&2; exit 1
+    fi
+    cp "$SRC" "$YAML"
+    # A manifest carries its own type: the lowercase kind is a valid explain target.
+    [[ -z "$RESOURCE" ]] && RESOURCE=$(yaml_top "$YAML" kind | tr '[:upper:]' '[:lower:]')
+    LABEL="$SRC"
+else
+    if [[ -z "$RESOURCE" || -z "$NAME" ]]; then
+        echo "Usage: kli-yaml RESOURCE NAME [-n namespace] [--path-at LINE] [--plain]" >&2
+        exit 2
+    fi
+    GET=(kubectl get "$RESOURCE" "$NAME" -o yaml)
+    [[ -n "$NS" ]] && GET+=(-n "$NS")
+    if ! "${GET[@]}" > "$YAML" 2>/dev/null || [[ ! -s "$YAML" ]]; then
+        echo -e "${R}${ICON_ERR}${NC} Cannot read $RESOURCE/$NAME${NS:+ in $NS} (not found or no access)."
+        exit 1
+    fi
+    LABEL="$RESOURCE/$NAME${NS:+ · ns: $NS}"
+fi
+if [[ -z "$RESOURCE" ]]; then
+    echo "kli: no 'kind:' in $SRC, cannot tell which resource to explain" >&2; exit 1
+fi
+APIVER=$(yaml_top "$YAML" apiVersion)
+
+if [[ -n "$LINE" ]]; then
+    if [[ ! "$LINE" =~ ^[0-9]+$ ]]; then
+        echo "kli: --path-at needs a line number" >&2; exit 2
+    fi
+    RAW=$(yaml_path_at "$YAML" "$LINE")
+    FPATH=$(yaml_field_path "$RAW")
+    RESULT=$(yaml_explain_cached "$RESOURCE" "$FPATH" "$APIVER")
+    USED=$(printf '%s\n' "$RESULT" | head -n 1)
+    [[ -z "$RESULT" ]] && USED="$FPATH"
+    ARGS=()
+    while IFS= read -r a; do ARGS+=("$a"); done < <(yaml_explain_args "$RESOURCE" "$USED" "$APIVER")
+    echo "line: $LINE"
+    echo "text: $(sed -n "${LINE}p" "$YAML" | sed 's/^ *//')"
+    echo "path: $USED"
+    echo "command: $(kli_cmdline "${ARGS[@]}")"
+    echo
+    if [[ -z "$RESULT" ]]; then
+        echo "No API documentation available for this field."
+    else
+        printf '%s\n' "$RESULT" | sed '1d'
+    fi
+    exit 0
+fi
+
+if (( PLAIN )); then
+    # LINE <TAB> PATH <TAB> TEXT
+    yaml_paths "$YAML" | awk -F'\t' 'NR == FNR { p[$1] = $2; next } { printf "%d\t%s\t%s\n", FNR, p[FNR], $0 }' - "$YAML"
+    exit 0
+fi
+
+kli_check_fzf || exit 1
+V="${APIVER:--}"
+awk '{ printf "%d\t%s\n", NR, $0 }' "$YAML" | fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+    --delimiter="$(printf '\t')" --with-nth=2.. --no-sort --tiebreak=index \
+    --header-label=" YAML EXPLAIN · $LABEL " --input-label=" Field " \
+    --border-label=" esc: return • enter: full kubectl explain " \
+    --preview-window=right:50%:border-left:wrap \
+    --preview "bash $SCRIPT_DIR/kli-yaml --preview $YAML $RESOURCE $V {1}" \
+    --bind "enter:execute(bash $SCRIPT_DIR/kli-yaml --explain-full $YAML $RESOURCE $V {1})"
+exit 0

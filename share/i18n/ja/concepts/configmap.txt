@@ -1,0 +1,8 @@
+ConfigMap (cm) · v1
+
+機密ではない設定をキーと値のペアで保持し、Podは環境変数として、
+またはボリューム内のファイルとして利用します。設定を
+コンテナイメージの外に切り離せます。
+
+確認: キーやConfigMapがないとPodは起動できません (CreateContainerConfigError)。
+Docs: https://kubernetes.io/docs/concepts/configuration/configmap/

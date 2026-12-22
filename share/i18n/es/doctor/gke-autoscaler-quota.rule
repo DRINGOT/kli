@@ -1,0 +1,5 @@
+title=Autoscaler de GKE: falló el scale-up, cuota de Compute Engine superada
+summary=El cluster autoscaler intentó añadir un nodo para este pod pero el proyecto alcanzó una cuota de Compute Engine.
+cause=Se agotó la cuota regional de CPU, de direcciones IP en uso o de disco persistente
+cause=La cuota de la familia de máquinas concreta (GPU, C3, N2D...) es demasiado baja
+cause=Otro clúster u otro equipo del mismo proyecto consume la cuota

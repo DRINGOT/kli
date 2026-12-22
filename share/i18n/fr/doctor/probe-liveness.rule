@@ -1,0 +1,5 @@
+title=Liveness probe en échec : le kubelet redémarre le conteneur en boucle
+summary=Le conteneur {container} est tué et redémarré car sa liveness probe (ou startup probe) échoue.
+cause=L'application démarre trop lentement et n'a pas de startupProbe / un initialDelaySeconds trop court
+cause=La probe vise le mauvais port ou le mauvais chemin
+cause=L'application se bloque vraiment sous la charge (la probe fait son travail)

@@ -1,0 +1,8 @@
+Job · batch/v1
+
+Ejecuta pods hasta que un número dado de ellos termina con éxito y
+luego se detiene. Los pods fallidos se reintentan hasta backoffLimit.
+Para tareas puntuales o por lotes, no para servicios de larga duración.
+
+Fíjate en: COMPLETIONS; los Jobs terminados quedan hasta que se borran o expira su TTL.
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/job/

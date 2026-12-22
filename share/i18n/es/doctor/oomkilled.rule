@@ -1,0 +1,5 @@
+title=OOMKilled: el contenedor superó su límite de memoria y fue eliminado
+summary=El OOM killer del kernel mató el contenedor {container} (código de salida 137) porque usó más memoria de la que permite su límite.
+cause=El límite de memoria es inferior a lo que la aplicación necesita realmente
+cause=Fuga de memoria, o un pico de carga (petición grande, lote grande, crecimiento de la caché)
+cause=El heap del runtime no se dimensiona a partir del límite del contenedor (JVM -Xmx, Node --max-old-space-size, GOMEMLIMIT)

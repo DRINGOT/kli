@@ -1,0 +1,5 @@
+title=Unschedulable：没有节点可以运行此 Pod
+summary=调度器找不到满足该 Pod 要求的节点。其消息按原因列出了被排除的节点数量。
+cause=任何节点上都没有足够的空闲 CPU 或内存
+cause=nodeSelector、节点亲和性或污点排除了所有节点
+cause=卷、端口或拓扑约束无法满足

@@ -1,0 +1,15 @@
+id=unschedulable-pvc-unbound
+title=Unschedulable: the pod waits for PVC {pvc}, which is not bound
+priority=66
+match_kind=pod
+match_condition=^PodScheduled=False:Unschedulable
+match_message=unbound immediate PersistentVolumeClaims|persistentvolumeclaim "[^"]+" not found|PersistentVolumeClaim is not bound
+summary=The pod mounts PersistentVolumeClaim {pvc} and cannot be scheduled until that claim is bound to a volume. Diagnose the claim: kli doctor pvc/{pvc} -n {ns}
+cause=PVC {pvc} is Pending: its StorageClass does not exist or provisioning fails
+cause=PVC {pvc} does not exist in namespace {ns} (typo in claimName)
+cause=No PersistentVolume matches the size, access mode or StorageClass of the claim
+command=kubectl describe pvc {pvc} -n {ns}
+command=kubectl get pvc -n {ns}
+command=kubectl get storageclass
+command=kubectl get events -n {ns} --field-selector involvedObject.name={pvc}
+learn_more=https://kubernetes.io/docs/concepts/storage/persistent-volumes/

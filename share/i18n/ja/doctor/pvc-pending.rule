@@ -1,0 +1,5 @@
+title=PVC Pending: Claimがボリュームにバインドされていない
+summary=PersistentVolumeClaim {pvc} にはまだボリュームがありません。これをマウントするPodはPendingのままです。
+cause=ボリュームをプロビジョニングできるStorageClassがない (またはデフォルトのStorageClassがない)
+cause=プロビジョナーが失敗している: クォータ、ゾーン、未対応のサイズまたはアクセスモード
+cause=Claimに一致する、事前にプロビジョニングされたPersistentVolumeがない

@@ -1,0 +1,8 @@
+CronJob (cj) · batch/v1
+
+Crea un Job según una programación cron. Cada ejecución es un Job
+distinto con sus propios pods. concurrencyPolicy decide qué pasa si una
+ejecución sigue activa en el siguiente tic; suspend pausa la programación.
+
+Fíjate en: SCHEDULE, SUSPEND, LAST SCHEDULE.
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/

@@ -1,0 +1,5 @@
+rollouts	canary-demo			xxx					2			
+shop	api	Paused	1	xxx	20		CanaryPauseStep,	2	2			CanaryPauseStep
+shop	web	Degraded	0	xx	0			4	4	true		RolloutAborted: Rollout aborted update to revision 3
+shop	bg	Healthy						3	3		bg-active	
+shop	manual	Progressing	2	xxxx	50	true		1				more replicas need to be updated

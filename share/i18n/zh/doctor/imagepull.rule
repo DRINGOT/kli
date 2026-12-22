@@ -1,0 +1,5 @@
+title=ImagePullBackOff：无法拉取镜像
+summary=kubelet 无法拉取 {image}。确切的镜像仓库错误在该 Pod 的 "Failed" 事件中。
+cause=镜像名称或标签拼写错误，或该标签不存在
+cause=私有镜像仓库缺少 imagePullSecret（或其配置错误）
+cause=节点无法访问镜像仓库（DNS、防火墙、代理、速率限制）

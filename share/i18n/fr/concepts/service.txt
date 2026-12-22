@@ -1,0 +1,8 @@
+Service (svc) · v1
+
+Un nom stable et une IP virtuelle devant un ensemble de pods qui change,
+choisis par un sélecteur de labels. Types : ClusterIP (dans le cluster),
+NodePort, LoadBalancer (externe), ExternalName (alias DNS).
+
+À regarder : le sélecteur doit correspondre aux labels des pods, sinon il n'y a pas d'endpoints.
+Docs: https://kubernetes.io/docs/concepts/services-networking/service/

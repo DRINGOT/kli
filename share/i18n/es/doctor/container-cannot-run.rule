@@ -1,0 +1,5 @@
+title=El contenedor no puede arrancar: el entrypoint o el comando no es válido
+summary=El runtime creó el contenedor {container} pero no pudo ejecutar su proceso.
+cause=El comando / entrypoint no existe en la imagen (errata, ruta incorrecta, falta la shell en una imagen distroless)
+cause=El binario no es ejecutable, o se compiló para otra arquitectura de CPU
+cause=Un volumen montado oculta el directorio que contiene el binario

@@ -1,0 +1,5 @@
+title=ImagePullBackOff : le registre a refusé les identifiants
+summary=Le registre a refusé le pull de {image} : identifiants absents ou incorrects.
+cause=Pas d'imagePullSecrets sur le pod ni sur son ServiceAccount {sa} (les registres répondent aussi "access denied" pour un dépôt qui n'existe pas : vérifiez le chemin de l'image)
+cause=Le pull secret existe mais contient des identifiants expirés ou faux, ou vise un autre registre
+cause=Le pull secret est dans un autre namespace (les secrets sont propres à un namespace)

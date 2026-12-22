@@ -1,0 +1,8 @@
+Job · batch/v1 (مهمة)
+
+يشغل Pods حتى يكتمل عدد محدد منها بنجاح، ثم
+يتوقف. تعاد محاولة الـ Pods الفاشلة حتى backoffLimit. للأعمال لمرة واحدة أو
+الدفعات، لا للخدمات طويلة التشغيل.
+
+راقب: COMPLETIONS؛ تبقى الـ Jobs المنتهية حتى تحذف أو تنتهي مدة TTL الخاصة بها.
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/job/

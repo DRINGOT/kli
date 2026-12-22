@@ -1,0 +1,5 @@
+title=Arquitectura de imagen incompatible: "exec format error" (imagen arm64 en nodo amd64, o al revés)
+summary=El binario de {image} se compiló para otra arquitectura de CPU distinta de la del nodo {node}. Es frecuente cuando un clúster mezcla node pools Arm (T2A, C4A) y x86.
+cause=Imagen de una sola arquitectura programada en un node pool de la otra arquitectura
+cause=Imagen compilada en un portátil Apple Silicon (arm64) y desplegada en nodos amd64
+cause=El pod tolera el taint kubernetes.io/arch=arm64 pero su imagen no tiene variante arm64

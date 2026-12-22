@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# kli-crd - Generic CRD / custom resource browser, plus Managed Prometheus status
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.0")
+
+CRD_JSONPATH='{range .items[*]}{.metadata.name}{"\t"}{.spec.group}{"\t"}{.spec.names.kind}{"\t"}{.spec.scope}{"\t"}{range .spec.versions[?(@.storage==true)]}{.name}{end}{"\n"}{end}'
+CRD_INSTANCE_JSONPATH='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.metadata.creationTimestamp}{"\n"}{end}'
+CRD_COUNT_PARALLEL=24
+
+GMP_CRDS="podmonitorings.monitoring.googleapis.com clusterpodmonitorings.monitoring.googleapis.com"
+# ASSUMPTION (monitoring.googleapis.com/v1, per the GMP API reference; not
+# installed on the test cluster): .status.conditions[] carries a
+# ConfigurationCreateSuccess condition, .status.endpointStatuses[] (only with
+# target status enabled) carries activeTargets / unhealthyTargets.
+GMP_JSONPATH='{range .items[*]}{.kind}{"\t"}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{range .status.conditions[*]}{.type}={.status}={.reason},{end}{"\t"}{range .status.endpointStatuses[*]}{.activeTargets}/{.unhealthyTargets},{end}{"\n"}{end}'
+
+# TSV, no header: NAME GROUP KIND SCOPE VERSION
+crd_list() {
+    kubectl get crd -o jsonpath="$CRD_JSONPATH" 2>/dev/null | sort
+}
+
+# stdin: crd_list rows. stdout: same rows + INSTANCES column.
+# One list call per CRD is unavoidable (no aggregate count API), so they run
+# CRD_COUNT_PARALLEL at a time. "?" = the list call itself failed (RBAC,
+# broken conversion webhook).
+crd_with_counts() {
+    local tmp name rest i=0 n
+    tmp=$(mktemp -d) || return 1
+    while IFS="$(printf '\t')" read -r name rest; do
+        [[ -z "$name" ]] && continue
+        (
+            if out=$(kubectl get "$name" -A -o name --request-timeout=10s 2>/dev/null); then
+                n=$(printf '%s' "$out" | grep -c .)
+            else
+                n="?"
+            fi
+            printf '%s\t%s\t%s\n' "$name" "$rest" "$n" > "$tmp/$name"
+        ) &
+        i=$((i + 1))
+        (( i % CRD_COUNT_PARALLEL == 0 )) && wait
+    done
+    wait
+    cat "$tmp"/* 2>/dev/null | sort
+    rm -rf "$tmp"
+}
+
+# stdin: CRD_INSTANCE_JSONPATH rows; $1 = plural. TSV: NAMESPACE RESOURCE CREATED
+crd_instances_render() {
+    awk -F'\t' -v OFS='\t' -v plural="$1" 'NF >= 2 { print ($1 != "" ? $1 : "-"), plural "/" $2, ($3 != "" ? $3 : "-") }' | \
+        sort -t "$(printf '\t')" -k1,1 -k2,2
+}
+
+crd_instances() {
+    kubectl get "$1" -A -o jsonpath="$CRD_INSTANCE_JSONPATH" 2>/dev/null | crd_instances_render "${1%%.*}"
+}
+
+# stdin: GMP_JSONPATH rows -> TSV: KIND NAMESPACE NAME STATUS TARGETS
+gmp_render() {
+    awk -F'\t' -v OFS='\t' 'NF >= 3 {
+        status = "Unknown"
+        n = split($4, c, ",")
+        for (i = 1; i <= n; i++) {
+            if (c[i] == "") continue
+            split(c[i], p, "=")
+            if (p[1] == "ConfigurationCreateSuccess") status = (p[2] == "True") ? "OK" : "ConfigError(" p[3] ")"
+        }
+        active = 0; bad = 0; seen = 0
+        n = split($5, e, ",")
+        for (i = 1; i <= n; i++) {
+            if (e[i] == "") continue
+            split(e[i], p, "/"); active += p[1]; bad += p[2]; seen = 1
+        }
+        print $1, ($2 != "" ? $2 : "-"), $3, status, (seen ? active " active, " bad " unhealthy" : "-")
+    }' | sort -t "$(printf '\t')" -k2,2 -k3,3
+}
+
+gmp_installed() {
+    local c
+    for c in $GMP_CRDS; do kli_has_crd "$c" && return 0; done
+    return 1
+}
+
+gmp_data() {
+    local c
+    for c in $GMP_CRDS; do
+        kli_has_crd "$c" || continue
+        kubectl get "$c" -A -o jsonpath="$GMP_JSONPATH" 2>/dev/null
+    done | gmp_render
+}
+
+CRD_FMT='  %-58s %-22s %-11s %s\n'
+crd_format() {
+    awk -F'\t' -v fmt="$CRD_FMT" '{ printf fmt, $1, $3, $4, $5 }'
+}
+
+CRD_INST_FMT='  %-24s %-60s %s\n'
+crd_instances_format() {
+    awk -F'\t' -v fmt="$CRD_INST_FMT" '{ printf fmt, $1, $2, $3 }'
+}
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+PLAIN=0; POS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --plain) PLAIN=1; shift ;;
+        -n|--namespace) shift 2 ;;
+        *) POS+=("$1"); shift ;;
+    esac
+done
+ARG="${POS[0]:-}"
+
+case "$ARG" in
+    --list) crd_list | crd_format; exit 0 ;;
+    --preview)
+        CRD="${POS[1]:-}"
+        printf '%s%s%s\n\n' "$B" "$CRD" "$NC"
+        OUT=$(kubectl get "$CRD" -A --request-timeout=10s 2>/dev/null | head -n 30)
+        if [[ -n "$OUT" ]]; then printf '%s\n' "$OUT" | cut -c1-200 | smart_color
+        else printf '   %sNo instances (or access denied).%s\n' "$D" "$NC"; fi
+        exit 0
+        ;;
+    --instances) crd_instances "${POS[1]:-}" | crd_instances_format; exit 0 ;;
+    --instance-preview)
+        CRD="${POS[1]:-}"; INS_NS="${POS[2]:-}"; INS="${POS[3]:-}"; INS="${INS#*/}"
+        NS_ARGS=(); [[ "$INS_NS" != "-" ]] && NS_ARGS=(-n "$INS_NS")
+        kubectl get "$CRD" "$INS" "${NS_ARGS[@]}" -o yaml 2>/dev/null | \
+            sed -n '/^spec:/,$p' | head -n 60 | cut -c1-200
+        exit 0
+        ;;
+    gmp)
+        if ! gmp_installed; then
+            echo "Managed Prometheus is not installed on this cluster (no monitoring.googleapis.com PodMonitoring CRDs)."
+            [[ $PLAIN -eq 0 && -t 0 && -t 1 ]] && kli_pause
+            exit 0
+        fi
+        if [[ $PLAIN -eq 1 || ! -t 1 ]]; then
+            printf 'KIND\tNAMESPACE\tNAME\tSTATUS\tTARGETS\n'
+            gmp_data
+        else
+            kli_clear; draw_logo "$VERSION"; draw_status_bar "managed prometheus"
+            ROWS=$(gmp_data)
+            if [[ -z "$ROWS" ]]; then
+                echo -e "\n  ${Y}${ICON_WARN}${NC} No PodMonitoring / ClusterPodMonitoring objects found."
+            else
+                printf '\n  %s%-22s %-22s %-40s %-28s %s%s\n' "$B" KIND NAMESPACE NAME STATUS TARGETS "$NC"
+                printf '%s\n' "$ROWS" | awk -F'\t' '{ printf "%-22s %-22s %-40s %-28s %s\n", $1, $2, $3, $4, $5 }' | smart_color
+            fi
+            [[ -t 0 ]] && kli_pause
+        fi
+        exit 0
+        ;;
+esac
+
+# --- PLAIN ---
+if [[ $PLAIN -eq 1 || ! -t 1 ]]; then
+    if [[ -n "$ARG" ]]; then
+        if ! kubectl get crd "$ARG" -o name >/dev/null 2>&1; then
+            echo "kli-crd: CRD '$ARG' not found (use the full name, e.g. rollouts.argoproj.io)." >&2
+            exit 1
+        fi
+        printf 'NAMESPACE\tRESOURCE\tCREATED\n'
+        crd_instances "$ARG"
+    else
+        printf 'NAME\tGROUP\tKIND\tSCOPE\tVERSION\tINSTANCES\n'
+        crd_list | crd_with_counts
+    fi
+    exit 0
+fi
+
+# --- INTERACTIVE: CRD list -> instances -> describe / yaml ---
+CRD="$ARG"
+while true; do
+    if [[ -z "$CRD" ]]; then
+        kli_loading "listing custom resource definitions"
+        LIST=$(crd_list | crd_format)
+        if [[ -z "$LIST" ]]; then
+            kli_clear; draw_logo "$VERSION"; draw_status_bar "crds"
+            echo -e "\n  ${Y}${ICON_WARN}${NC} No CustomResourceDefinitions found (or access denied)."
+            [[ -t 0 ]] && kli_pause
+            exit 0
+        fi
+        FOOTER=" esc: return • enter: instances "
+        gmp_installed && FOOTER=" esc: return • enter: instances • ctrl+g: Managed Prometheus status "
+        # shellcheck disable=SC2059
+        HEADER=$(printf "$CRD_FMT" CRD KIND SCOPE VERSION)
+        # shellcheck disable=SC2086
+        SEL=$(printf '%s\n' "$LIST" | fzf \
+            "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+            --header-label=" CUSTOM RESOURCE DEFINITIONS " \
+            --input-label=" Search " \
+            --header="$HEADER" \
+            --border-label="$FOOTER" \
+            --preview-window=down:50%:border-top \
+            --preview "bash $SCRIPT_DIR/kli-crd --preview {1}" \
+            --bind "ctrl-g:execute(bash $SCRIPT_DIR/kli-crd gmp)")
+        [[ $? -ne 0 || -z "$SEL" ]] && exit 0
+        CRD=$(printf '%s' "$SEL" | awk '{print $1}')
+    fi
+
+    LIST=$(crd_instances "$CRD" | crd_instances_format)
+    if [[ -z "$LIST" ]]; then
+        echo -e "\n  ${Y}${ICON_WARN}${NC} No ${B}$CRD${NC} instances (or access denied)."
+        sleep 1.2
+        [[ -n "$ARG" ]] && exit 0
+        CRD=""; continue
+    fi
+    # shellcheck disable=SC2059
+    HEADER=$(printf "$CRD_INST_FMT" NAMESPACE RESOURCE CREATED)
+    # shellcheck disable=SC2086
+    SEL=$(printf '%s\n' "$LIST" | fzf \
+        "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+        --header-label=" $CRD " \
+        --input-label=" Search " \
+        --header="$HEADER" \
+        --border-label=" esc: back to CRDs • enter: describe / yaml " \
+        --preview-window=right:55%:border-left \
+        --preview "bash $SCRIPT_DIR/kli-crd --instance-preview $CRD {1} {2}")
+    if [[ $? -ne 0 || -z "$SEL" ]]; then
+        [[ -n "$ARG" ]] && exit 0
+        CRD=""; continue
+    fi
+    INS_NS=$(printf '%s' "$SEL" | awk '{print $1}')
+    INS=$(printf '%s' "$SEL" | awk '{print $2}'); INS="${INS#*/}"
+    NS_ARGS=(); [[ "$INS_NS" != "-" ]] && NS_ARGS=(-n "$INS_NS")
+
+    VIEW=$(printf '%-10s  %s\n' \
+        "describe" "Human-readable details and events" \
+        "yaml"     "Full manifest" \
+        "actions"  "edit / delete … (kli action menu, namespaced only)" | \
+        fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+        --header-label=" $CRD / $INS " --input-label=" VIEW " | awk '{print $1}')
+    case "$VIEW" in
+        describe)
+            kli_clear; draw_status_bar "describe $CRD"
+            KLI_RUN_PAGER=1 kli_run kubectl describe "$CRD" "$INS" "${NS_ARGS[@]}"
+            ;;
+        yaml)
+            kli_clear; draw_status_bar "get $CRD"
+            KLI_RUN_PAGER=1 kli_run kubectl get "$CRD" "$INS" "${NS_ARGS[@]}" -o yaml
+            ;;
+        actions)
+            if [[ "$INS_NS" != "-" ]]; then
+                exec "$SCRIPT_DIR/kli" -n "$INS_NS" --resource "$CRD" --instance "$INS" --back "kli-crd:$CRD"
+            fi
+            ;;
+    esac
+done

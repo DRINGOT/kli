@@ -1,0 +1,5 @@
+title=Unschedulable: el pod espera el PVC {pvc}, que no está enlazado
+summary=El pod monta el PersistentVolumeClaim {pvc} y no se puede programar hasta que ese claim esté enlazado a un volumen. Diagnostica el claim: kli doctor pvc/{pvc} -n {ns}
+cause=El PVC {pvc} está en Pending: su StorageClass no existe o el aprovisionamiento falla
+cause=El PVC {pvc} no existe en el namespace {ns} (errata en claimName)
+cause=Ningún PersistentVolume coincide con el tamaño, el modo de acceso o la StorageClass del claim

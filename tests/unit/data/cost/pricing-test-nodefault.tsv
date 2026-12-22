@@ -1,0 +1,3 @@
+# TEST DATA - FAKE PRICES, no "default" row. Not real GCP prices.
+family	ondemand_vcpu_hour	ondemand_gb_hour	spot_vcpu_hour	spot_gb_hour	currency	source_url	retrieved
+e2	0.10	0.01	0.02	0.002	USD	test://fake-prices	2000-01-01

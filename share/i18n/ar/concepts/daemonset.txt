@@ -1,0 +1,8 @@
+DaemonSet (ds) · apps/v1 (نسخة على كل عقدة)
+
+يشغل نسخة واحدة من Pod على كل عقدة (أو كل عقدة تطابق
+selector). يستخدم لوكلاء على مستوى العقدة: جامعو السجلات، المراقبة،
+إضافات الشبكة. تحصل العقد الجديدة على الـ Pod تلقائيا.
+
+راقب: DESIRED مقابل READY؛ يحتاج kubectl drain إلى --ignore-daemonsets.
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/

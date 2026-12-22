@@ -1,0 +1,30 @@
+{
+  "_note": "handwritten; ASSUMPTION: GKE message text written from memory of the GKE docs, verify on a real cluster",
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "name": "big-3",
+    "namespace": "batch",
+    "labels": {}
+  },
+  "spec": {
+    "containers": [
+      {
+        "name": "app",
+        "image": "busybox:1.36"
+      }
+    ],
+    "serviceAccountName": "default"
+  },
+  "status": {
+    "phase": "Pending",
+    "conditions": [
+      {
+        "type": "PodScheduled",
+        "status": "False",
+        "reason": "Unschedulable",
+        "message": "0/6 nodes are available: 6 Insufficient cpu. preemption: 0/6 nodes are available: 6 No preemption victims found for incoming pod."
+      }
+    ]
+  }
+}

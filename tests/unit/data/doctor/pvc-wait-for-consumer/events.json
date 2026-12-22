@@ -1,0 +1,40 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "count": 42,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:53Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "name": "unused-claim",
+        "namespace": "idle",
+        "resourceVersion": "1026",
+        "uid": "c908cb14-e890-441b-b5d6-adbde9c3a91f"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:15:53Z",
+      "message": "waiting for first consumer to be created before binding",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:53Z",
+        "name": "unused-claim.18f1c79158c04251",
+        "namespace": "idle",
+        "resourceVersion": "2795",
+        "uid": "fdd9f518-9b43-4fbe-8b9e-fab0ed865b42"
+      },
+      "reason": "WaitForFirstConsumer",
+      "reportingComponent": "persistentvolume-controller",
+      "reportingInstance": "",
+      "source": {
+        "component": "persistentvolume-controller"
+      },
+      "type": "Normal"
+    }
+  ],
+  "kind": "List",
+  "metadata": {
+    "resourceVersion": ""
+  }
+}

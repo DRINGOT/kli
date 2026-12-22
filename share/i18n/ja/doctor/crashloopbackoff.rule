@@ -1,0 +1,6 @@
+title=CrashLoopBackOff: コンテナが起動と終了を繰り返し、再起動の間隔が延びていく
+summary=コンテナ {container} が終了を繰り返しています。Kubernetesは最大5分のバックオフを挟んで再起動します。原因は前回の実行のログにあります。
+cause=アプリケーションが起動時に終了する (設定の誤り、環境変数の欠落、依存先に到達できない): 前回のログを確認
+cause=Pod specのcommandまたはargsが誤っていて、プロセスがすぐに終了する
+cause=起動の遅いコンテナをLiveness Probeが強制終了している ("Killing" イベントを確認)
+cause=プロセスがメモリ超過で強制終了されている (終了コード 137): OOMKilledのルールを参照

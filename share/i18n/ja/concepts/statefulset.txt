@@ -1,0 +1,8 @@
+StatefulSet (sts) · apps/v1
+
+Deploymentと同様ですが、安定したIDが必要なPod向けです: 固定の名前
+(web-0、web-1...)、順序付きの起動と停止、そして再スケジュール後も残る
+Podごとに1つのPersistentVolumeClaim。データベースやキューで典型的です。
+
+確認: READY。StatefulSetを削除してもPVCは削除されません。
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/

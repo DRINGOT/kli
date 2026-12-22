@@ -1,0 +1,5 @@
+title=ImagePullBackOff：镜像仓库拒绝了凭据
+summary=镜像仓库拒绝拉取 {image}：凭据缺失或错误。
+cause=Pod 及其 ServiceAccount {sa} 上都没有 imagePullSecrets（对于不存在的镜像库，镜像仓库同样会返回 "access denied"：请检查镜像路径）
+cause=拉取 Secret 存在，但其中的凭据已过期或错误，或指向另一个镜像仓库主机
+cause=拉取 Secret 位于另一个命名空间（Secret 是命名空间作用域的资源）

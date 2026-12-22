@@ -1,0 +1,13 @@
+{
+  "_note": "handwritten",
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "type": "Warning",
+      "reason": "Evicted",
+      "count": 1,
+      "message": "The node was low on resource: memory. Threshold quantity: 100Mi, available: 61340Ki."
+    }
+  ]
+}

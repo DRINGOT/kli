@@ -1,0 +1,5 @@
+title=GKE autoscaler: فشل التوسيع، تم تجاوز حصة Compute Engine
+summary=حاول cluster autoscaler إضافة عقدة لهذا الـ Pod لكن المشروع بلغ إحدى حصص Compute Engine.
+cause=نفدت حصة CPU الإقليمية، أو عناوين IP المستخدمة، أو الأقراص الدائمة
+cause=حصة عائلة الأجهزة المحددة (GPU، C3، N2D...) منخفضة جدا
+cause=كتلة أو فريق آخر في المشروع نفسه يستهلك الحصة

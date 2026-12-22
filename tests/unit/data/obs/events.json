@@ -1,0 +1,399 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "count": 614,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:59Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "bad-probe",
+        "namespace": "configerror",
+        "resourceVersion": "968",
+        "uid": "da68156b-6959-4717-b12b-53986a491164"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:36:00Z",
+      "message": "Readiness probe failed: ",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:59Z",
+        "name": "bad-probe.18f1c792b8ce3842",
+        "namespace": "configerror"
+      },
+      "reason": "Unhealthy",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Warning"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 141,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:56Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "missing-key",
+        "namespace": "configerror",
+        "resourceVersion": "965",
+        "uid": "66214526-2d94-4adc-ae67-668233218a1b"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:36:07Z",
+      "message": "Error: configmap \"app-config\" not found",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:56Z",
+        "name": "missing-key.18f1c791fb4c67a2",
+        "namespace": "configerror"
+      },
+      "reason": "Failed",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Warning"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 29,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:01Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "crasher-77989d98f6-fdjdw",
+        "namespace": "crashloop",
+        "resourceVersion": "994",
+        "uid": "5fa4bf93-4f59-4dd1-8fa8-5d053685a80b"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:36:21Z",
+      "message": "Back-off restarting failed container app in pod crasher-77989d98f6-fdjdw_crashloop(5fa4bf93-4f59-4dd1-8fa8-5d053685a80b)",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:01Z",
+        "name": "crasher-77989d98f6-fdjdw.18f1c7932d1a640b",
+        "namespace": "crashloop"
+      },
+      "reason": "BackOff",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Warning"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:03Z",
+      "involvedObject": {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "name": "broken",
+        "namespace": "failed-job",
+        "resourceVersion": "1454",
+        "uid": "122c8e11-89f0-4ae6-a12d-54367c3ca52e"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:06:03Z",
+      "message": "Job has reached the specified backoff limit",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:03Z",
+        "name": "broken.18f1c793a9971a21",
+        "namespace": "failed-job"
+      },
+      "reason": "BackoffLimitExceeded",
+      "reportingComponent": "job-controller",
+      "reportingInstance": "",
+      "source": {
+        "component": "job-controller"
+      },
+      "type": "Warning"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 5,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:01Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "badimage",
+        "namespace": "imagepull",
+        "resourceVersion": "1063",
+        "uid": "b432c1f0-0bb4-4a4c-b459-a50ecf872d30"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:09:03Z",
+      "message": "Failed to pull image \"registry.invalid/kli/does-not-exist:v0\": failed to pull and unpack image \"registry.invalid/kli/does-not-exist:v0\": failed to resolve reference \"registry.invalid/kli/does-not-exist:v0\": failed to do request: Head \"https://registry.invalid/v2/kli/does-not-exist/manifests/v0\": dial tcp: lookup registry.invalid on 192.168.65.254:53: no such host",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:01Z",
+        "name": "badimage.18f1c79345b19825",
+        "namespace": "imagepull"
+      },
+      "reason": "Failed",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Warning"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 5,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:01Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "badimage",
+        "namespace": "imagepull",
+        "resourceVersion": "1063",
+        "uid": "b432c1f0-0bb4-4a4c-b459-a50ecf872d30"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:09:03Z",
+      "message": "Error: ErrImagePull",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:01Z",
+        "name": "badimage.18f1c79345b4041a",
+        "namespace": "imagepull"
+      },
+      "reason": "Failed",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Warning"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 131,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:02Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "badimage",
+        "namespace": "imagepull",
+        "resourceVersion": "1063",
+        "uid": "b432c1f0-0bb4-4a4c-b459-a50ecf872d30"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:36:09Z",
+      "message": "Error: ImagePullBackOff",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:02Z",
+        "name": "badimage.18f1c79369880384",
+        "namespace": "imagepull"
+      },
+      "reason": "Failed",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Warning"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 30,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:05Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.initContainers{migrate}",
+        "kind": "Pod",
+        "name": "init-fails",
+        "namespace": "multi-container",
+        "resourceVersion": "1100",
+        "uid": "f31c040c-4b40-44f8-886e-5491ab9c63ca"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:36:02Z",
+      "message": "Back-off restarting failed container migrate in pod init-fails_multi-container(f31c040c-4b40-44f8-886e-5491ab9c63ca)",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:05Z",
+        "name": "init-fails.18f1c79417a6e7d4",
+        "namespace": "multi-container"
+      },
+      "reason": "BackOff",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Warning"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 30,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:04Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "hog-9df447bd4-jkrr4",
+        "namespace": "oom",
+        "resourceVersion": "1119",
+        "uid": "1f3096c6-5a03-4f64-9149-80c87287cfd1"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:33:23Z",
+      "message": "Back-off restarting failed container app in pod hog-9df447bd4-jkrr4_oom(1f3096c6-5a03-4f64-9149-80c87287cfd1)",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:04Z",
+        "name": "hog-9df447bd4-jkrr4.18f1c793da9f1e0c",
+        "namespace": "oom"
+      },
+      "reason": "BackOff",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Warning"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 18,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:54Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": "toobig",
+        "namespace": "pending",
+        "resourceVersion": "1186",
+        "uid": "fbbb578a-1f64-4afc-a247-a8462c9956c3"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:31:22Z",
+      "message": "0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 Insufficient cpu. preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:54Z",
+        "name": "toobig.18f1c7919479cb16",
+        "namespace": "pending"
+      },
+      "reason": "FailedScheduling",
+      "reportingComponent": "default-scheduler",
+      "reportingInstance": "",
+      "source": {
+        "component": "default-scheduler"
+      },
+      "type": "Warning"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 7,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:54Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": "wrong-selector",
+        "namespace": "pending",
+        "resourceVersion": "1189",
+        "uid": "3b863af4-6a66-4681-a1f6-57f9109a683f"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:36:02Z",
+      "message": "0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 node(s) didn't match Pod's node affinity/selector. preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:54Z",
+        "name": "wrong-selector.18f1c79195cba16a",
+        "namespace": "pending"
+      },
+      "reason": "FailedScheduling",
+      "reportingComponent": "default-scheduler",
+      "reportingInstance": "",
+      "source": {
+        "component": "default-scheduler"
+      },
+      "type": "Warning"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 122,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:54Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "name": "orphan",
+        "namespace": "pvc-pending",
+        "resourceVersion": "1196",
+        "uid": "123b4a9c-da9c-4c66-94a2-d056d4636c51"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:36:08Z",
+      "message": "storageclass.storage.k8s.io \"does-not-exist\" not found",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:54Z",
+        "name": "orphan.18f1c7919b3aaa65",
+        "namespace": "pvc-pending"
+      },
+      "reason": "ProvisioningFailed",
+      "reportingComponent": "persistentvolume-controller",
+      "reportingInstance": "",
+      "source": {
+        "component": "persistentvolume-controller"
+      },
+      "type": "Warning"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 9,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:54Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": "waits-for-pvc",
+        "namespace": "pvc-pending",
+        "resourceVersion": "1209",
+        "uid": "a2f233a1-7dfe-4ea7-9eec-f833de2f099e"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:36:02Z",
+      "message": "0/3 nodes are available: pod has unbound immediate PersistentVolumeClaims. not found",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:54Z",
+        "name": "waits-for-pvc.18f1c791a0cb12d5",
+        "namespace": "pvc-pending"
+      },
+      "reason": "FailedScheduling",
+      "reportingComponent": "default-scheduler",
+      "reportingInstance": "",
+      "source": {
+        "component": "default-scheduler"
+      },
+      "type": "Warning"
+    }
+  ],
+  "kind": "List"
+}

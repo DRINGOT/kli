@@ -1,0 +1,12 @@
+{
+  "defaultClusterVersion": "1.31.5-gke.1023000",
+  "defaultImageType": "COS_CONTAINERD",
+  "validImageTypes": ["COS_CONTAINERD", "UBUNTU_CONTAINERD"],
+  "validMasterVersions": ["1.32.1-gke.1200000", "1.31.5-gke.1023000", "1.31.4-gke.1183000", "1.30.8-gke.1162000"],
+  "validNodeVersions": ["1.32.1-gke.1200000", "1.31.5-gke.1023000", "1.31.4-gke.1183000", "1.30.8-gke.1162000", "1.29.12-gke.1120000"],
+  "channels": [
+    {"channel": "RAPID", "defaultVersion": "1.32.1-gke.1200000", "validVersions": ["1.32.1-gke.1200000", "1.31.5-gke.1023000"]},
+    {"channel": "REGULAR", "defaultVersion": "1.31.5-gke.1023000", "validVersions": ["1.32.1-gke.1200000", "1.31.5-gke.1023000", "1.31.4-gke.1183000", "1.30.8-gke.1162000"]},
+    {"channel": "STABLE", "defaultVersion": "1.30.8-gke.1162000", "validVersions": ["1.31.4-gke.1183000", "1.30.8-gke.1162000"]}
+  ]
+}

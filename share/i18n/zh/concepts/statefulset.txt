@@ -1,0 +1,8 @@
+StatefulSet (sts) · apps/v1
+
+类似 Deployment，用于需要稳定标识的 Pod：固定名称
+（web-0、web-1...）、有序启动和停止，以及每个 Pod 一个
+在重新调度后仍会保留的 PersistentVolumeClaim。常用于数据库和队列。
+
+关注：READY；删除它不会删除其 PVC。
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/

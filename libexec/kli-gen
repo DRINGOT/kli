@@ -1,0 +1,782 @@
+#!/usr/bin/env bash
+# kli-gen - Manifest generator: guided `kubectl create --dry-run=client -o yaml`
+#
+# Usage: kli-gen [KIND] [--name N] [-n NS] [--out FILE|-] [--force] [flags] [-- COMMAND...]
+# Workloads
+#   deployment  --image I [--replicas N] [--port P] [-- COMMAND...]
+#   statefulset --image I [--replicas N] [--port P] [--service-name S] [--storage 1Gi]
+#   daemonset   --image I [--port P]
+#   job         --image I [-- COMMAND...]
+#   cronjob     --image I --schedule 'CRON' [--restart OnFailure|Never] [-- COMMAND...]
+#   pod         --image I [--port P] [--env K=V]... [--restart Always|OnFailure|Never] [-- COMMAND...]
+# Network
+#   service     --tcp PORT:TARGET... [--type ClusterIP|NodePort|LoadBalancer|ExternalName] [--external-name DNS]
+#   ingress     --rule 'host/path=service:port[,tls[=secret]]'... [--class C]
+#   networkpolicy [--pod-selector K=V,...] [--from-selector K=V,...] [--port P]
+# Config and storage
+#   configmap   [--from-literal k=v]... [--from-file [key=]path]...
+#   secret      [--from-literal k=v]... [--from-file [key=]path]... [--type T]
+#   tls-secret  --cert FILE --key FILE
+#   docker-registry --docker-server S --docker-username U --docker-password P [--docker-email E]
+#   pvc         --storage 1Gi [--access-mode ReadWriteOnce] [--storage-class C]
+# Scaling and availability
+#   hpa         --target deployment/NAME --max N [--min N] [--cpu-percent P]
+#   pdb         --selector K=V,... --min-available N|--max-unavailable N
+# Access
+#   serviceaccount
+#   role, clusterrole  --verb V,... --resource R,... [--resource-name N]
+#   rolebinding --role R|--clusterrole R [--user U]... [--group G]... [--serviceaccount NS:SA]...
+#   clusterrolebinding --clusterrole R [--user U]... [--group G]... [--serviceaccount NS:SA]...
+# Cluster
+#   namespace
+#   quota       --hard K=V,... [--scopes S,...]
+#   priorityclass --value N [--global-default] [--preemption-policy P] [--description D]
+# kubectl generates every kind it can (create --dry-run=client, or run for a
+# pod); statefulset, daemonset, pvc, networkpolicy and hpa come from a template.
+# The YAML is written to a file. Nothing is ever applied to the cluster.
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=kli-ui
+source "$SCRIPT_DIR/kli-ui" || exit 1
+
+GEN_KINDS="deployment statefulset daemonset job cronjob pod service ingress networkpolicy configmap secret tls-secret docker-registry pvc hpa pdb serviceaccount role clusterrole rolebinding clusterrolebinding namespace quota priorityclass"
+
+gen_kind() {
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+        deploy|deployment|deployments) echo deployment ;;
+        sts|statefulset|statefulsets)  echo statefulset ;;
+        ds|daemonset|daemonsets)       echo daemonset ;;
+        job|jobs)                      echo job ;;
+        cj|cronjob|cronjobs)           echo cronjob ;;
+        po|pod|pods)                   echo pod ;;
+        svc|service|services)          echo service ;;
+        ing|ingress|ingresses)         echo ingress ;;
+        netpol|networkpolicy|networkpolicies) echo networkpolicy ;;
+        cm|configmap|configmaps)       echo configmap ;;
+        secret|secrets)                echo secret ;;
+        tls-secret|tls)                echo tls-secret ;;
+        docker-registry|registry-secret) echo docker-registry ;;
+        pvc|persistentvolumeclaim|persistentvolumeclaims) echo pvc ;;
+        hpa|horizontalpodautoscaler|horizontalpodautoscalers) echo hpa ;;
+        pdb|poddisruptionbudget|poddisruptionbudgets) echo pdb ;;
+        sa|serviceaccount|serviceaccounts) echo serviceaccount ;;
+        role|roles)                    echo role ;;
+        clusterrole|clusterroles)      echo clusterrole ;;
+        rolebinding|rolebindings)      echo rolebinding ;;
+        clusterrolebinding|clusterrolebindings) echo clusterrolebinding ;;
+        ns|namespace|namespaces)       echo namespace ;;
+        quota|resourcequota|resourcequotas) echo quota ;;
+        pc|priorityclass|priorityclasses) echo priorityclass ;;
+    esac
+}
+
+# Kinds without a namespace: -n is not passed, the wizard does not ask.
+gen_cluster_scoped() {
+    case "$1" in namespace|clusterrole|clusterrolebinding|priorityclass) return 0 ;; esac
+    return 1
+}
+
+# Picker rows: KIND <TAB> GROUP <TAB> what it is.
+gen_kind_rows() {
+    printf '%s\t%s\t%s\n' \
+        deployment         workload "Stateless application: pod template + replicas" \
+        statefulset        workload "Pods with a stable name and their own volume (databases)" \
+        daemonset          workload "One pod per node (agents, log collectors)" \
+        job                workload "Run to completion, once" \
+        cronjob            workload "Run a Job on a schedule" \
+        pod                workload "A single pod, no controller (debug, one-off)" \
+        service            network  "Stable name and IP in front of pods" \
+        ingress            network  "HTTP(S) routing from outside to a Service" \
+        networkpolicy      network  "Which pods may talk to which" \
+        configmap          config   "Configuration as key/value pairs" \
+        secret             config   "Sensitive key/value pairs (base64, not encrypted)" \
+        tls-secret         config   "A TLS certificate and its key" \
+        docker-registry    config   "Credentials to pull from a private registry" \
+        pvc                storage  "A request for a persistent volume" \
+        hpa                scaling  "Scale a Deployment on CPU usage" \
+        pdb                scaling  "How many pods may be down during maintenance" \
+        serviceaccount     access   "An identity for pods" \
+        role               access   "Permissions inside one namespace" \
+        clusterrole        access   "Permissions across the cluster" \
+        rolebinding        access   "Give a Role or ClusterRole in one namespace" \
+        clusterrolebinding access   "Give a ClusterRole across the cluster" \
+        namespace          cluster  "A namespace" \
+        quota              cluster  "Resource limits for a namespace (ResourceQuota)" \
+        priorityclass      cluster  "Scheduling priority for pods"
+}
+
+# K=V,K=V -> valid, or not. Label keys may carry a prefix (example.com/k).
+gen_valid_labels() { [[ "$1" =~ ^[A-Za-z0-9./_-]+=[A-Za-z0-9._-]*(,[A-Za-z0-9./_-]+=[A-Za-z0-9._-]*)*$ ]]; }
+
+# gen_labels_yaml "K=V,..." INDENT: one "k: v" line per label. Values are
+# quoted: "true" or "1" must stay strings.
+gen_labels_yaml() {
+    local IFS=',' kv
+    for kv in $1; do printf '%s%s: "%s"\n' "$2" "${kv%%=*}" "${kv#*=}"; done
+}
+
+# A value as a JSON / YAML double-quoted string.
+gen_quote() {
+    local v="${1//\\/\\\\}"
+    v="${v//\"/\\\"}"
+    printf '"%s"' "$v"
+}
+
+# gen_dockercfg: writes the registry credentials to GEN_DOCKERCFG, a 0600
+# file in a private directory (removed by the caller's EXIT trap).
+gen_dockercfg() {
+    local auth email=""
+    GEN_DOCKERCFG_DIR=$(umask 077; mktemp -d) || { echo "kli-gen: cannot create a temporary file" >&2; return 1; }
+    GEN_DOCKERCFG="$GEN_DOCKERCFG_DIR/dockerconfig.json"
+    auth=$(printf '%s:%s' "$G_DOCKER_USER" "$G_DOCKER_PASSWORD" | base64 | tr -d '\n')
+    [[ -n "$G_DOCKER_EMAIL" ]] && email=",\"email\":$(gen_quote "$G_DOCKER_EMAIL")"
+    (umask 077; printf '{"auths":{%s:{"username":%s,"password":%s%s,"auth":"%s"}}}' \
+        "$(gen_quote "$G_DOCKER_SERVER")" "$(gen_quote "$G_DOCKER_USER")" \
+        "$(gen_quote "$G_DOCKER_PASSWORD")" "$email" "$auth" > "$GEN_DOCKERCFG")
+}
+
+# gen_template KIND: the manifest of a kind kubectl cannot generate, from the
+# G_* values gen_build checked. Fields follow the API reference of each kind.
+gen_template() {
+    local ns_line="" app="$G_NAME" a
+    [[ -n "$G_NS" ]] && ns_line="  namespace: $G_NS"
+    case "$1" in
+        statefulset|daemonset)
+            if [[ "$1" == statefulset ]]; then
+                printf '%s\n' "apiVersion: apps/v1" "kind: StatefulSet"
+            else
+                printf '%s\n' "apiVersion: apps/v1" "kind: DaemonSet"
+            fi
+            printf '%s\n' "metadata:" "  name: $G_NAME"
+            [[ -n "$ns_line" ]] && printf '%s\n' "$ns_line"
+            printf '%s\n' "  labels:" "    app: $app" "spec:"
+            if [[ "$1" == statefulset ]]; then
+                printf '%s\n' "  serviceName: ${G_SERVICE_NAME:-$G_NAME}" "  replicas: ${G_REPLICAS:-1}"
+            fi
+            printf '%s\n' "  selector:" "    matchLabels:" "      app: $app" \
+                "  template:" "    metadata:" "      labels:" "        app: $app" \
+                "    spec:" "      containers:" "      - name: app" "        image: $G_IMAGE"
+            if [[ ${#G_CMD[@]} -gt 0 ]]; then
+                printf '%s\n' "        command:"
+                for a in "${G_CMD[@]}"; do printf '        - %s\n' "$(gen_quote "$a")"; done
+            fi
+            [[ -n "$G_PORT" ]] && printf '%s\n' "        ports:" "        - containerPort: $G_PORT"
+            if [[ "$1" == statefulset && -n "$G_STORAGE" ]]; then
+                printf '%s\n' "        volumeMounts:" "        - name: data" "          mountPath: /data" \
+                    "  volumeClaimTemplates:" "  - metadata:" "      name: data" "    spec:" \
+                    "      accessModes:" "      - ReadWriteOnce" "      resources:" "        requests:" \
+                    "          storage: $G_STORAGE"
+            fi ;;
+        pvc)
+            printf '%s\n' "apiVersion: v1" "kind: PersistentVolumeClaim" "metadata:" "  name: $G_NAME"
+            [[ -n "$ns_line" ]] && printf '%s\n' "$ns_line"
+            printf '%s\n' "spec:" "  accessModes:" "  - ${G_ACCESS_MODE:-ReadWriteOnce}" \
+                "  resources:" "    requests:" "      storage: $G_STORAGE"
+            [[ -n "$G_STORAGE_CLASS" ]] && printf '%s\n' "  storageClassName: $G_STORAGE_CLASS" ;;
+        networkpolicy)
+            printf '%s\n' "apiVersion: networking.k8s.io/v1" "kind: NetworkPolicy" "metadata:" "  name: $G_NAME"
+            [[ -n "$ns_line" ]] && printf '%s\n' "$ns_line"
+            printf '%s\n' "spec:"
+            if [[ -n "$G_POD_SELECTOR" ]]; then
+                printf '%s\n' "  podSelector:" "    matchLabels:"
+                gen_labels_yaml "$G_POD_SELECTOR" "      "
+            else
+                printf '%s\n' "  podSelector: {}"
+            fi
+            printf '%s\n' "  policyTypes:" "  - Ingress"
+            # Nothing allowed: no ingress rule at all, every connection in is denied.
+            if [[ -n "$G_FROM_SELECTOR" || -n "$G_PORT" ]]; then
+                printf '%s\n' "  ingress:"
+                if [[ -n "$G_FROM_SELECTOR" ]]; then
+                    printf '%s\n' "  - from:" "    - podSelector:" "        matchLabels:"
+                    gen_labels_yaml "$G_FROM_SELECTOR" "          "
+                    [[ -n "$G_PORT" ]] && printf '%s\n' "    ports:" "    - protocol: TCP" "      port: $G_PORT"
+                else
+                    printf '%s\n' "  - ports:" "    - protocol: TCP" "      port: $G_PORT"
+                fi
+            fi ;;
+        hpa)
+            printf '%s\n' "apiVersion: autoscaling/v2" "kind: HorizontalPodAutoscaler" "metadata:" "  name: $G_NAME"
+            [[ -n "$ns_line" ]] && printf '%s\n' "$ns_line"
+            printf '%s\n' "spec:" "  scaleTargetRef:" "    apiVersion: apps/v1" \
+                "    kind: $G_TARGET_KIND" "    name: $G_TARGET_NAME" \
+                "  minReplicas: ${G_MIN:-1}" "  maxReplicas: $G_MAX" \
+                "  metrics:" "  - type: Resource" "    resource:" "      name: cpu" \
+                "      target:" "        type: Utilization" "        averageUtilization: ${G_CPU:-80}" ;;
+    esac
+    # The last test of a branch may be false (an optional field left out).
+    return 0
+}
+gen_valid_name() { [[ "$1" =~ ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$ && ${#1} -le 253 ]]; }
+
+# gen_build: fills GEN_ARGV (what runs) and GEN_SHOWN (what is displayed and
+# audited: secret values masked) from the G_* variables. Returns 2 with a
+# message when a required value is missing.
+gen_build() {
+    local kind="$G_KIND" v
+    GEN_ARGV=(kubectl create); GEN_SHOWN=()
+    if ! gen_valid_name "$G_NAME"; then
+        echo "kli-gen: --name is required (lowercase letters, digits, '-' and '.')" >&2; return 2
+    fi
+    # A namespace is a DNS label: it also goes into the templates as is.
+    if [[ -n "$G_NS" ]] && ! [[ "$G_NS" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ && ${#G_NS} -le 63 ]]; then
+        echo "kli-gen: '$G_NS' is not a valid namespace (lowercase letters, digits and '-')" >&2; return 2
+    fi
+    case "$kind" in
+        deployment)
+            [[ -z "$G_IMAGE" ]] && { echo "kli-gen: deployment needs --image" >&2; return 2; }
+            GEN_ARGV+=(deployment "$G_NAME" "--image=$G_IMAGE")
+            if [[ -n "$G_REPLICAS" ]]; then
+                [[ "$G_REPLICAS" =~ ^[0-9]+$ ]] || { echo "kli-gen: --replicas must be a number" >&2; return 2; }
+                GEN_ARGV+=("--replicas=$G_REPLICAS")
+            fi
+            if [[ -n "$G_PORT" ]]; then
+                [[ "$G_PORT" =~ ^[0-9]+$ ]] || { echo "kli-gen: --port must be a number" >&2; return 2; }
+                GEN_ARGV+=("--port=$G_PORT")
+            fi ;;
+        service)
+            case "$(printf '%s' "${G_TYPE:-ClusterIP}" | tr '[:upper:]' '[:lower:]')" in
+                clusterip)    v=clusterip ;;
+                nodeport)     v=nodeport ;;
+                loadbalancer) v=loadbalancer ;;
+                externalname) v=externalname ;;
+                *) echo "kli-gen: --type must be ClusterIP, NodePort, LoadBalancer or ExternalName" >&2; return 2 ;;
+            esac
+            GEN_ARGV+=(service "$v" "$G_NAME")
+            if [[ "$v" == "externalname" ]]; then
+                [[ -z "$G_EXTERNAL" ]] && { echo "kli-gen: an ExternalName service needs --external-name" >&2; return 2; }
+                GEN_ARGV+=("--external-name=$G_EXTERNAL")
+            elif [[ ${#G_TCP[@]} -eq 0 ]]; then
+                echo "kli-gen: service needs at least one --tcp PORT:TARGETPORT" >&2; return 2
+            fi
+            for v in "${G_TCP[@]}"; do GEN_ARGV+=("--tcp=$v"); done ;;
+        ingress)
+            [[ ${#G_RULES[@]} -eq 0 ]] && { echo "kli-gen: ingress needs at least one --rule 'host/path=service:port'" >&2; return 2; }
+            GEN_ARGV+=(ingress "$G_NAME")
+            for v in "${G_RULES[@]}"; do GEN_ARGV+=("--rule=$v"); done
+            [[ -n "$G_CLASS" ]] && GEN_ARGV+=("--class=$G_CLASS") ;;
+        configmap|secret)
+            if [[ "$kind" == "secret" ]]; then
+                GEN_ARGV+=(secret generic "$G_NAME")
+                [[ -n "$G_TYPE" ]] && GEN_ARGV+=("--type=$G_TYPE")
+            else
+                GEN_ARGV+=(configmap "$G_NAME")
+            fi
+            for v in "${G_LITERALS[@]}"; do
+                [[ "$v" == *=* ]] || { echo "kli-gen: --from-literal expects key=value" >&2; return 2; }
+                GEN_ARGV+=("--from-literal=$v")
+            done
+            for v in "${G_FILES[@]}"; do GEN_ARGV+=("--from-file=$v"); done ;;
+        job)
+            [[ -z "$G_IMAGE" ]] && { echo "kli-gen: job needs --image" >&2; return 2; }
+            GEN_ARGV+=(job "$G_NAME" "--image=$G_IMAGE") ;;
+        cronjob)
+            [[ -z "$G_IMAGE" ]] && { echo "kli-gen: cronjob needs --image" >&2; return 2; }
+            [[ -z "$G_SCHEDULE" ]] && { echo "kli-gen: cronjob needs --schedule" >&2; return 2; }
+            GEN_ARGV+=(cronjob "$G_NAME" "--image=$G_IMAGE" "--schedule=$G_SCHEDULE")
+            [[ -n "$G_RESTART" ]] && GEN_ARGV+=("--restart=$G_RESTART") ;;
+        pod)
+            [[ -z "$G_IMAGE" ]] && { echo "kli-gen: pod needs --image" >&2; return 2; }
+            GEN_ARGV=(kubectl run "$G_NAME" "--image=$G_IMAGE")
+            if [[ -n "$G_PORT" ]]; then
+                [[ "$G_PORT" =~ ^[0-9]+$ ]] || { echo "kli-gen: --port must be a number" >&2; return 2; }
+                GEN_ARGV+=("--port=$G_PORT")
+            fi
+            for v in "${G_ENV[@]}"; do
+                [[ "$v" == *=* ]] || { echo "kli-gen: --env expects KEY=VALUE" >&2; return 2; }
+                GEN_ARGV+=("--env=$v")
+            done
+            if [[ -n "$G_RESTART" ]]; then
+                case "$G_RESTART" in Always|OnFailure|Never) ;; *)
+                    echo "kli-gen: --restart must be Always, OnFailure or Never" >&2; return 2 ;; esac
+                GEN_ARGV+=("--restart=$G_RESTART")
+            fi ;;
+        tls-secret)
+            [[ -z "$G_CERT" || -z "$G_KEY" ]] && { echo "kli-gen: tls-secret needs --cert and --key (PEM files)" >&2; return 2; }
+            GEN_ARGV+=(secret tls "$G_NAME" "--cert=$G_CERT" "--key=$G_KEY") ;;
+        docker-registry)
+            [[ -z "$G_DOCKER_SERVER" || -z "$G_DOCKER_USER" || -z "$G_DOCKER_PASSWORD" ]] && {
+                echo "kli-gen: docker-registry needs --docker-server, --docker-username and --docker-password" >&2; return 2; }
+            # The password never goes on kubectl's command line (ps shows it):
+            # the .dockerconfigjson kubectl would build is written to a private
+            # file, the same keys as `create secret docker-registry`.
+            gen_dockercfg || return 2
+            GEN_ARGV+=(secret generic "$G_NAME" --type=kubernetes.io/dockerconfigjson
+                "--from-file=.dockerconfigjson=$GEN_DOCKERCFG") ;;
+        serviceaccount|namespace)
+            GEN_ARGV+=("$kind" "$G_NAME") ;;
+        role|clusterrole)
+            [[ -z "$G_VERB" || -z "$G_RESOURCE" ]] && { echo "kli-gen: $kind needs --verb and --resource (e.g. --verb get,list --resource pods)" >&2; return 2; }
+            GEN_ARGV+=("$kind" "$G_NAME" "--verb=$G_VERB" "--resource=$G_RESOURCE")
+            [[ -n "$G_RESOURCE_NAME" ]] && GEN_ARGV+=("--resource-name=$G_RESOURCE_NAME") ;;
+        rolebinding|clusterrolebinding)
+            if [[ "$kind" == clusterrolebinding ]]; then
+                [[ -z "$G_CLUSTERROLE" ]] && { echo "kli-gen: clusterrolebinding needs --clusterrole" >&2; return 2; }
+                GEN_ARGV+=("$kind" "$G_NAME" "--clusterrole=$G_CLUSTERROLE")
+            else
+                if [[ -n "$G_ROLE" && -n "$G_CLUSTERROLE" ]] || [[ -z "$G_ROLE$G_CLUSTERROLE" ]]; then
+                    echo "kli-gen: rolebinding needs --role or --clusterrole (one of them)" >&2; return 2
+                fi
+                GEN_ARGV+=("$kind" "$G_NAME")
+                [[ -n "$G_ROLE" ]] && GEN_ARGV+=("--role=$G_ROLE")
+                [[ -n "$G_CLUSTERROLE" ]] && GEN_ARGV+=("--clusterrole=$G_CLUSTERROLE")
+            fi
+            if [[ ${#G_USERS[@]} -eq 0 && ${#G_GROUPS[@]} -eq 0 && ${#G_SAS[@]} -eq 0 ]]; then
+                echo "kli-gen: $kind needs a subject: --user, --group or --serviceaccount NS:NAME" >&2; return 2
+            fi
+            for v in "${G_USERS[@]}"; do GEN_ARGV+=("--user=$v"); done
+            for v in "${G_GROUPS[@]}"; do GEN_ARGV+=("--group=$v"); done
+            for v in "${G_SAS[@]}"; do
+                [[ "$v" == *:* ]] || { echo "kli-gen: --serviceaccount expects NAMESPACE:NAME" >&2; return 2; }
+                GEN_ARGV+=("--serviceaccount=$v")
+            done ;;
+        quota)
+            [[ -z "$G_HARD" ]] && { echo "kli-gen: quota needs --hard (e.g. --hard pods=10,requests.cpu=4)" >&2; return 2; }
+            GEN_ARGV+=(quota "$G_NAME" "--hard=$G_HARD")
+            [[ -n "$G_SCOPES" ]] && GEN_ARGV+=("--scopes=$G_SCOPES") ;;
+        priorityclass)
+            [[ "$G_VALUE" =~ ^-?[0-9]+$ ]] || { echo "kli-gen: priorityclass needs --value (an integer)" >&2; return 2; }
+            GEN_ARGV+=(priorityclass "$G_NAME" "--value=$G_VALUE")
+            (( G_GLOBAL_DEFAULT )) && GEN_ARGV+=("--global-default=true")
+            [[ -n "$G_PREEMPTION" ]] && GEN_ARGV+=("--preemption-policy=$G_PREEMPTION")
+            [[ -n "$G_DESCRIPTION" ]] && GEN_ARGV+=("--description=$G_DESCRIPTION") ;;
+        pdb)
+            [[ -z "$G_SELECTOR" ]] && { echo "kli-gen: pdb needs --selector (e.g. --selector app=web)" >&2; return 2; }
+            if [[ -n "$G_MIN_AVAILABLE" && -n "$G_MAX_UNAVAILABLE" ]] || [[ -z "$G_MIN_AVAILABLE$G_MAX_UNAVAILABLE" ]]; then
+                echo "kli-gen: pdb needs --min-available or --max-unavailable (one of them)" >&2; return 2
+            fi
+            GEN_ARGV+=(poddisruptionbudget "$G_NAME" "--selector=$G_SELECTOR")
+            [[ -n "$G_MIN_AVAILABLE" ]] && GEN_ARGV+=("--min-available=$G_MIN_AVAILABLE")
+            [[ -n "$G_MAX_UNAVAILABLE" ]] && GEN_ARGV+=("--max-unavailable=$G_MAX_UNAVAILABLE") ;;
+        statefulset|daemonset|pvc|networkpolicy|hpa)
+            gen_check_template "$kind" || return 2
+            GEN_ARGV=(gen_template "$kind")
+            # What the screen and the audit log show: the values that went in.
+            GEN_SHOWN=(kli-gen "$kind" --name "$G_NAME")
+            [[ -n "$G_NS" ]] && GEN_SHOWN+=(-n "$G_NS")
+            for v in image:"$G_IMAGE" replicas:"$G_REPLICAS" port:"$G_PORT" service-name:"$G_SERVICE_NAME" \
+                storage:"$G_STORAGE" access-mode:"$G_ACCESS_MODE" storage-class:"$G_STORAGE_CLASS" \
+                pod-selector:"$G_POD_SELECTOR" from-selector:"$G_FROM_SELECTOR" target:"$G_TARGET" \
+                min:"$G_MIN" max:"$G_MAX" cpu-percent:"$G_CPU"; do
+                [[ -n "${v#*:}" ]] && GEN_SHOWN+=("--${v%%:*}" "${v#*:}")
+            done
+            [[ ${#G_CMD[@]} -gt 0 ]] && GEN_SHOWN+=(-- "${G_CMD[@]}")
+            return 0 ;;
+        *)
+            echo "kli-gen: unknown kind '$kind' (one of: $GEN_KINDS)" >&2; return 2 ;;
+    esac
+    if [[ -n "$G_NS" ]] && ! gen_cluster_scoped "$kind"; then GEN_ARGV+=(-n "$G_NS"); fi
+    GEN_ARGV+=(--dry-run=client -o yaml)
+    if [[ ${#G_CMD[@]} -gt 0 ]]; then
+        case "$kind" in
+            deployment|job|cronjob) GEN_ARGV+=(-- "${G_CMD[@]}") ;;
+            # kubectl run: without --command the words become args, not the command.
+            pod) GEN_ARGV+=(--command -- "${G_CMD[@]}") ;;
+        esac
+    fi
+    for v in "${GEN_ARGV[@]}"; do
+        # Per-argument masking: the value may contain spaces, which a regex
+        # over the joined command line would only mask up to.
+        if [[ "$kind" == "secret" && "$v" == --from-literal=*=* ]]; then
+            v="${v#--from-literal=}"; v="--from-literal=${v%%=*}=REDACTED"
+        elif [[ "$v" == --docker-password=* ]]; then
+            v="--docker-password=REDACTED"
+        fi
+        GEN_SHOWN+=("$v")
+    done
+    return 0
+}
+
+# Values of the template kinds, checked before any YAML is written.
+gen_check_template() {
+    local n
+    # Options a template has no place for are refused, not dropped.
+    if [[ ${#G_CMD[@]} -gt 0 && "$1" != statefulset && "$1" != daemonset ]]; then
+        echo "kli-gen: $1 takes no command" >&2; return 1
+    fi
+    if [[ -n "$G_REPLICAS" && "$1" != statefulset ]]; then
+        echo "kli-gen: $1 takes no --replicas" >&2; return 1
+    fi
+    case "$1" in
+        statefulset|daemonset)
+            [[ -z "$G_IMAGE" ]] && { echo "kli-gen: $1 needs --image" >&2; return 1; }
+            [[ "$G_IMAGE" =~ ^[A-Za-z0-9./:@_-]+$ ]] || { echo "kli-gen: --image looks wrong: $G_IMAGE" >&2; return 1; } ;;
+    esac
+    for n in "$G_REPLICAS" "$G_PORT" "$G_MIN" "$G_MAX" "$G_CPU"; do
+        [[ -z "$n" || "$n" =~ ^[0-9]+$ ]] || { echo "kli-gen: '$n' must be a number" >&2; return 1; }
+    done
+    if [[ -n "$G_STORAGE" && ! "$G_STORAGE" =~ ^[0-9]+(\.[0-9]+)?(Ki|Mi|Gi|Ti|Pi|k|M|G|T|P)?$ ]]; then
+        echo "kli-gen: --storage is a size such as 1Gi or 500Mi" >&2; return 1
+    fi
+    for n in "$G_SERVICE_NAME" "$G_STORAGE_CLASS"; do
+        [[ -z "$n" ]] || gen_valid_name "$n" || { echo "kli-gen: '$n' is not a valid name" >&2; return 1; }
+    done
+    case "$1" in
+        pvc)
+            [[ -z "$G_STORAGE" ]] && { echo "kli-gen: pvc needs --storage (e.g. 1Gi)" >&2; return 1; }
+            case "${G_ACCESS_MODE:-ReadWriteOnce}" in
+                ReadWriteOnce|ReadOnlyMany|ReadWriteMany|ReadWriteOncePod) ;;
+                *) echo "kli-gen: --access-mode is ReadWriteOnce, ReadOnlyMany, ReadWriteMany or ReadWriteOncePod" >&2; return 1 ;;
+            esac ;;
+        networkpolicy)
+            for n in "$G_POD_SELECTOR" "$G_FROM_SELECTOR"; do
+                [[ -z "$n" ]] || gen_valid_labels "$n" || { echo "kli-gen: selectors are KEY=VALUE[,KEY=VALUE]: $n" >&2; return 1; }
+            done ;;
+        hpa)
+            [[ -z "$G_MAX" ]] && { echo "kli-gen: hpa needs --max" >&2; return 1; }
+            case "$G_TARGET" in
+                deployment/*|deploy/*) G_TARGET_KIND=Deployment ;;
+                statefulset/*|sts/*)   G_TARGET_KIND=StatefulSet ;;
+                *) echo "kli-gen: hpa needs --target deployment/NAME or statefulset/NAME" >&2; return 1 ;;
+            esac
+            G_TARGET_NAME="${G_TARGET#*/}"
+            gen_valid_name "$G_TARGET_NAME" || { echo "kli-gen: '$G_TARGET_NAME' is not a valid name" >&2; return 1; }
+            (( ${G_MIN:-1} <= G_MAX )) || { echo "kli-gen: --min is above --max" >&2; return 1; } ;;
+    esac
+    return 0
+}
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+G_KIND=""; G_NAME=""; G_NS=""; G_IMAGE=""; G_REPLICAS=""; G_PORT=""; G_TYPE=""; G_EXTERNAL=""
+G_CLASS=""; G_SCHEDULE=""; G_RESTART=""; OUT=""; FORCE=0
+G_TCP=(); G_RULES=(); G_LITERALS=(); G_FILES=(); G_CMD=()
+G_ENV=(); G_USERS=(); G_GROUPS=(); G_SAS=()
+G_CERT=""; G_KEY=""; G_DOCKER_SERVER=""; G_DOCKER_USER=""; G_DOCKER_PASSWORD=""; G_DOCKER_EMAIL=""
+G_VERB=""; G_RESOURCE=""; G_RESOURCE_NAME=""; G_ROLE=""; G_CLUSTERROLE=""
+G_HARD=""; G_SCOPES=""; G_VALUE=""; G_GLOBAL_DEFAULT=0; G_PREEMPTION=""; G_DESCRIPTION=""
+G_SELECTOR=""; G_MIN_AVAILABLE=""; G_MAX_UNAVAILABLE=""
+G_SERVICE_NAME=""; G_STORAGE=""; G_ACCESS_MODE=""; G_STORAGE_CLASS=""
+G_POD_SELECTOR=""; G_FROM_SELECTOR=""; G_TARGET=""; G_MIN=""; G_MAX=""; G_CPU=""
+
+need() { [[ $# -ge 2 ]] || { echo "kli-gen: $1 needs a value" >&2; exit 2; }; }
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --name)          need "$@"; G_NAME="$2"; shift 2 ;;
+        -n|--namespace)  need "$@"; G_NS="$2"; shift 2 ;;
+        --image)         need "$@"; G_IMAGE="$2"; shift 2 ;;
+        --replicas)      need "$@"; G_REPLICAS="$2"; shift 2 ;;
+        --port)          need "$@"; G_PORT="$2"; shift 2 ;;
+        --tcp)           need "$@"; G_TCP+=("$2"); shift 2 ;;
+        --type)          need "$@"; G_TYPE="$2"; shift 2 ;;
+        --external-name) need "$@"; G_EXTERNAL="$2"; shift 2 ;;
+        --rule)          need "$@"; G_RULES+=("$2"); shift 2 ;;
+        --class)         need "$@"; G_CLASS="$2"; shift 2 ;;
+        --from-literal)  need "$@"; G_LITERALS+=("$2"); shift 2 ;;
+        --from-file)     need "$@"; G_FILES+=("$2"); shift 2 ;;
+        --schedule)      need "$@"; G_SCHEDULE="$2"; shift 2 ;;
+        --restart)       need "$@"; G_RESTART="$2"; shift 2 ;;
+        --env)           need "$@"; G_ENV+=("$2"); shift 2 ;;
+        --cert)          need "$@"; G_CERT="$2"; shift 2 ;;
+        --key)           need "$@"; G_KEY="$2"; shift 2 ;;
+        --docker-server)   need "$@"; G_DOCKER_SERVER="$2"; shift 2 ;;
+        --docker-username) need "$@"; G_DOCKER_USER="$2"; shift 2 ;;
+        --docker-password) need "$@"; G_DOCKER_PASSWORD="$2"; shift 2 ;;
+        --docker-email)    need "$@"; G_DOCKER_EMAIL="$2"; shift 2 ;;
+        --verb)          need "$@"; G_VERB="$2"; shift 2 ;;
+        --resource)      need "$@"; G_RESOURCE="$2"; shift 2 ;;
+        --resource-name) need "$@"; G_RESOURCE_NAME="$2"; shift 2 ;;
+        --role)          need "$@"; G_ROLE="$2"; shift 2 ;;
+        --clusterrole)   need "$@"; G_CLUSTERROLE="$2"; shift 2 ;;
+        --user)          need "$@"; G_USERS+=("$2"); shift 2 ;;
+        --group)         need "$@"; G_GROUPS+=("$2"); shift 2 ;;
+        --serviceaccount) need "$@"; G_SAS+=("$2"); shift 2 ;;
+        --hard)          need "$@"; G_HARD="$2"; shift 2 ;;
+        --scopes)        need "$@"; G_SCOPES="$2"; shift 2 ;;
+        --value)         need "$@"; G_VALUE="$2"; shift 2 ;;
+        --global-default) G_GLOBAL_DEFAULT=1; shift ;;
+        --preemption-policy) need "$@"; G_PREEMPTION="$2"; shift 2 ;;
+        --description)   need "$@"; G_DESCRIPTION="$2"; shift 2 ;;
+        --selector)      need "$@"; G_SELECTOR="$2"; shift 2 ;;
+        --min-available) need "$@"; G_MIN_AVAILABLE="$2"; shift 2 ;;
+        --max-unavailable) need "$@"; G_MAX_UNAVAILABLE="$2"; shift 2 ;;
+        --service-name)  need "$@"; G_SERVICE_NAME="$2"; shift 2 ;;
+        --storage)       need "$@"; G_STORAGE="$2"; shift 2 ;;
+        --access-mode)   need "$@"; G_ACCESS_MODE="$2"; shift 2 ;;
+        --storage-class) need "$@"; G_STORAGE_CLASS="$2"; shift 2 ;;
+        --pod-selector)  need "$@"; G_POD_SELECTOR="$2"; shift 2 ;;
+        --from-selector) need "$@"; G_FROM_SELECTOR="$2"; shift 2 ;;
+        --target)        need "$@"; G_TARGET="$2"; shift 2 ;;
+        --min)           need "$@"; G_MIN="$2"; shift 2 ;;
+        --max)           need "$@"; G_MAX="$2"; shift 2 ;;
+        --cpu-percent)   need "$@"; G_CPU="$2"; shift 2 ;;
+        --out)           need "$@"; OUT="$2"; shift 2 ;;
+        --force)         FORCE=1; shift ;;
+        --)              shift; G_CMD=("$@"); break ;;
+        -h|--help)       sed -n '4,40p' "$SCRIPT_DIR/kli-gen" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -*)              echo "kli-gen: unknown flag '$1' (see kli-gen --help)" >&2; exit 2 ;;
+        *)
+            if [[ -z "$G_KIND" ]]; then
+                G_KIND=$(gen_kind "$1")
+                [[ -z "$G_KIND" ]] && { echo "kli-gen: unknown kind '$1' (one of: $GEN_KINDS)" >&2; exit 2; }
+            fi
+            shift ;;
+    esac
+done
+
+command -v kubectl >/dev/null 2>&1 || { echo "kli-gen: kubectl is required" >&2; exit 1; }
+
+# The wizard only runs with a terminal on both ends and when --name was not
+# given: a scripted call must never block on a prompt.
+INTERACTIVE=0
+[[ -t 0 && -t 1 && -z "$G_NAME" ]] && INTERACTIVE=1
+
+ask() {
+    local label="$1" default="${2:-}" answer
+    echo -ne "  ${B}$label${NC}${default:+ ${D}[$default]${NC}}: " >&2
+    read -r answer
+    printf '%s' "${answer:-$default}"
+}
+
+if (( INTERACTIVE )); then
+    if [[ -z "$G_KIND" ]]; then
+        kli_check_fzf || exit 1
+        # Cleared, not drawn on: fzf does not repaint its padding.
+        kli_clear
+        G_KIND=$(gen_kind_rows | awk -F'\t' '{ printf "%-20s %-10s %s\n", $1, $2, $3 }' | \
+            fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS --no-sort \
+                --header="$(printf '%-20s %-10s %s' KIND GROUP WHAT)" \
+                --header-label=" GENERATOR — WHAT DO YOU WANT TO CREATE? " --input-label=" Kind " \
+                --border-label=" esc: return • enter: start the wizard • nothing is applied " \
+                --preview-window=right:50%:border-left:wrap \
+                --preview "bash $SCRIPT_DIR/kli-engine concept {1}" | awk '{print $1}')
+        [[ -z "$G_KIND" ]] && exit 0
+    fi
+    kli_clear; draw_status_bar "generate $G_KIND"
+    echo -e "\n  ${D}Answer the questions; enter keeps the [default]. Nothing is applied.${NC}\n"
+    while ! gen_valid_name "$G_NAME"; do G_NAME=$(ask "Name"); done
+    if [[ -z "$G_NS" ]] && ! gen_cluster_scoped "$G_KIND"; then
+        G_NS=$(ask "Namespace (empty: not set in the manifest)")
+    fi
+    case "$G_KIND" in
+        deployment)
+            [[ -z "$G_IMAGE" ]] && G_IMAGE=$(ask "Image" "nginx:alpine")
+            [[ -z "$G_REPLICAS" ]] && G_REPLICAS=$(ask "Replicas" "1")
+            [[ -z "$G_PORT" ]] && G_PORT=$(ask "Container port (empty: none)") ;;
+        service)
+            [[ -z "$G_TYPE" ]] && G_TYPE=$(ask "Type (ClusterIP, NodePort, LoadBalancer, ExternalName)" "ClusterIP")
+            if [[ "$(printf '%s' "$G_TYPE" | tr '[:upper:]' '[:lower:]')" == "externalname" ]]; then
+                [[ -z "$G_EXTERNAL" ]] && G_EXTERNAL=$(ask "External DNS name")
+            elif [[ ${#G_TCP[@]} -eq 0 ]]; then
+                G_TCP=("$(ask "Ports as PORT:TARGETPORT" "80:8080")")
+            fi
+            echo -e "  ${D}kubectl sets the selector to app=$G_NAME: make it match your pod labels.${NC}" ;;
+        ingress)
+            if [[ ${#G_RULES[@]} -eq 0 ]]; then
+                H=$(ask "Host" "example.com"); P=$(ask "Path ('/*' = prefix match)" "/*")
+                S=$(ask "Backend service" "$G_NAME"); SP=$(ask "Backend service port" "80")
+                G_RULES=("$H$P=$S:$SP")
+            fi
+            [[ -z "$G_CLASS" ]] && G_CLASS=$(ask "IngressClass (empty: cluster default)") ;;
+        configmap)
+            while :; do
+                L=$(ask "Entry key=value (empty to finish)")
+                [[ -z "$L" ]] && break
+                [[ "$L" == *=* ]] && G_LITERALS+=("$L")
+            done ;;
+        secret)
+            while :; do
+                K=$(ask "Key (empty to finish)")
+                [[ -z "$K" ]] && break
+                echo -ne "  ${B}Value for $K${NC} ${D}(hidden)${NC}: " >&2
+                read -r -s SV; echo >&2
+                G_LITERALS+=("$K=$SV")
+            done
+            unset SV ;;
+        job)
+            [[ -z "$G_IMAGE" ]] && G_IMAGE=$(ask "Image" "busybox")
+            if [[ ${#G_CMD[@]} -eq 0 ]]; then
+                C=$(ask "Command (empty: image default)")
+                # shellcheck disable=SC2206  # a typed command line: plain word splitting is the intent
+                [[ -n "$C" ]] && G_CMD=($C)
+            fi ;;
+        cronjob)
+            [[ -z "$G_IMAGE" ]] && G_IMAGE=$(ask "Image" "busybox")
+            [[ -z "$G_SCHEDULE" ]] && G_SCHEDULE=$(ask "Schedule (cron: min hour dom month dow)" "*/5 * * * *")
+            if [[ ${#G_CMD[@]} -eq 0 ]]; then
+                C=$(ask "Command (empty: image default)")
+                # shellcheck disable=SC2206
+                [[ -n "$C" ]] && G_CMD=($C)
+            fi ;;
+        statefulset)
+            [[ -z "$G_IMAGE" ]] && G_IMAGE=$(ask "Image" "postgres:16")
+            [[ -z "$G_REPLICAS" ]] && G_REPLICAS=$(ask "Replicas" "1")
+            [[ -z "$G_PORT" ]] && G_PORT=$(ask "Container port (empty: none)")
+            [[ -z "$G_SERVICE_NAME" ]] && G_SERVICE_NAME=$(ask "Headless Service that names the pods" "$G_NAME")
+            [[ -z "$G_STORAGE" ]] && G_STORAGE=$(ask "Volume per pod, mounted on /data (e.g. 1Gi; empty: none)") ;;
+        daemonset)
+            [[ -z "$G_IMAGE" ]] && G_IMAGE=$(ask "Image" "busybox")
+            [[ -z "$G_PORT" ]] && G_PORT=$(ask "Container port (empty: none)") ;;
+        pod)
+            [[ -z "$G_IMAGE" ]] && G_IMAGE=$(ask "Image" "busybox")
+            [[ -z "$G_PORT" ]] && G_PORT=$(ask "Container port (empty: none)")
+            [[ -z "$G_RESTART" ]] && G_RESTART=$(ask "Restart policy (Always, OnFailure, Never)" "Always")
+            if [[ ${#G_CMD[@]} -eq 0 ]]; then
+                C=$(ask "Command (empty: image default)")
+                # shellcheck disable=SC2206
+                [[ -n "$C" ]] && G_CMD=($C)
+            fi ;;
+        networkpolicy)
+            echo -e "  ${D}Only incoming traffic is filtered. With no allowed source and no port, every connection in is denied.${NC}"
+            [[ -z "$G_POD_SELECTOR" ]] && G_POD_SELECTOR=$(ask "Pods it applies to, KEY=VALUE (empty: every pod of the namespace)")
+            [[ -z "$G_FROM_SELECTOR" ]] && G_FROM_SELECTOR=$(ask "Allow from pods with KEY=VALUE (empty: from anywhere, if a port is set)")
+            [[ -z "$G_PORT" ]] && G_PORT=$(ask "Allowed TCP port (empty: every port)") ;;
+        tls-secret)
+            [[ -z "$G_CERT" ]] && G_CERT=$(ask "Certificate file (PEM)" "tls.crt")
+            [[ -z "$G_KEY" ]] && G_KEY=$(ask "Private key file (PEM)" "tls.key") ;;
+        docker-registry)
+            [[ -z "$G_DOCKER_SERVER" ]] && G_DOCKER_SERVER=$(ask "Registry server" "https://index.docker.io/v1/")
+            [[ -z "$G_DOCKER_USER" ]] && G_DOCKER_USER=$(ask "Username")
+            if [[ -z "$G_DOCKER_PASSWORD" ]]; then
+                echo -ne "  ${B}Password or token${NC} ${D}(hidden)${NC}: " >&2
+                read -r -s G_DOCKER_PASSWORD; echo >&2
+            fi
+            [[ -z "$G_DOCKER_EMAIL" ]] && G_DOCKER_EMAIL=$(ask "Email (empty: none)") ;;
+        pvc)
+            [[ -z "$G_STORAGE" ]] && G_STORAGE=$(ask "Size" "1Gi")
+            [[ -z "$G_ACCESS_MODE" ]] && G_ACCESS_MODE=$(ask "Access mode (ReadWriteOnce, ReadOnlyMany, ReadWriteMany, ReadWriteOncePod)" "ReadWriteOnce")
+            [[ -z "$G_STORAGE_CLASS" ]] && G_STORAGE_CLASS=$(ask "StorageClass (empty: cluster default)") ;;
+        hpa)
+            [[ -z "$G_TARGET" ]] && G_TARGET=$(ask "What to scale (deployment/NAME or statefulset/NAME)" "deployment/$G_NAME")
+            [[ -z "$G_MIN" ]] && G_MIN=$(ask "Minimum replicas" "1")
+            [[ -z "$G_MAX" ]] && G_MAX=$(ask "Maximum replicas" "5")
+            [[ -z "$G_CPU" ]] && G_CPU=$(ask "Target CPU usage, % of the requests" "80")
+            echo -e "  ${D}The pods need CPU requests, and the cluster metrics-server, for this to scale.${NC}" ;;
+        pdb)
+            [[ -z "$G_SELECTOR" ]] && G_SELECTOR=$(ask "Pods it protects, KEY=VALUE" "app=$G_NAME")
+            if [[ -z "$G_MIN_AVAILABLE$G_MAX_UNAVAILABLE" ]]; then
+                G_MIN_AVAILABLE=$(ask "Pods that must stay up (number or %; empty: give the maximum down instead)" "1")
+                [[ -z "$G_MIN_AVAILABLE" ]] && G_MAX_UNAVAILABLE=$(ask "Pods that may be down at once (number or %)" "1")
+            fi ;;
+        role|clusterrole)
+            [[ -z "$G_VERB" ]] && G_VERB=$(ask "Verbs, comma-separated" "get,list,watch")
+            [[ -z "$G_RESOURCE" ]] && G_RESOURCE=$(ask "Resources, comma-separated" "pods")
+            [[ -z "$G_RESOURCE_NAME" ]] && G_RESOURCE_NAME=$(ask "Only these object names (empty: all)") ;;
+        rolebinding|clusterrolebinding)
+            if [[ -z "$G_ROLE$G_CLUSTERROLE" ]]; then
+                if [[ "$G_KIND" == rolebinding ]]; then
+                    G_ROLE=$(ask "Role to give (empty: a ClusterRole instead)")
+                    [[ -z "$G_ROLE" ]] && G_CLUSTERROLE=$(ask "ClusterRole to give" "view")
+                else
+                    G_CLUSTERROLE=$(ask "ClusterRole to give" "view")
+                fi
+            fi
+            if [[ ${#G_USERS[@]} -eq 0 && ${#G_GROUPS[@]} -eq 0 && ${#G_SAS[@]} -eq 0 ]]; then
+                C=$(ask "To a ServiceAccount, as NAMESPACE:NAME (empty: a user)")
+                if [[ -n "$C" ]]; then G_SAS=("$C"); else
+                    C=$(ask "To a user (empty: a group)")
+                    if [[ -n "$C" ]]; then G_USERS=("$C"); else
+                        C=$(ask "To a group"); [[ -n "$C" ]] && G_GROUPS=("$C")
+                    fi
+                fi
+            fi ;;
+        quota)
+            [[ -z "$G_HARD" ]] && G_HARD=$(ask "Limits, KEY=VALUE comma-separated" "pods=20,requests.cpu=4,requests.memory=8Gi,limits.cpu=8,limits.memory=16Gi") ;;
+        priorityclass)
+            [[ -z "$G_VALUE" ]] && G_VALUE=$(ask "Value (higher goes first)" "1000")
+            [[ -z "$G_DESCRIPTION" ]] && G_DESCRIPTION=$(ask "Description (empty: none)") ;;
+    esac
+    echo
+fi
+
+if [[ -z "$G_KIND" ]]; then
+    echo "kli-gen: which kind? One of: $GEN_KINDS (see kli-gen --help)" >&2; exit 2
+fi
+if (( INTERACTIVE )); then
+    # In the frame: from the menu, a message on stderr is redrawn over at once.
+    GEN_ERR=$(mktemp) || exit 1
+    gen_build 2> "$GEN_ERR"; RC=$?
+    if (( RC != 0 )); then
+        ERR=()
+        while IFS= read -r l || [[ -n "$l" ]]; do ERR+=("${R}${ICON_ERR}${NC} ${l#kli-gen: }"); done < "$GEN_ERR"
+        rm -f "$GEN_ERR"
+        kli_notice "GENERATOR · $G_KIND" "${ERR[@]}" "" "${D}Nothing was written. Start again from the menu.${NC}"
+        exit "$RC"
+    fi
+    rm -f "$GEN_ERR"
+else
+    gen_build || exit $?
+fi
+
+[[ -z "$OUT" ]] && OUT="./$G_NAME-$G_KIND.yaml"
+# With --out -, stdout carries the YAML only: everything else goes to stderr.
+MSG=1; [[ "$OUT" == "-" ]] && MSG=2
+
+if [[ "$OUT" != "-" && -e "$OUT" && $FORCE -eq 0 ]]; then
+    if (( INTERACTIVE )); then
+        kli_confirm "$OUT" "$OUT exists. Overwrite?" || exit 1
+    else
+        echo "kli-gen: $OUT already exists (use --force to overwrite)" >&2; exit 1
+    fi
+fi
+
+TMP=$(mktemp -d) || exit 1
+trap 'rm -rf "$TMP" ${GEN_DOCKERCFG_DIR:+"$GEN_DOCKERCFG_DIR"}' EXIT
+LINE=$(kli_cmdline "${GEN_SHOWN[@]}")
+
+# Not kli_run: stdout is the manifest, and the secret values must stay out of
+# the terminal and the audit log.
+{
+    echo -e "${G}${ICON_ARROW}${NC} Executing: ${B}$LINE${NC}\n"
+    kli_learn_on && bash "$SCRIPT_DIR/kli-engine" explain-cmd "${GEN_SHOWN[@]}"
+} >&$MSG
+"${GEN_ARGV[@]}" > "$TMP/out.yaml" 2> "$TMP/err"
+RC=$?
+kli_audit "$RC" "$LINE"
+if [[ $RC -ne 0 || ! -s "$TMP/out.yaml" ]]; then
+    if (( INTERACTIVE )); then
+        # Shown in the frame: from the menu, printed text would be redrawn over.
+        ERR=("${R}${ICON_ERR}${NC} kubectl refused these values:" "")
+        while IFS= read -r l || [[ -n "$l" ]]; do ERR+=("  $l"); done < <(head -n 5 "$TMP/err" | kli_redact)
+        ERR+=("" "${D}$LINE${NC}")
+        kli_notice "GENERATOR · $G_KIND" "${ERR[@]}"
+        exit 1
+    fi
+    echo -e "${R}${ICON_ERR}${NC} kubectl refused these values:" >&2
+    head -n 5 "$TMP/err" | kli_redact | sed 's/^/  /' >&2
+    exit 1
+fi
+
+if [[ "$OUT" == "-" ]]; then
+    cat "$TMP/out.yaml"
+    exit 0
+fi
+
+# Secrets are only base64-encoded: keep the file private from the start.
+IS_SECRET=0
+case "$G_KIND" in secret|tls-secret|docker-registry) IS_SECRET=1 ;; esac
+# Created anew: truncating an existing file would keep its old mode.
+if (( IS_SECRET )); then
+    rm -f "$OUT" 2>/dev/null
+    (umask 077; : > "$OUT") 2>/dev/null
+fi
+if ! cat "$TMP/out.yaml" > "$OUT" 2>/dev/null; then
+    echo "kli-gen: cannot write $OUT" >&2; exit 1
+fi
+
+DONE=("${G}${ICON_OK}${NC} Wrote ${B}$OUT${NC} ${D}($(wc -l < "$OUT" | tr -d ' ') lines). Nothing was applied.${NC}")
+if (( IS_SECRET )); then
+    DONE+=("${Y}${ICON_WARN}${NC} The values in this file are base64-encoded, not encrypted: do not commit it.")
+fi
+if [[ "$G_KIND" == "service" && "${GEN_ARGV[3]}" != "externalname" ]]; then
+    DONE+=("${ICON_INFO} ${D}The selector is app=$G_NAME: it must match the labels of your pods.${NC}")
+fi
+DONE+=("" "${D}Next, when you are ready:${NC}"
+    "  ${CY}kubectl apply --dry-run=server -f $OUT${NC}   ${D}# validate against the cluster${NC}"
+    "  ${CY}kubectl diff -f $OUT${NC}                     ${D}# see what would change${NC}"
+    "  ${CY}kubectl apply -f $OUT${NC}")
+
+if (( INTERACTIVE )); then
+    # In the frame, with the manifest itself, until enter or esc: from the
+    # menu, printed text would be redrawn over at once. A Secret's values stay
+    # off the screen.
+    DONE+=("" "${D}Generated with:${NC} $LINE")
+    if (( ! IS_SECRET )); then
+        DONE+=("" "${D}── $OUT ──${NC}")
+        while IFS= read -r l || [[ -n "$l" ]]; do DONE+=("$l"); done < "$OUT"
+    fi
+    kli_notice "GENERATOR · $G_KIND" "${DONE[@]}"
+    exit 0
+fi
+printf '%b\n' "${DONE[@]}"
+exit 0

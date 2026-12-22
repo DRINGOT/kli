@@ -1,0 +1,1124 @@
+#!/usr/bin/env bash
+# kli - Universal Kubernetes CLI Interface (GPLv3)
+
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.0")
+
+# --- COMMAND TABLE ---
+# name|args|description|module [fixed args]|help section (as in the home menu)
+# Single source of truth for dispatch, --help, --info and shell completion.
+kli_commands() {
+    cat <<'EOF'
+ctx|[name]|Switch cluster context|kli-ctx|SESSION
+kubeconfig|[--plain / use / rename / namespace / delete / prune / merge / edit / backups / restore]|Kubeconfig: contexts by file, rename, delete, merge, edit (backed up)|kli-kubeconfig|SESSION
+ns|[name]|Switch active namespace|kli-ns|SESSION
+top|[query]|Live pod CPU/MEM usage, all namespaces|kli-top|DIAGNOSE
+nodes|[query / conditions / drain-plan <node> / cordon, uncordon, drain <node>]|Node dashboard, conditions, safe cordon/drain|kli-node|DIAGNOSE
+search|[query]|One list of pods, workloads, services, jobs in every namespace|kli-search|EXPLORE
+find|[resource] [query]|Search resources across all namespaces|kli-find|EXPLORE
+health|[--plain]|Cluster health: everything broken on one screen|kli-health|DIAGNOSE
+restarts|[--plain]|Pods ranked by restart count|kli-health --restarts|DIAGNOSE
+events|[namespace] [--all-types] [--plain]|Live Warning events|kli-events|DIAGNOSE
+doctor|[kind/name] [-n ns] [--plain]|Diagnose a failing workload|kli-doctor|DIAGNOSE
+app|<kind>/<name> [-n ns] [--plain]|Application view: everything behind one workload|kli-app|EXPLORE
+changes|<kind>/<name> [-n ns] [--since 7d] [--plain]|What changed: deploys, config, scaling and events, newest first|kli-changes|DIAGNOSE
+compare|<kind>/<name> [-n ns] --with <context> [--with-namespace ns] [--plain]|Compare a workload between two contexts|kli-compare|DIAGNOSE
+secret|<name> [-n ns] [--key k --reveal / --copy] [--plain]|Secret keys, values masked; reveal one on demand (audited)|kli-secret|EXPLORE
+logs|[-n ns] [--pod p / --workload kind/name] [--previous] [--since d] [--search]|Logs: previous, multi-pod, search, time window|kli-logs|EXPLORE
+exec|[-n ns] [query]|Shell inside a pod (bash, then sh)|kli-exec|EXPLORE
+debug|[-n ns] [--pod p / --node n]|Ephemeral debug container|kli-debug|EXPLORE
+pf|[list / stop / start]|Port-forward manager|kli-pf|PLATFORM
+restart|[-n ns] [query]|Rolling restart a workload|kli-restart|PLATFORM
+jobs|[-n ns] [--plain]|Jobs and CronJobs: status, trigger, suspend|kli-jobs|PLATFORM
+storage|[--plain]|PVCs, bound volumes and consumers|kli-storage|PLATFORM
+certs|[--plain]|TLS certificate expiry|kli-certs|PLATFORM
+hpa|[--plain]|HorizontalPodAutoscalers: current vs target|kli-hpa|PLATFORM
+argo|[--plain]|ArgoCD applications: sync and health|kli-argo apps|PLATFORM
+rollouts|[--plain]|Argo Rollouts status and actions|kli-argo rollouts|PLATFORM
+crd|[name / gmp] [--plain]|Browse CRDs and their instances|kli-crd|PLATFORM
+waste|[--plain]|Requests vs actual usage per workload|kli-waste waste|PLATFORM
+cost|[--plain]|Estimated monthly cost per namespace/workload|kli-waste cost|PLATFORM
+rightsize|[--plain]|Right-sizing suggestions as Git patches|kli-waste rightsize|PLATFORM
+idle|[--plain]|Idle and orphaned resources|kli-waste idle|PLATFORM
+gke|[detect / clusters / pools / wi / gateway / logs / spot / upgrade / ips]|GKE module|kli-gke|PLATFORM
+gen|[kind]|Manifest generator (writes YAML, never applies)|kli-gen|LEARN
+quiz|[--count n] [--level 1-3]|Practice kubectl on the live cluster (nothing is run)|kli-quiz|LEARN
+lab|list / start <id> / check / hint / solution / reset / status / shell / install <path> / down|Local break/fix scenarios on kind|kli-lab|LEARN
+cheatsheet|[--export file.md]|Personal cheat sheet from your history|kli-audit --cheatsheet|LEARN
+audit|[--plain]|Browse the audit log|kli-audit|SESSION
+lang|[auto / en / fr / es / zh / ja / ar]|Interface language|kli-lang|SESSION
+cp|[-n ns]|Copy files to/from a pod|kli-cp|EXPLORE
+apply|[file]|Apply a YAML/JSON manifest|kli-apply|PLATFORM
+EOF
+}
+
+if [[ "${1:-}" == "--commands" ]]; then
+    kli_commands | cut -d'|' -f1,3 | tr '|' ':'
+    exit 0
+fi
+
+# --- HOME MENU ---
+# label|target|preview text (\n separated)|group|one-line description|id
+# The label is the key used to dispatch; the id names the entry in catalogs.
+kli_home_entries() {
+    cat <<'EOF'
+SEARCH|kli-search|Find an object, then act on it.\n\n  Type any part of a name, a namespace or a kind:\n  pods, workloads, services and jobs of every\n  namespace are in one list.\n\n  › enter   actions for the object\n  › ctrl+l  logs        › ctrl+d  describe\n  › ctrl+x  doctor      › ctrl+y  yaml\n  › ctrl+s  shell|EXPLORE|type a name, then act on it|search
+COMMAND EXPLORER|@explorer|Navigate your cluster interactively.\n\n  › Select a namespace\n  › Choose an action: get · describe · logs · exec · edit…\n  › Pick a resource type & instance\n\nEvery action prints the real kubectl command it runs.|EXPLORE|guided: namespace › action|command-explorer
+LOGS|kli-logs|Pod and workload logs.\n\n  › current / previous (last crash)\n  › all pods of a workload, prefixed\n  › time window and search|EXPLORE|pod and workload logs|logs
+CLUSTER HEALTH|kli-health|Everything that is broken, on one screen.\n\n  › Pods not Running, with the reason\n  › Recent restarts, failed Jobs, Pending PVCs\n  › NotReady / pressured nodes\n  › Warning events from the last 15 min\n\n  kubectl get pods,jobs,pvc,nodes,events -A|DIAGNOSE|what is broken right now|cluster-health
+DOCTOR|kli-doctor|Diagnose a failing workload.\n\n  › Collects status, events and previous logs\n  › Matches known failure patterns\n  › Ranks likely causes\n  › Suggests the next kubectl commands|DIAGNOSE|why is this workload failing|doctor
+LIVE EVENTS|kli-events|Warning events as they happen.\n\n  kubectl get events -A --field-selector type=Warning|DIAGNOSE|warnings as they happen|live-events
+TOP NODES|kli-node|Node dashboard.\n\n  › CPU & RAM used vs allocatable\n  › Conditions and cordon state\n  › Safe cordon / drain with PDB check|DIAGNOSE|node usage and drain|top-nodes
+TOP RESOURCES|kli-top|Live CPU & Memory across all pods.\n\n  › tab/ctrl+t  toggle sort CPU ↔ MEM\n  › enter       jump to pod actions|DIAGNOSE|live CPU and memory per pod|top-resources
+WORKLOADS & PLATFORM|@platform|Jobs, HPAs, storage, certificates,\nArgoCD apps, Argo Rollouts, CRDs,\nport-forwards.|PLATFORM|jobs, hpa, storage, certs|workloads-platform
+COST & WASTE|@cost|Requests vs real usage.\n\n  › Over-provisioned workloads\n  › Estimated monthly cost\n  › Right-sizing patches for Git\n  › Idle resources|PLATFORM|requests vs usage, idle|cost-waste
+GKE|@gke|Google Kubernetes Engine tools.\n\n  › Cluster discovery, node pools\n  › Workload Identity checker\n  › Gateway / NEG diagnostics\n  › Cloud Logging, spot tracker, upgrades|PLATFORM|node pools, workload identity, gateway|gke
+QUIZ|kli-quiz|Type the right kubectl command for a\nquestion built from your live cluster.\n  Levels 1 to 3 follow your answers.\n\n  Nothing is executed: kli only checks\n  what you typed.|LEARN|guess the kubectl command|quiz
+LABS|kli-lab|Break/fix scenarios on a local kind\ncluster.\n\n  A broken workload, a goal, hints,\n  and a check when you think it is fixed.|LEARN|break/fix on a local cluster|labs
+CHEAT SHEET|kli-audit --cheatsheet|Your most-used commands, taken from\nthe audit log, anonymized.|LEARN|your most-used commands|cheat-sheet
+MANIFEST GENERATOR|kli-gen|Guided wizard that writes a manifest.\n\n  It writes YAML to a file and never\n  applies it.|LEARN|guided YAML, never applied|manifest-generator
+KUBECONFIG|kli-kubeconfig|Your kubeconfig, file by file.\n\n  › rename, default namespace, remove\n  › unused clusters and users\n  › merge a file, raw edit with diff\n\nOnly the file changes: no cluster is\never created or deleted. Every change\nis backed up first; credentials are\nnever shown.|SESSION|contexts, files, edit|kubeconfig
+SWITCH CONTEXT|kli-ctx|Browse and switch kubectl contexts.|SESSION|change cluster|switch-context
+SWITCH NAMESPACE|kli-ns|Change the active namespace.|SESSION|change the active namespace|switch-namespace
+LANGUAGE|kli-lang|Choose the language of the interface.\n\n  English, Français, Español, 简体中文,\n  日本語, العربية, or follow the system.\n\n  kubectl commands, --plain output and\n  the audit log stay in English.|SESSION|interface language|language
+AUDIT LOG|kli-audit|Every command KLI executed:\ntimestamp, context, namespace, exit code.|SESSION|commands kli ran|audit-log
+HELP|kli --info|Everything on one page.\n\n  › commands and their arguments\n  › options, keys, safety rules\n  › where config and audit log live\n\n  Type to filter the lines.\n  Same page: kli --help, ctrl+h|SESSION|commands, keys, options|help
+EOF
+}
+
+# Home list: "LABEL<TAB>display<TAB>TYPE"; fzf shows the display column only.
+# TYPE is entry, title, first (the top title) or spacer. Only entries can be
+# reached: the home screen binds the movement keys to step over the rest.
+kli_home_list() {
+    local w
+    # The list takes a bit more than half of the terminal; the rule fills it.
+    w=$(( $(kli_cols) * 55 / 100 - 10 ))
+    [[ $w -lt 24 ]] && w=24
+    [[ $w -gt 64 ]] && w=64
+    # Byte semantics: the column count below works on UTF-8 bytes.
+    kli_home_entries_t | LC_ALL=C awk -F'|' -v gke="$1" -v w="$w" -v d="$D" -v b="$B" -v c="$CY" -v nc="$NC" '
+        # Columns, not bytes: UTF-8 continuation bytes take no room, and
+        # CJK characters (lead bytes E3-E9, and EF for full-width forms) take two.
+        function cols(s,    t, w) { t = s; w = gsub(/[\343-\351\357]/, "", t); t = s; return length(s) - gsub(/[\200-\277]/, "", t) + w }
+        function pad(s, n) { while (cols(s) < n) s = s " "; return s }
+        function pretty(s,    n, i, x, out) {
+            n = split(tolower(s), x, " "); out = ""
+            for (i = 1; i <= n; i++) {
+                if (x[i] == "gke") x[i] = "GKE"
+                else if (x[i] != "&" && x[i] != "by") x[i] = toupper(substr(x[i], 1, 1)) substr(x[i], 2)
+                out = out (i > 1 ? " " : "") x[i]
+            }
+            return out
+        }
+        $1 == "GKE" && gke != "1" { next }
+        $4 != last {
+            if (last != "") printf "\t\tspacer\n"
+            rule = ""; for (i = cols($4) + 1; i < w; i++) rule = rule "─"
+            printf "\t%s%s%s%s %s%s%s\t%s\n", c, b, $4, nc, d, rule, nc, (last == "" ? "first" : "title")
+            last = $4
+        }
+        { printf "%s\t  %s %s%s%s\tentry\n", $1, pad($7 != "" ? $7 : pretty($1), 22), d, $5, nc }'
+}
+
+# Entries in the active language, plus a 7th field: the name to show.
+kli_home_entries_t() {
+    local label target preview group desc id name
+    kli_home_entries | while IFS='|' read -r label target preview group desc id; do
+        name=""
+        kli_tv name "home.$id.name" ""
+        kli_tv preview "home.$id.preview" "$preview"
+        kli_tv desc "home.$id.desc" "$desc"
+        kli_tv group "home.section.$group" "$group"
+        # The list format is one line per entry: keep line breaks escaped.
+        preview="${preview//$'\n'/\\n}"
+        printf '%s|%s|%s|%s|%s|%s|%s\n' "$label" "$target" "$preview" "$group" "$desc" "$id" "$name"
+    done
+}
+
+# One line for the home header: what is broken right now. Cached 30 s so
+# going back to the menu does not hit the API server each time.
+kli_health_summary() {
+    local out
+    out=$(kli_cache health-summary 30 "$SCRIPT_DIR/kli-health" --plain) || { echo "cluster health: unavailable"; return; }
+    printf '%s\n' "$out" | awk -F'\t' '
+        NR > 1 { n[$1]++ }
+        END {
+            if (!n["PODS"] && !n["JOBS"] && !n["PVC"] && !n["NODES"]) { printf "✔ nothing broken"; }
+            else {
+                sep = ""
+                # Short on purpose: the header is half a terminal wide.
+                if (n["PODS"])  { printf "%s✖ %d pods", sep, n["PODS"]; sep = " · " }
+                if (n["NODES"]) { printf "%s✖ %d nodes", sep, n["NODES"]; sep = " · " }
+                if (n["JOBS"])  { printf "%s✖ %d jobs", sep, n["JOBS"]; sep = " · " }
+                if (n["PVC"])   { printf "%s▲ %d PVC", sep, n["PVC"]; sep = " · " }
+            }
+            if (n["EVENTS"]) printf " · ▲ %d warnings", n["EVENTS"]
+            printf "\n"
+        }'
+}
+
+kli_submenu_entries() {
+    case "$1" in
+        platform) cat <<'EOF'
+jobs|kli-jobs|Jobs and CronJobs: last run, schedule, trigger, suspend
+hpa|kli-hpa|HPAs: current vs target metrics, scaling events
+storage|kli-storage|PVCs: status, capacity, class, consumers
+certs|kli-certs|TLS certificates sorted by days left
+port-forwards|kli-pf|Active port-forwards: list and stop
+argo apps|kli-argo apps|ArgoCD applications: sync and health
+rollouts|kli-argo rollouts|Argo Rollouts: step, weight, promote/abort
+crds|kli-crd|Generic CRD and custom resource browser
+EOF
+            ;;
+        cost) cat <<'EOF'
+waste|kli-waste waste|Requests vs actual usage, sorted by absolute waste
+cost|kli-waste cost|Estimated monthly cost per namespace and workload
+rightsize|kli-waste rightsize|Suggested requests/limits as a patch for Git
+idle|kli-waste idle|Unused PVCs, empty LoadBalancers, parked Deployments
+EOF
+            ;;
+        gke) cat <<'EOF'
+clusters|kli-gke clusters|Discover clusters across projects
+node pools|kli-gke pools|Machine types, autoscaling, live usage
+workload identity|kli-gke wi|KSA → GSA → IAM binding chain check
+gateway|kli-gke gateway|Gateway / HTTPRoute / NEG diagnostics
+cloud logging|kli-gke logs|Logs of live or deleted pods
+spot tracker|kli-gke spot|Recent preemptions and affected workloads
+upgrade readiness|kli-gke upgrade|Versions, channel, deprecated APIs
+pod ip ranges|kli-gke ips|Pod CIDR usage per node pool
+EOF
+            ;;
+    esac
+}
+
+# One-line cluster state, as shown in the home header (also handy in a prompt).
+if [[ "${1:-}" == "--keys-help" ]]; then
+    if [[ -t 1 ]]; then kli_keys_help | kli_view "KEYS"; else kli_keys_help; fi
+    exit 0
+fi
+
+if [[ "${1:-}" == "--health-summary" ]]; then
+    kli_health_summary
+    exit 0
+fi
+
+if [[ "${1:-}" == "--home-preview" ]]; then
+    label=$(printf '%s' "${2:-}" | sed -E 's/\x1b\[[0-9;]*m//g; s/^[[:space:]]+//; s/[[:space:]]+$//')
+    text=$(kli_home_entries_t | awk -F'|' -v l="$label" '$1==l{print $3}')
+    printf '%s\n\n' "${B}${label}${NC}"
+    printf '%b\n' "$text" | sed 's/^/  /'
+    exit 0
+fi
+
+# --- HELP PAGE ---
+# One page for kli --help, kli --info, ctrl+h on the home screen and the
+# Help entry of the menu. In a terminal it opens in the kli frame, where
+# typing filters the entries; piped, it is plain text.
+#
+# kli_help_rows prints one row per line, "indent<TAB>lead<TAB>text<TAB>dim":
+# lead is a fixed-width column (a command, an option), text and dim (shown
+# dimmed, such as arguments) are wrapped beside it. A line without a tab is
+# printed as it is (titles, blank lines). Texts are ASCII: the wrap counts bytes.
+kli_help_rows() {
+    local name args desc group
+    _hs() { printf '\n  %s%s%s\n' "$B" "$1" "$NC"; }
+    _hl() { printf '4\t%-24s\t%s\t%s\n' "$1" "$2" "${3:-}"; }
+    _hp() { printf '4\t\t%s\t\n' "$1"; }
+    # The title stays on one line: on a narrow screen the name goes below.
+    if (( ${KLI_HELP_WIDTH:-100} >= 50 )); then
+        printf "\n  ${B}kli  v%s${NC}   —   %s\n" "$VERSION" "$KLI_TITLE"
+    else
+        printf "\n  ${B}kli  v%s${NC}\n  %s\n" "$VERSION" "$KLI_TITLE"
+    fi
+    printf '2\t\t\t%s\n' "Find an object, act on it, see the real kubectl command. Diagnose what breaks, guard prod, learn kubectl."
+
+    _hs "USAGE"
+    _hl "kli"                      "Home menu"
+    _hl "kli <command> [args]"     "Open one screen directly"
+    _hl "kli <command> --plain"    "Text output for scripts (most screens)"
+
+    _hs "START HERE"
+    _hl "kli search"               "Find any object in every namespace, then act on it"
+    _hl "kli health"               "Everything broken in the cluster, on one screen"
+    _hl "kli doctor"               "Why is this workload failing, and what to run next"
+    _hl "kli quiz / kli lab"       "Practice kubectl: on your cluster (nothing runs) / on kind"
+
+    _hs "COMMANDS"
+    # Grouped by section, sections in the order of the home menu.
+    for group in EXPLORE DIAGNOSE PLATFORM LEARN SESSION; do
+        printf '\n    %s%s%s\n' "$CY" "$group" "$NC"
+        kli_commands | while IFS='|' read -r name args desc _ g; do
+            [[ "$g" == "$group" ]] && printf '6\t%-11s\t%s\t%s\n' "$name" "$desc" "$args"
+        done
+    done
+
+    _hs "OPTIONS"
+    _hl "-n, --namespace <ns>"     "Start in this namespace"
+    _hl "--explorer"               "Open the Command Explorer"
+    _hl "--readonly"               "Hide and refuse every action that changes the cluster"
+    _hl "--learn"                  "Explain each command before running it"
+    _hl "--pod <name>"             "Open the actions of this pod"
+    _hl "--resource <type>"        "Pre-select a resource type (with --instance)"
+    _hl "--instance <name>"        "Pre-select an object"
+    _hl "--action <verb>"          "Run one action without the menu (with --resource, --instance)"
+    _hl "-h, --help, --info"       "This page"
+    _hl "-v, --version"            "Version"
+
+    _hs "KEYS"
+    _hl "type"                     "Filter any list (several words, ^start, 'exact)"
+    _hl "enter / esc"              "Open or act / back one screen"
+    _hl "ctrl+c"                   "Quit kli"
+    _hl "?"                        "All keys of the current list"
+    _hl "ctrl+l ctrl+d ctrl+x"     "On an object row: logs, describe, doctor"
+    _hl "ctrl+y ctrl+s"            "On an object row: YAML, shell"
+    _hl "ctrl+h / ctrl+l"          "Home: this page / learn mode on or off"
+
+    _hs "SAFETY"
+    _hp "Contexts that match prod_patterns (default *prod*) get a red frame, and a delete needs the object's name typed. A diff is shown before a change. Read-only contexts refuse every change. Every command kli runs is logged."
+
+    _hs "FILES"
+    local f
+    for f in "config|$KLI_CONFIG_DIR/config" "audit log|$(kli_audit_file)" "state|$(kli_state_dir 2>/dev/null)"; do
+        _hl "${f%%|*}" "" "${f#*|}"
+    done | sed "s|$HOME/|~/|"
+
+    _hs "REQUIREMENTS"
+    _hl "kubectl, curl"            "required"
+    _hl "fzf"                      "required" "(>= $KLI_MIN_FZF)"
+    _hl "jq"                       "optional" "(richer health, waste and doctor output)"
+    _hl "gcloud"                   "optional" "(GKE module)"
+    _hl "openssl"                  "optional" "(certificate expiry)"
+    _hl "kind + docker"            "optional" "(kli lab)"
+    printf '\n'
+    printf '2\t\t\t%s\n' "https://github.com/DRINGOT/kli"
+    printf '\n'
+}
+
+# kli_help_text WIDTH [SEP]: the rows wrapped to WIDTH columns. Each entry
+# ends with SEP (a newline, or NUL for fzf, which then keeps an entry's
+# lines together when filtering).
+kli_help_text() {
+    local width="$1" nul="${2:-}"
+    [[ "$width" =~ ^[0-9]+$ ]] || width=100
+    (( width < 40 )) && width=40
+    KLI_HELP_WIDTH="$width" kli_help_rows | LC_ALL=C awk -F'\t' -v w="$width" -v nul="$nul" \
+        -v g="$G" -v d="$D" -v nc="$NC" '
+        # awk cannot print a NUL: entries end with \001, turned into NUL below.
+        function out(s) { printf "%s%s", s, (nul == "" ? "\n" : "\001") }
+        # Words go to word[1..n]; one longer than the room (a path) is cut.
+        function add(text, isdim,    a, k, i, x) {
+            k = split(text, a, " ")
+            for (i = 1; i <= k; i++) {
+                x = a[i]
+                while (length(x) > room) { n++; word[n] = substr(x, 1, room); dim[n] = isdim; x = substr(x, room + 1) }
+                n++; word[n] = x; dim[n] = isdim
+            }
+        }
+        NF < 4 { out($0); next }
+        {
+            ind = sprintf("%" $1 "s", ""); lead = $2; sub(/ +$/, "", lead); lw = length($2)
+            # The first line starts with the lead; the text sits at column col.
+            # Below about 60 columns the lead gets a row of its own.
+            if (lw > 0 && w - $1 - lw - 2 < 30) { item = ind g lead nc; col = $1 + 4; first = 0 }
+            else { item = ""; col = $1 + lw + 2; first = 1 }
+            head = ind (lw > 0 ? g $2 nc : "") "  "
+            room = w - col; if (room < 20) room = 20
+            pad = sprintf("%" col "s", "")
+            n = 0
+            add($3, 0); add($4, 1)
+            line = ""; len = 0
+            for (i = 1; i <= n; i++) {
+                wl = length(word[i]); gap = (len == 0 ? 0 : (dim[i] && !dim[i-1] ? 2 : 1))
+                if (len > 0 && len + gap + wl > room) {
+                    item = item (item == "" ? "" : "\n") (first ? head : pad) line
+                    first = 0; line = ""; len = 0; gap = 0
+                }
+                line = line sprintf("%" gap "s", "") (dim[i] ? d word[i] nc : word[i]); len += gap + wl
+            }
+            if (len > 0 || first) item = item (item == "" ? "" : "\n") (first ? head : pad) line
+            out(item)
+        }' | if [[ -n "$nul" ]]; then tr '\001' '\000'; else cat; fi
+}
+
+kli_help_show() {
+    if [[ -t 0 && -t 1 ]] && command -v fzf >/dev/null 2>&1; then
+        # Room inside the frame: outer border and padding, list border,
+        # pointer column and scrollbar. Wrapped again when the window changes.
+        local inner=14
+        # shellcheck disable=SC2086
+        kli_help_text $(( $(kli_cols) - inner )) nul | \
+            fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+            --read0 --ansi --no-sort --exact --no-mouse --gap=0 \
+            --pointer=" " --color="current-bg:-1,current-fg:-1" \
+            --header-label=" KLI v$VERSION — HELP " --input-label=" Find in help " \
+            --border-label=" type: filter • esc / enter: back " \
+            --bind "resize:reload(bash $SCRIPT_DIR/kli --help-rows \$((FZF_COLUMNS - $inner)))" \
+            --bind "enter:abort" >/dev/null
+        return 0
+    fi
+    kli_help_text "$(kli_cols)" | sed -E $'s/\033\\[[0-9;]*m//g'
+}
+
+case "${1:-}" in
+    --info|-h|--help) kli_help_show; exit 0 ;;
+    --help-rows) kli_help_text "${2:-100}" nul; exit 0 ;;
+esac
+
+if [[ "${1:-}" == "--toggle-learn" ]]; then
+    kli_learn_toggle
+    exit 0
+fi
+
+trap 'kli_clear; exit 0' SIGINT SIGTERM
+
+# --- INTERNAL LOGIC ---
+show_help() { kli_help_show; exit 0; }
+
+# Offer the context switcher until a cluster answers or the user gives up.
+check_cluster_connection() {
+    local answer
+    # 3s was too short for a GKE control plane on a cold connection (auth plugin
+    # + TLS); stdin closed so an expired login fails instead of prompting.
+    while ! kubectl cluster-info --request-timeout=8s &>/dev/null </dev/null; do
+        echo -e "${R}${ICON_ERR}${NC}  Cluster unreachable ${D}(context: $(kli_context))${NC}"
+        if [[ ! -t 0 || ! -x "$SCRIPT_DIR/kli-ctx" ]]; then
+            return 1
+        fi
+        echo -n "  Switch context? (Y/n): "
+        read -r answer
+        [[ "$answer" =~ ^[nN]$ ]] && return 1
+        "$SCRIPT_DIR/kli-ctx"
+        kli_reset_context
+    done
+}
+
+run_module() {
+    local mod="$1" rc; shift
+    if [[ -x "$SCRIPT_DIR/$mod" ]]; then
+        # Ctrl+C in a log stream or a shell goes to the whole foreground
+        # group: it must end the module, not the menu that launched it.
+        trap ':' INT
+        "$SCRIPT_DIR/$mod" "$@"; rc=$?
+        trap 'kli_clear; exit 0' INT
+        return "$rc"
+    else
+        echo -e "${R}${ICON_ERR}${NC} Module ${B}$mod${NC} is not installed." >&2
+        sleep 1
+        return 127
+    fi
+}
+
+# F06: after prod_session_minutes on a prod context, propose the safe context.
+prod_session_check() {
+    local safe="$KLI_CFG_safe_context" answer
+    kli_prod_session_due || return 0
+    echo -e "\n${RB} ${ICON_WARN} PROD session: more than ${KLI_CFG_prod_session_minutes} min on $(kli_context) ${NC}"
+    if [[ -n "$safe" ]]; then
+        echo -n "  Switch back to ${safe}? (Y/n): "
+        read -r answer
+        if [[ ! "$answer" =~ ^[nN]$ ]]; then
+            if kubectl config use-context "$safe" >/dev/null 2>&1; then
+                kli_reset_context
+                echo -e "  ${G}${ICON_OK}${NC} Switched to ${B}$safe${NC}"
+            else
+                echo -e "  ${R}${ICON_ERR}${NC} Context ${B}$safe${NC} not found in kubeconfig."
+            fi
+            sleep 1
+        fi
+    else
+        echo -e "  ${D}Set safe_context in $KLI_CONFIG_DIR/config to get a one-key switch back.${NC}"
+        sleep 2
+    fi
+    kli_prod_session_reset
+}
+
+# Return to the screen that launched us (finder, top, health...), if any.
+go_back() {
+    [[ -z "${BACK_CMD:-}" ]] && return 0
+    IFS=':' read -ra _BACK <<< "$BACK_CMD"
+    exec "$SCRIPT_DIR/${_BACK[0]}" "${_BACK[@]:1}"
+}
+
+# --- PARSING ---
+NAMESPACE=""; NS_PROVIDED=false; GOTO_EXPLORER=false
+PRE_RESOURCE=""; PRE_INSTANCE=""; INSTANCE_PROVIDED=false
+DIRECT_ACTION=""; REPLICAS=""; ROLLOUT_ACTION=""; GET_FORMAT="table"; PF_PORTS=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) show_help ;;
+        -v|--version) echo "kli version $VERSION"; exit 0 ;;
+        --explorer)  GOTO_EXPLORER=true; shift ;;
+        --readonly)  export KLI_READONLY=1; shift ;;
+        --learn)     export KLI_LEARN=1; shift ;;
+        --pod)       PRE_RESOURCE="pods"; PRE_INSTANCE="$2"; INSTANCE_PROVIDED=true; shift 2 ;;
+        --resource)  PRE_RESOURCE="$2"; shift 2 ;;
+        --instance)  PRE_INSTANCE="$2"; INSTANCE_PROVIDED=true; shift 2 ;;
+        --action)    DIRECT_ACTION="$2"; shift 2 ;;
+        --replicas)  REPLICAS="$2"; shift 2 ;;
+        --sub)       ROLLOUT_ACTION="$2"; shift 2 ;;
+        --output)    GET_FORMAT="$2"; shift 2 ;;
+        --ports)     PF_PORTS="$2"; shift 2 ;;
+        --back)      BACK_CMD="$2"; shift 2 ;;
+        -n|--namespace) NAMESPACE="$2"; NS_PROVIDED=true; shift 2 ;;
+        -*) shift ;;
+        *)
+            entry=$(kli_commands | awk -F'|' -v c="$1" '$1==c{print $4; exit}')
+            if [[ -n "$entry" ]]; then
+                shift
+                # shellcheck disable=SC2206
+                mod=($entry)
+                [[ "$NS_PROVIDED" == "true" ]] && set -- -n "$NAMESPACE" "$@"
+                if [[ ! -x "$SCRIPT_DIR/${mod[0]}" ]]; then
+                    echo "kli: module ${mod[0]} is not installed" >&2; exit 127
+                fi
+                # Pure offline commands must not require a cluster or fzf.
+                exec "$SCRIPT_DIR/${mod[0]}" "${mod[@]:1}" "$@"
+            fi
+            echo "kli: unknown command '$1' (see kli --help)" >&2
+            exit 2
+            ;;
+    esac
+done
+
+kli_check_fzf || exit 1
+# Coming back from an action re-execs kli: the cluster answered seconds ago.
+if [[ "${KLI_CONNECTED:-0}" != "1" ]]; then
+    check_cluster_connection || exit 1
+fi
+unset KLI_CONNECTED
+kli_clear
+# The home screen draws the logo itself; printed here it showed through the
+# padding of the first screen.
+[[ -n "$DIRECT_ACTION" ]] && draw_prod_banner
+
+STEP="HOME"
+if [[ -n "$DIRECT_ACTION" ]]; then
+    if [[ -z "$PRE_RESOURCE" || ( -z "$PRE_INSTANCE" && "$DIRECT_ACTION" != "events" && "$DIRECT_ACTION" != "explain" ) ]]; then
+        echo "kli: --action needs --resource and --instance" >&2; exit 2
+    fi
+    ACTION="$DIRECT_ACTION"; RESOURCE="$PRE_RESOURCE"; INSTANCE="$PRE_INSTANCE"
+    [[ -z "$NAMESPACE" ]] && NAMESPACE=$(kubectl config view --minify -o 'jsonpath={..namespace}' 2>/dev/null)
+    NAMESPACE="${NAMESPACE:-default}"
+    STEP="FINISH"
+elif [[ "$INSTANCE_PROVIDED" == "true" && -n "$PRE_RESOURCE" && -n "$PRE_INSTANCE" ]]; then
+    RESOURCE="$PRE_RESOURCE"
+    INSTANCE="$PRE_INSTANCE"
+    STEP="ACTION"
+elif [[ "$NS_PROVIDED" == "true" || "$GOTO_EXPLORER" == "true" ]]; then
+    STEP="NAMESPACE"
+fi
+
+while true; do
+    case "$STEP" in
+        "HOME")
+            kli_reset_context
+            prod_session_check
+            if kli_gke_enabled; then
+                HOME_LIST=$(kli_home_list 1); GKE_BADGE=" • GKE"
+            else
+                HOME_LIST=$(kli_home_list 0); GKE_BADGE=""
+            fi
+            LEARN_BADGE=""; kli_learn_on && LEARN_BADGE=" • learn"
+            if kli_is_prod; then
+                HOME_LABEL=" ${ICON_WARN} PROD · $(kli_context)${GKE_BADGE}${LEARN_BADGE} "
+            else
+                HOME_LABEL=" $(kli_context)${GKE_BADGE}${LEARN_BADGE} "
+            fi
+
+            # Step over what is not an entry. Going down: a spacer is followed by
+            # a title, so skip both. Going up: a title sits under a spacer, except
+            # the top one, where the only way is back down.
+            KLI_HOME_SKIP_DOWN='case {3} in spacer) echo down+down ;; title|first) echo down ;; esac'
+            KLI_HOME_SKIP_UP='case {3} in title) echo up+up ;; spacer) echo up ;; first) echo down ;; esac'
+
+            # The health line is computed in the background and pushed into the
+            # header, so the menu opens at once.
+            HOME_PORT=$(kli_free_port)
+            HOME_LOGO=$(kli_logo_header "v$VERSION")
+            (
+                summary=$(kli_health_summary)
+                # "change-header:" takes the rest as is: the logo has no
+                # parenthesis to escape.
+                kli_fzf_post "$HOME_PORT" "change-header:$HOME_LOGO"$'\n\n'"$summary"
+            ) </dev/null >/dev/null 2>&1 &
+            HOME_BG=$!
+
+            SEL=$(printf '%s\n' "$HOME_LIST" | \
+                KLI_MARK=0 fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+                --ansi --delimiter=$'\t' --with-nth=2 --listen "localhost:$HOME_PORT" \
+                --header="$HOME_LOGO"$'\n\n'"$(kli_t home.checking 'checking cluster health…')" --header-first \
+                --bind "load:pos(2)" \
+                --bind "down:down+transform:$KLI_HOME_SKIP_DOWN" \
+                --bind "ctrl-n:down+transform:$KLI_HOME_SKIP_DOWN" \
+                --bind "ctrl-j:down+transform:$KLI_HOME_SKIP_DOWN" \
+                --bind "up:up+transform:$KLI_HOME_SKIP_UP" \
+                --bind "ctrl-p:up+transform:$KLI_HOME_SKIP_UP" \
+                --bind "ctrl-k:up+transform:$KLI_HOME_SKIP_UP" \
+                --bind "change:first+transform:$KLI_HOME_SKIP_DOWN" \
+                --header-label="$HOME_LABEL" --input-label=" HOME " \
+                --border-label=" esc/ctrl+c: quit • ctrl+h: help • ctrl+l: learn mode " \
+                --preview-window="$KLI_PREVIEW_HOME" \
+                --preview "bash $SCRIPT_DIR/kli --home-preview {1}" \
+                --bind "ctrl-h:execute(bash $SCRIPT_DIR/kli --info)" \
+                --bind "ctrl-l:execute-silent(bash $SCRIPT_DIR/kli --toggle-learn)+accept")
+
+            STATUS=$?
+            kill "$HOME_BG" 2>/dev/null
+            # Leaving kli: the terminal gets back a clean screen, not the
+            # last line a module printed before its frame opened.
+            [[ $STATUS -eq 10 ]] && { kli_clear; exit 0; }
+            [[ -z "$SEL" ]] && { kli_clear; exit 0; }
+
+            LABEL=$(printf '%s' "${SEL%%$'\t'*}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+            TARGET=$(kli_home_entries | awk -F'|' -v l="$LABEL" '$1==l{print $2}')
+            case "$TARGET" in
+                @explorer) STEP="NAMESPACE"; continue ;;
+                @*)
+                    SUB="${TARGET#@}"
+                    SUB_SEL=$(kli_submenu_entries "$SUB" | awk -F'|' '{printf "%-18s  %s\n", $1, $3}' | \
+                        fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+                        --header-label=" $LABEL " --input-label=" SELECT ")
+                    if [[ -n "$SUB_SEL" ]]; then
+                        SUB_NAME=$(printf '%s' "$SUB_SEL" | sed -E 's/  .*$//; s/[[:space:]]+$//')
+                        SUB_CMD=$(kli_submenu_entries "$SUB" | awk -F'|' -v l="$SUB_NAME" '$1==l{print $2}')
+                        # shellcheck disable=SC2086
+                        [[ -n "$SUB_CMD" ]] && run_module $SUB_CMD
+                    fi
+                    ;;
+                "") : ;;
+                kli-lang)
+                    # Every text of the menu is read at start: start again in
+                    # the new language.
+                    if run_module kli-lang; then
+                        export KLI_CONNECTED=1
+                        exec "$SCRIPT_DIR/kli"
+                    fi
+                    ;;
+                kli-logs|kli-exec|kli-debug)
+                    # Standalone runs re-exec kli on exit; from here we are the menu.
+                    run_module "$TARGET" --embedded
+                    ;;
+                *)
+                    # shellcheck disable=SC2086
+                    run_module $TARGET
+                    ;;
+            esac
+            STEP="HOME"
+            ;;
+
+        "NAMESPACE")
+            CUR_NS=$(kubectl config view --minify --output 'jsonpath={..namespace}' 2>/dev/null)
+            CUR_NS="${CUR_NS:-default}"
+
+            NS_LIST=$(kubectl get namespaces -o name 2>/dev/null | sed 's/namespace\///' | sort | \
+                sed "s/^$CUR_NS$/${B}${G}$CUR_NS (current)${NC}/")
+
+            SEL_NS=$(echo -e "$NS_LIST" | fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS $FZF_PREVIEW_OPTS \
+                --ansi \
+                --header-label=" Current: $CUR_NS " \
+                --input-label=" EXPLORER : SELECT NAMESPACE " \
+                --query "$NAMESPACE" \
+                --preview "bash $SCRIPT_DIR/kli-ns --preview \$(echo {} | sed 's/ (current)//;s/\x1b\[[0-9;]*m//g')")
+
+            STATUS=$?
+
+            if [[ $STATUS -eq 10 || -z "$SEL_NS" ]]; then
+                STEP="HOME"
+            else
+                NAMESPACE=$(echo "$SEL_NS" | sed 's/ (current)//g' | sed 's/\x1b\[[0-9;]*m//g')
+                STEP="ACTION"
+            fi
+            ;;
+
+
+        "ACTION")
+            VERBS=$(printf "%-14s  %s\n" \
+                "get"          "List and filter resources" \
+                "describe"     "Full details, events & conditions" \
+                "doctor"       "Diagnose: causes and next commands" \
+                "app"          "Application view: services, routes, config, storage" \
+                "changes"      "What changed: deploys, config, events" \
+                "compare"      "Compare with the same workload in another context" \
+                "values"       "Keys of this secret, values masked until revealed" \
+                "logs"         "Container logs: current, previous, multi-pod" \
+                "exec"         "Open a shell inside a container" \
+                "debug"        "Ephemeral debug container  (distroless, crashed)" \
+                "port-forward" "Forward a local port to a pod or service" \
+                "edit"         "Edit YAML, review the diff, then apply" \
+                "top"          "Live CPU & Memory metrics" \
+                "delete"       "Permanently delete a resource" \
+                "explain"      "API documentation  (no instance needed)" \
+                "events"       "Recent events in namespace  (no instance needed)" \
+                "rollout"      "Manage deployment rollouts" \
+                "scale"        "Adjust replica count")
+
+            # The verb is the kubectl word and stays as is; its description
+            # follows the interface language.
+            if [[ "${KLI_LANG_ACTIVE:-en}" != "en" ]]; then
+                VERBS=$(printf '%s\n' "$VERBS" | while IFS= read -r row; do
+                    v="${row%% *}"; d="${row#"$v"}"; d="${d#"${d%%[! ]*}"}"
+                    kli_tv d "action.$v" "$d"
+                    printf '%-14s  %s\n' "$v" "$d"
+                done)
+            fi
+
+            # Read-only: mutating verbs are not offered at all.
+            if kli_is_readonly; then
+                VERBS=$(printf '%s\n' "$VERBS" | while IFS= read -r row; do
+                    kli_is_mutating "${row%% *}" || printf '%s\n' "$row"
+                done)
+            fi
+
+            # These start from one object: they are not offered verb first.
+            if [[ "$INSTANCE_PROVIDED" != "true" ]]; then
+                VERBS=$(printf '%s\n' "$VERBS" | grep -v -E '^(app|changes|compare|values) ')
+            fi
+
+            # Object first: only what can work on this kind, and nothing that
+            # does not take an instance.
+            if [[ "$INSTANCE_PROVIDED" == "true" ]]; then
+                VERBS=$(printf '%s\n' "$VERBS" | while IFS= read -r row; do
+                    v="${row%% *}"
+                    [[ "$v" == "explain" ]] && continue
+                    kli_verb_fits "$v" "$RESOURCE" && printf '%s\n' "$row"
+                done)
+            fi
+
+            # Custom actions need a resource type to be matched against.
+            if [[ "$INSTANCE_PROVIDED" == "true" ]]; then
+                while IFS= read -r afile; do
+                    [[ -z "$afile" ]] && continue
+                    if [[ "$(kli_action_field "$afile" mutating)" == "true" ]] && kli_is_readonly; then
+                        continue
+                    fi
+                    VERBS=$(printf '%s\n%-14s  %s  [custom]' "$VERBS" \
+                        "+$(kli_action_field "$afile" name)" "$(kli_action_field "$afile" description)")
+                done < <(kli_actions_for "$RESOURCE")
+            fi
+
+            if [[ "$INSTANCE_PROVIDED" == "true" ]]; then
+                ACTION_LABEL=" $RESOURCE · $INSTANCE · ns: $NAMESPACE "
+            else
+                ACTION_LABEL=" ns: $NAMESPACE "
+            fi
+
+            ACTION_SEL=$(echo "$VERBS" | fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+                --header-label="$ACTION_LABEL" --input-label=" $(kli_t label.action ACTION) " \
+                --preview-window="$KLI_PREVIEW_ACTION" \
+                --preview "bash $SCRIPT_DIR/kli-engine action {1}")
+
+            STATUS=$?
+            if [[ $STATUS -eq 10 || -z "$ACTION_SEL" ]]; then
+                if [[ "$INSTANCE_PROVIDED" == "true" ]]; then
+                    go_back
+                    INSTANCE_PROVIDED=false; RESOURCE=""; INSTANCE=""; STEP="HOME"
+                else
+                    STEP="NAMESPACE"
+                fi
+            else
+                ACTION=$(echo "$ACTION_SEL" | awk '{print $1}')
+                if [[ "$ACTION" == "events" ]]; then
+                    STEP="FINISH"
+                elif [[ "$INSTANCE_PROVIDED" == "true" ]]; then
+                    case "$ACTION" in
+                        get)          STEP="GET_FORMAT" ;;
+                        rollout)      STEP="ROLLOUT_SUB" ;;
+                        scale)        STEP="SCALE_REPLICAS" ;;
+                        *)            STEP="FINISH" ;;
+                    esac
+                else
+                    STEP="RESOURCE"
+                fi
+            fi
+            ;;
+
+        "RESOURCE")
+            if [[ "$ACTION" == "logs" ]]; then
+                RES_LIST=$'pods\ndeployments\nstatefulsets\ndaemonsets'
+            elif [[ "$ACTION" == "exec" || "$ACTION" == "debug" ]]; then
+                RES_LIST="pods"
+            elif [[ "$ACTION" == "port-forward" ]]; then
+                RES_LIST=$'pods\nservices'
+            elif [[ "$ACTION" == "doctor" ]]; then
+                RES_LIST=$'pods\ndeployments\nstatefulsets\ndaemonsets\njobs\npersistentvolumeclaims'
+            else
+                API_VERB="$ACTION"
+                case "$ACTION" in
+                    describe|explain|top) API_VERB="get" ;;
+                    edit|scale|rollout)   API_VERB="patch" ;;
+                esac
+                RES_LIST=$(kli_cache "api-resources-$API_VERB" "$KLI_CFG_cache_ttl" \
+                    kubectl api-resources --verbs="$API_VERB" --namespaced=true -o name 2>/dev/null | sed 's/\..*//' | sort -u)
+                # Everyday resources first: on a real cluster the alphabetical list
+                # starts with a screenful of CRDs.
+                RES_LIST=$(printf '%s\n' "$RES_LIST" | awk '
+                    BEGIN { n = split("pods deployments rollouts statefulsets daemonsets services ingresses httproutes configmaps secrets jobs cronjobs horizontalpodautoscalers persistentvolumeclaims replicasets serviceaccounts", top, " ") }
+                    NF { seen[$0] = 1; all[++c] = $0 }
+                    END {
+                        for (i = 1; i <= n; i++) if (seen[top[i]]) { print top[i]; done[top[i]] = 1 }
+                        for (i = 1; i <= c; i++) if (!done[all[i]]) print all[i]
+                    }')
+                if [[ -z "$RES_LIST" ]]; then
+                    RES_LIST=$(echo -e "pods\ndeployments\nrollouts\nservices\ningress\nconfigmaps\nsecrets\nstatefulsets\nreplicasets\njobs\ncronjobs\nhorizontalpodautoscalers\npersistentvolumeclaims\npersistentvolumes\nendpoints\nevents")
+                fi
+                case "$ACTION" in
+                    scale)   RES_LIST=$(printf '%s\n' "$RES_LIST" | grep -E '^(deployments|statefulsets|replicasets|rollouts)$') ;;
+                    rollout) RES_LIST=$(printf '%s\n' "$RES_LIST" | grep -E '^(deployments|statefulsets|daemonsets)$') ;;
+                    top)     RES_LIST="pods" ;;
+                esac
+            fi
+
+            RESOURCE=$(echo -e "$RES_LIST" | fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS $FZF_PREVIEW_OPTS \
+                --header-label=" Mode: $ACTION | NS: $NAMESPACE " \
+                --input-label=" RESOURCE " \
+                --preview "bash $SCRIPT_DIR/kli-engine $ACTION {} '' $NAMESPACE" --prompt "Search › ")
+
+            STATUS=$?
+            if [[ $STATUS -eq 10 || -z "$RESOURCE" ]]; then
+                STEP="ACTION"
+            else
+                [[ "$ACTION" == "explain" ]] && STEP="FINISH" || STEP="INSTANCE"
+            fi
+            ;;
+
+        "INSTANCE")
+            INS_LIST=$(kubectl get "$RESOURCE" -n "$NAMESPACE" -o name 2>/dev/null | sed 's/.*\///' | sort)
+            if [[ -z "$INS_LIST" ]]; then
+                echo -e "${Y}${ICON_WARN}${NC} No $RESOURCE found in $NAMESPACE."
+                sleep 1; STEP="RESOURCE"; continue
+            fi
+
+            [[ "$ACTION" == "get" ]] && INS_LIST=$(printf "ALL\n%s" "$INS_LIST")
+
+            INSTANCE=$(echo -e "$INS_LIST" | fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS $FZF_PREVIEW_OPTS \
+                --header-label=" $NAMESPACE / $RESOURCE " --input-label=" INSTANCE " \
+                --preview "bash $SCRIPT_DIR/kli-engine preview $RESOURCE {} $NAMESPACE")
+
+            STATUS=$?
+            if [[ $STATUS -eq 10 || -z "$INSTANCE" ]]; then
+                STEP="RESOURCE"
+            else
+                case "$ACTION" in
+                    rollout) STEP="ROLLOUT_SUB" ;;
+                    scale)   STEP="SCALE_REPLICAS" ;;
+                    get)     STEP="GET_FORMAT" ;;
+                    *)       STEP="FINISH" ;;
+                esac
+            fi
+            ;;
+
+        "ROLLOUT_SUB")
+            SUBS=$(printf "%-10s  %s\n" \
+                "status"  "Watch rollout progress" \
+                "history" "View revision history" \
+                "restart" "Rolling restart (zero downtime)" \
+                "undo"    "Rollback to previous version")
+            if kli_is_readonly; then
+                SUBS=$(printf '%s\n' "$SUBS" | grep -E '^(status|history) ')
+            fi
+
+            ROLLOUT_SEL=$(echo "$SUBS" | fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+                --header-label=" $RESOURCE / $INSTANCE " --input-label=" ROLLOUT ")
+
+            STATUS=$?
+            if [[ $STATUS -eq 10 || -z "$ROLLOUT_SEL" ]]; then
+                [[ "$INSTANCE_PROVIDED" == "true" ]] && STEP="ACTION" || STEP="INSTANCE"
+            else
+                ROLLOUT_ACTION=$(echo "$ROLLOUT_SEL" | awk '{print $1}')
+                STEP="FINISH"
+            fi
+            ;;
+
+        "SCALE_REPLICAS")
+            kli_clear
+            draw_status_bar "scale $RESOURCE"
+            CURRENT=$(kubectl get "$RESOURCE" "$INSTANCE" -n "$NAMESPACE" \
+                -o jsonpath='{.spec.replicas}' 2>/dev/null || echo "?")
+            echo -e "\n  ${B}$RESOURCE${NC}${D}/${NC}${CY}$INSTANCE${NC}  ${D}(ns: $NAMESPACE)${NC}"
+            echo -e "  ${D}Current replicas:${NC} ${B}$CURRENT${NC}\n"
+            echo -n "  New replica count: "
+            read -r REPLICAS
+            if [[ -z "$REPLICAS" || ! "$REPLICAS" =~ ^[0-9]+$ ]]; then
+                [[ "$INSTANCE_PROVIDED" == "true" ]] && STEP="ACTION" || STEP="INSTANCE"
+            else
+                STEP="FINISH"
+            fi
+            ;;
+
+        "GET_FORMAT")
+            FORMATS=$(printf "%-8s  %s\n" \
+                "table"   "Default table view" \
+                "wide"    "More columns  (node, IP, etc.)" \
+                "yaml"    "Full YAML manifest" \
+                "json"    "Full JSON output" \
+                "explain" "YAML with per-field kubectl explain")
+
+            FORMAT_SEL=$(echo "$FORMATS" | fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+                --header-label=" $NAMESPACE / $RESOURCE / $INSTANCE " --input-label=" OUTPUT FORMAT ")
+
+            STATUS=$?
+            if [[ $STATUS -eq 10 || -z "$FORMAT_SEL" ]]; then
+                [[ "$INSTANCE_PROVIDED" == "true" ]] && STEP="ACTION" || STEP="INSTANCE"
+            else
+                GET_FORMAT=$(echo "$FORMAT_SEL" | awk '{print $1}')
+                STEP="FINISH"
+            fi
+            ;;
+
+        "FINISH") break ;;
+    esac
+done
+
+# --- EXECUTION ---
+finish() {
+    local rc="${1:-0}"
+    kli_is_mutating "$ACTION" && kli_feed_drop
+    if [[ -n "$DIRECT_ACTION" ]]; then
+        exit "$rc"
+    fi
+    # Output shown in the view was already read and closed there.
+    [[ "${KLI_VIEWED:-0}" == "1" ]] || kli_pause
+    export KLI_CONNECTED=1
+    # Object first: when the object was chosen before the action, come back to
+    # its action menu so describe, logs and doctor chain without re-selecting.
+    if [[ "$INSTANCE_PROVIDED" == "true" && "$ACTION" != "delete" && -n "$RESOURCE" && -n "$INSTANCE" ]]; then
+        exec "$SCRIPT_DIR/kli" -n "$NAMESPACE" --resource "$RESOURCE" --instance "$INSTANCE" ${BACK_CMD:+--back "$BACK_CMD"}
+    fi
+    go_back
+    exec "$SCRIPT_DIR/kli"
+}
+
+kli_clear
+[[ -z "$DIRECT_ACTION" ]] && draw_status_bar "$ACTION $RESOURCE"
+
+# Refuse before anything else: also covers direct --action invocations.
+GUARD_VERB="$ACTION"
+[[ "$ACTION" == "rollout" ]] && GUARD_VERB="rollout $ROLLOUT_ACTION"
+kli_guard_mutation "$GUARD_VERB" || exit 3
+
+# Show the pending change (server-side) and ask before a mutation.
+# Returns 1 when the user declines or the diff cannot be computed safely.
+review_diff() {
+    local diff_rc
+    echo -e "${BL}${ICON_PREFIX}${NC} ${B}Pending change${NC} ${D}(kubectl diff, server-side dry-run)${NC}\n"
+    kubectl diff -f - 2>&1 | sed 's/^/  /' | sed -E \
+        -e "s/^(  \+.*)$/${G}\1${NC}/" -e "s/^(  -.*)$/${R}\1${NC}/"
+    diff_rc=${PIPESTATUS[0]}
+    if [[ $diff_rc -eq 0 ]]; then
+        echo -e "  ${D}No difference with the live object.${NC}"
+        return 2
+    elif [[ $diff_rc -gt 1 ]]; then
+        echo -e "\n  ${R}${ICON_ERR}${NC} kubectl diff failed: refusing to apply blind."
+        return 1
+    fi
+    echo
+    return 0
+}
+
+# undo_preview RESOURCE NAME NS: diff of the pod template, live vs the previous
+# revision. Neither `rollout undo --dry-run=server` (returns the live object
+# unchanged) nor `kubectl diff` (does not show removed fields without a
+# last-applied annotation) can show a rollback, so the previous ReplicaSet is
+# compared directly. Returns 1 when it cannot be built (not a Deployment, no
+# jq, no older revision), 2 when the templates are identical.
+undo_preview() {
+    local res="${1%%.*}" name="$2" ns="$3" cur rs dir rc
+    [[ "$res" =~ ^(deploy|deployment|deployments)$ ]] || return 1
+    has_jq || return 1
+    cur=$(kubectl get deployment "$name" -n "$ns" -o json 2>/dev/null) || return 1
+    rs=$(kubectl get replicasets -n "$ns" -o json 2>/dev/null) || return 1
+    dir=$(mktemp -d) || return 1
+    printf '%s\n' "$cur" | jq -S '.spec.template' > "$dir/live" 2>/dev/null
+    printf '%s\n%s\n' "$cur" "$rs" | jq -s -S '
+        .[0] as $d
+        | ($d.metadata.annotations["deployment.kubernetes.io/revision"] // "0" | tonumber) as $rev
+        | [ .[1].items[]
+            | select(any(.metadata.ownerReferences[]?; .uid == $d.metadata.uid))
+            | { r: (.metadata.annotations["deployment.kubernetes.io/revision"] // "0" | tonumber), t: .spec.template }
+            | select(.r < $rev) ]
+        | sort_by(.r) | last
+        | if . == null then empty else (.t | del(.metadata.labels["pod-template-hash"])) end' > "$dir/after-undo" 2>/dev/null
+    if [[ ! -s "$dir/live" || ! -s "$dir/after-undo" ]]; then rm -rf "$dir"; return 1; fi
+    echo -e "${BL}${ICON_PREFIX}${NC} ${B}Pending change${NC} ${D}(pod template: live vs previous revision)${NC}\n"
+    ( cd "$dir" && diff -u live after-undo ) | sed 's/^/  /' | sed -E \
+        -e "s/^(  \+.*)$/${G}\1${NC}/" -e "s/^(  -.*)$/${R}\1${NC}/"
+    rc=${PIPESTATUS[0]}
+    rm -rf "$dir"
+    if [[ $rc -eq 0 ]]; then
+        echo -e "  ${D}The previous revision has the same pod template.${NC}"
+        return 2
+    fi
+    echo
+    return 0
+}
+
+# Anything acted on is worth finding again quickly.
+[[ -n "$INSTANCE" ]] && kli_recent_add "$RESOURCE" "$NAMESPACE" "$INSTANCE"
+
+KLI_VIEW_TITLE="$(printf '%s' "$ACTION" | tr '[:lower:]' '[:upper:]') · $RESOURCE${INSTANCE:+/$INSTANCE} · ns: $NAMESPACE"
+export KLI_VIEW_TITLE
+
+RC=0
+case "$ACTION" in
+    "logs")
+        if [[ "$RESOURCE" =~ ^pod ]]; then
+            run_module kli-logs -n "$NAMESPACE" --pod "$INSTANCE" --embedded
+        else
+            run_module kli-logs -n "$NAMESPACE" --workload "$RESOURCE/$INSTANCE" --embedded
+        fi
+        RC=$?
+        ;;
+    "exec")
+        run_module kli-exec -n "$NAMESPACE" --pod "$INSTANCE" --embedded; RC=$?
+        ;;
+    "debug")
+        run_module kli-debug -n "$NAMESPACE" --pod "$INSTANCE" --embedded; RC=$?
+        ;;
+    "doctor")
+        run_module kli-doctor "$RESOURCE/$INSTANCE" -n "$NAMESPACE"; RC=$?
+        ;;
+    "app"|"changes"|"compare"|"values")
+        # Screens of their own: nothing to pause on unless they failed.
+        case "$ACTION" in
+            values) run_module kli-secret "$INSTANCE" -n "$NAMESPACE"; RC=$? ;;
+            *)      run_module "kli-$ACTION" "${RESOURCE%%.*}/$INSTANCE" -n "$NAMESPACE"; RC=$? ;;
+        esac
+        [[ $RC -eq 0 && -t 1 ]] && KLI_VIEWED=1
+        ;;
+    "port-forward")
+        run_module kli-pf start "$RESOURCE/$INSTANCE" -n "$NAMESPACE" ${PF_PORTS:+--ports "$PF_PORTS"}; RC=$?
+        ;;
+    "explain")
+        KLI_RUN_PAGER=1 kli_run kubectl explain "$RESOURCE"; RC=$?
+        ;;
+    "events")
+        KLI_RUN_PAGER=1 kli_run kubectl get events -n "$NAMESPACE" --sort-by=.lastTimestamp; RC=$?
+        ;;
+    "get")
+        if [[ "$GET_FORMAT" == "explain" && "$INSTANCE" != "ALL" ]]; then
+            run_module kli-yaml "$RESOURCE" "$INSTANCE" -n "$NAMESPACE"; RC=$?
+        else
+            GET_ARGS=(kubectl get "$RESOURCE")
+            [[ "$INSTANCE" != "ALL" ]] && GET_ARGS+=("$INSTANCE")
+            GET_ARGS+=(-n "$NAMESPACE")
+            [[ "$GET_FORMAT" != "table" ]] && GET_ARGS+=(-o "$GET_FORMAT")
+            KLI_RUN_PAGER=1 kli_run "${GET_ARGS[@]}"
+            RC=$?
+        fi
+        ;;
+    "rollout")
+        case "$ROLLOUT_ACTION" in
+            status|history)
+                KLI_RUN_PAGER=1 kli_run kubectl rollout "$ROLLOUT_ACTION" "$RESOURCE/$INSTANCE" -n "$NAMESPACE"; RC=$?
+                ;;
+            restart|undo)
+                kli_argocd_gate "$RESOURCE" "$INSTANCE" "$NAMESPACE" || finish 1
+                if [[ "$ROLLOUT_ACTION" == "undo" ]]; then
+                    undo_preview "$RESOURCE" "$INSTANCE" "$NAMESPACE"
+                    if [[ $? -eq 1 ]]; then
+                        # No honest preview possible: show the history rather than an empty diff.
+                        echo -e "${BL}${ICON_PREFIX}${NC} ${B}Rollout history${NC} ${D}(no diff preview for this object: undo goes back one revision)${NC}\n"
+                        kubectl rollout history "$RESOURCE/$INSTANCE" -n "$NAMESPACE" 2>&1 | sed 's/^/  /'
+                        echo
+                    fi
+                fi
+                kli_confirm "$RESOURCE/$INSTANCE" "Rollout $ROLLOUT_ACTION $RESOURCE/$INSTANCE?" || finish 1
+                echo
+                kli_run kubectl rollout "$ROLLOUT_ACTION" "$RESOURCE/$INSTANCE" -n "$NAMESPACE"; RC=$?
+                ;;
+            *) echo "kli: unknown rollout subcommand '$ROLLOUT_ACTION'" >&2; RC=2 ;;
+        esac
+        ;;
+    "scale")
+        if [[ ! "$REPLICAS" =~ ^[0-9]+$ ]]; then
+            echo "kli: scale needs --replicas <n>" >&2; exit 2
+        fi
+        kli_argocd_gate "$RESOURCE" "$INSTANCE" "$NAMESPACE" || finish 1
+        kubectl patch "$RESOURCE" "$INSTANCE" -n "$NAMESPACE" --type=merge \
+            -p "{\"spec\":{\"replicas\":$REPLICAS}}" --dry-run=server -o yaml 2>/dev/null | review_diff
+        DIFF_RC=$?
+        [[ $DIFF_RC -eq 1 ]] && finish 1
+        if [[ $DIFF_RC -eq 2 ]]; then
+            echo -e "  ${D}Already at $REPLICAS replicas. Nothing to do.${NC}"; finish 0
+        fi
+        if kubectl get hpa -n "$NAMESPACE" -o jsonpath='{range .items[*]}{.spec.scaleTargetRef.name}{"\n"}{end}' 2>/dev/null | grep -qx "$INSTANCE"; then
+            echo -e "  ${Y}${ICON_WARN}${NC} An HPA targets this workload and will override a manual scale.\n"
+        fi
+        kli_confirm "$RESOURCE/$INSTANCE" "Scale to $REPLICAS replicas?" || finish 1
+        echo
+        kli_run kubectl scale "$RESOURCE" "$INSTANCE" --replicas="$REPLICAS" -n "$NAMESPACE"; RC=$?
+        ;;
+    "edit")
+        kli_argocd_gate "$RESOURCE" "$INSTANCE" "$NAMESPACE" || finish 1
+        EDIT_DIR=$(mktemp -d)
+        trap 'rm -rf "$EDIT_DIR"' EXIT
+        EDIT_FILE="$EDIT_DIR/$INSTANCE.yaml"
+        if ! kubectl get "$RESOURCE" "$INSTANCE" -n "$NAMESPACE" -o yaml > "$EDIT_FILE" 2>/dev/null; then
+            echo -e "${R}${ICON_ERR}${NC} Cannot read $RESOURCE/$INSTANCE in $NAMESPACE."; finish 1
+        fi
+        cp "$EDIT_FILE" "$EDIT_DIR/orig.yaml"
+        echo -e "${D}Editing a local copy. Nothing is applied until you confirm the diff.${NC}\n"
+        ${EDITOR:-vi} "$EDIT_FILE"
+        if cmp -s "$EDIT_FILE" "$EDIT_DIR/orig.yaml"; then
+            echo -e "  ${D}No changes made.${NC}"; finish 0
+        fi
+        review_diff < "$EDIT_FILE"
+        DIFF_RC=$?
+        [[ $DIFF_RC -eq 1 ]] && finish 1
+        [[ $DIFF_RC -eq 2 ]] && finish 0
+        kli_confirm "$RESOURCE/$INSTANCE" "Apply this change?" || finish 1
+        echo
+        # replace keeps kubectl edit semantics: resourceVersion guards against
+        # a concurrent update between the read and the write.
+        kli_run kubectl replace -f "$EDIT_FILE"; RC=$?
+        ;;
+    "delete")
+        kli_argocd_gate "$RESOURCE" "$INSTANCE" "$NAMESPACE" || finish 1
+        echo -e "${R}${ICON_WARN}${NC} About to execute: ${B}kubectl delete $RESOURCE $INSTANCE -n $NAMESPACE${NC}\n"
+        kli_confirm "$RESOURCE/$INSTANCE" "Confirm deletion?" || finish 1
+        echo
+        kli_run kubectl delete "$RESOURCE" "$INSTANCE" -n "$NAMESPACE"; RC=$?
+        ;;
+    "top")
+        KLI_RUN_PAGER=1 kli_run kubectl top "$RESOURCE" "$INSTANCE" -n "$NAMESPACE" --containers; RC=$?
+        ;;
+    +*)
+        AFILE=""
+        while IFS= read -r f; do
+            [[ "+$(kli_action_field "$f" name)" == "$ACTION" ]] && AFILE="$f"
+        done < <(kli_actions_for "$RESOURCE")
+        if [[ -z "$AFILE" ]]; then
+            echo "kli: custom action '${ACTION#+}' not found for $RESOURCE" >&2; exit 2
+        fi
+        CMD_TPL=$(kli_action_field "$AFILE" command)
+        if [[ "$(kli_action_field "$AFILE" mutating)" == "true" ]]; then
+            if kli_is_readonly; then
+                echo -e "${R}${ICON_ERR}${NC} Refused: custom action ${B}${ACTION#+}${NC} is mutating and ${B}$(kli_context)${NC} is read-only." >&2
+                exit 3
+            fi
+            kli_argocd_gate "$RESOURCE" "$INSTANCE" "$NAMESPACE" || finish 1
+            kli_confirm "$RESOURCE/$INSTANCE" "Run '${ACTION#+}' on $RESOURCE/$INSTANCE?" || finish 1
+            echo
+        fi
+        # Placeholders are shell-quoted before bash -c sees them: RBAC objects
+        # (Role, ClusterRole, bindings) accept ';', '$(...)' and spaces in
+        # their names, so a name is never trusted as a shell word.
+        CMD_STR="$CMD_TPL"
+        Q=$(printf '%q' "$INSTANCE");  CMD_STR="${CMD_STR//\{name\}/$Q}"
+        Q=$(printf '%q' "$NAMESPACE"); CMD_STR="${CMD_STR//\{ns\}/$Q}"
+        Q=$(printf '%q' "$RESOURCE");  CMD_STR="${CMD_STR//\{resource\}/$Q}"
+        echo -e "${G}${ICON_ARROW}${NC} Executing: ${B}$CMD_STR${NC}\n"
+        bash -c "$CMD_STR"; RC=$?
+        kli_audit "$RC" "$CMD_STR"
+        ;;
+    *)
+        if [[ "$ACTION" == "describe" ]]; then
+            KLI_RUN_PAGER=1 kli_run kubectl "$ACTION" "$RESOURCE" "$INSTANCE" -n "$NAMESPACE"; RC=$?
+        else
+            kli_run kubectl "$ACTION" "$RESOURCE" "$INSTANCE" -n "$NAMESPACE"; RC=$?
+        fi
+        ;;
+esac
+
+finish "$RC"

@@ -1,0 +1,5 @@
+title=PVC Pending: esperando un primer pod consumidor (WaitForFirstConsumer)
+summary=La StorageClass {storageclass} enlaza de forma diferida: el volumen solo se crea cuando se programa un pod que monta {pvc}. Es lo esperado para un claim sin usar.
+cause=Ningún pod monta todavía este claim (normal hasta que se cree uno)
+cause=El pod que lo monta no es programable, así que el volumen nunca se aprovisiona
+cause=El claim es un resto que ya nada usa

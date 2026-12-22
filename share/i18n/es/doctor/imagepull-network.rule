@@ -1,0 +1,5 @@
+title=ImagePullBackOff: el nodo no puede llegar al registro
+summary=La descarga de {image} falló antes de que el registro pudiera responder: resolución de nombres, red, TLS o límite de peticiones.
+cause=Nombre de host del registro incorrecto en la ruta de la imagen (falla la consulta DNS)
+cause=Los nodos no tienen ruta hacia el registro (nodos privados sin NAT, firewall, proxy)
+cause=El nodo no confía en el certificado del registro, o se alcanzó el límite de peticiones del registro

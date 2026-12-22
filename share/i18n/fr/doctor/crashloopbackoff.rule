@@ -1,0 +1,6 @@
+title=CrashLoopBackOff : le conteneur démarre, s'arrête, et redémarre avec un délai croissant
+summary=Le conteneur {container} s'arrête sans cesse. Kubernetes le redémarre avec un délai qui monte jusqu'à 5 minutes ; la raison est dans les logs de l'exécution précédente.
+cause=L'application s'arrête au démarrage (mauvaise configuration, variable d'environnement manquante, dépendance injoignable) : lisez les logs précédents
+cause=Mauvaise commande ou mauvais args dans la spec du pod : le processus se termine aussitôt
+cause=Une liveness probe tue un conteneur trop lent à démarrer (cherchez des événements "Killing")
+cause=Le processus est tué pour la mémoire (code 137) : voir la règle OOMKilled

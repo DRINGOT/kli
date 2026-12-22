@@ -1,0 +1,5 @@
+title=GKE : pod arrêté par l'extinction d'un nœud (préemption d'une VM Spot / préemptible)
+summary=Le nœud {node} a été éteint et le kubelet a arrêté ce pod. Sur les node pools Spot et préemptibles, Compute Engine peut récupérer une VM à tout moment avec environ 30 secondes de préavis.
+cause=Le pod tournait sur un nœud Spot / préemptible que Compute Engine a préempté
+cause=Le nœud a été retiré par une mise à jour, une réparation ou un scale-down
+cause=Toutes les réplicas étaient sur de la capacité Spot : ni PodDisruptionBudget ni pool on-demand de secours

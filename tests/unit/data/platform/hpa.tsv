@@ -1,0 +1,3 @@
+hpa	web	Deployment/web	2	5	2	2	2026-12-16T16:05:53Z	Resource|cpu|60||;	Resource|cpu|0|0|;	AbleToScale=True=ReadyForNewScale,ScalingActive=True=ValidMetricFound,ScalingLimited=True=TooFewReplicas,
+hpa	nometrics	Deployment/api		10	1	0		Resource|cpu|80||;Resource|memory||500Mi|;		AbleToScale=True=SucceededGetScale,ScalingActive=False=FailedGetResourceMetric,
+shop	queue	StatefulSet/worker	1	20	20	20	2026-12-16T10:00:00Z	External|queue_depth||30|;Pods|rps||100|;	External|queue_depth||45|;Pods|rps||250m|;	AbleToScale=True=ReadyForNewScale,ScalingActive=True=ValidMetricFound,ScalingLimited=False=DesiredWithinRange,

@@ -1,0 +1,10 @@
+pdb	guarded-1	ReplicaSet	Running			{"app":"guarded","pod-template-hash":"7565c957ff"}
+other	guarded-x	ReplicaSet	Running			{"app":"guarded"}
+shop	api-1	ReplicaSet	Running		{}	{"app":"api","tier":"backend"}
+shop	db-0	StatefulSet	Running			{"app":"db","tier":"data"}
+shop	cache-1	ReplicaSet	Running			{"app":"cache","tier":"backend","canary":"true"}
+shop	migrate-abc	Job	Succeeded			{"app":"api","job-name":"migrate"}
+kube-system	kube-proxy-x	DaemonSet	Running			{"k8s-app":"kube-proxy"}
+kube-system	etcd-cp	Node	Running	abc123		{"component":"etcd"}
+default	bare		Running			{"run":"bare"}
+open	free-1	ReplicaSet	Running			

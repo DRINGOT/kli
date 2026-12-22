@@ -1,0 +1,5 @@
+title=PVC Pending: الـ StorageClass {storageclass} غير موجود
+summary=الـ PersistentVolumeClaim {pvc} يطلب الـ StorageClass {storageclass}، وهو غير معرف في هذه الكتلة، فلا شيء يجهز وحدة التخزين.
+cause=خطأ إملائي في spec.storageClassName، أو اسم فئة منسوخ من كتلة / سحابة أخرى
+cause=حذف الـ StorageClass أو أن مشغل CSI الخاص به غير مثبت
+cause=لا يمكن تغيير storageClassName في طلب موجود: يجب إعادة إنشاء الـ PVC بفئة صالحة

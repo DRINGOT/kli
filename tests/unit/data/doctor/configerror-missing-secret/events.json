@@ -1,0 +1,13 @@
+{
+  "_note": "handwritten",
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "type": "Warning",
+      "reason": "Failed",
+      "count": 9,
+      "message": "Error: secret \"db-credentials\" not found"
+    }
+  ]
+}

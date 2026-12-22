@@ -1,0 +1,5 @@
+title=PVC Pending: 最初に使用するPodを待機中 (WaitForFirstConsumer)
+summary=StorageClass {storageclass} は遅延バインドです: {pvc} をマウントするPodがスケジュールされた時点で初めてボリュームが作成されます。使われていないClaimでは想定どおりの動作です。
+cause=このClaimをマウントするPodがまだない (Podが作成されるまでは正常)
+cause=このClaimをマウントするPod自体がスケジュール不可のため、ボリュームがプロビジョニングされない
+cause=Claimが、もう何にも使われていない残骸である

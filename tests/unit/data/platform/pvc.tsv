@@ -1,0 +1,4 @@
+idle	unused-claim	Pending		32Mi	standard	
+pvc-pending	data	Bound	64Mi	64Mi	standard	pvc-157b0fe6
+pvc-pending	orphan	Pending		1Gi	does-not-exist	
+other	data	Bound	1Gi	1Gi	fast	pv-9

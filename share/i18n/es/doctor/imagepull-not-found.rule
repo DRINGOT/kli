@@ -1,0 +1,5 @@
+title=ImagePullBackOff: la imagen o el tag no existe en el registro
+summary=El registro respondió, pero no tiene ese repositorio o tag para {image}.
+cause=Errata en el nombre de la imagen o en el tag
+cause=El tag nunca se subió (falló el build de CI) o lo eliminó una política de limpieza
+cause=Host de registro o proyecto incorrecto en la ruta de la imagen

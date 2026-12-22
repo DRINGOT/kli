@@ -1,0 +1,5 @@
+title=La readiness probe falla: el pod se ejecuta pero no recibe tráfico
+summary=El contenedor {container} se está ejecutando pero su readiness probe falla, así que el pod se retira de los endpoints del Service.
+cause=La aplicación no escucha en el puerto o la ruta comprobados (puerto incorrecto, ruta incorrecta, ligada a localhost)
+cause=La aplicación todavía está arrancando o depende de algo que está caído
+cause=Timeout o periodo de la probe demasiado estrictos para el tiempo de respuesta real

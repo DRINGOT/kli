@@ -1,0 +1,5 @@
+title=PVC Pending : en attente d'un premier pod consommateur (WaitForFirstConsumer)
+summary=La StorageClass {storageclass} lie tardivement : le volume n'est créé que lorsqu'un pod qui monte {pvc} est planifié. C'est normal pour un claim inutilisé.
+cause=Aucun pod ne monte encore ce claim (normal tant qu'il n'en existe pas)
+cause=Le pod qui le monte est lui-même non planifiable, donc le volume n'est jamais provisionné
+cause=Le claim est un reste que plus rien n'utilise

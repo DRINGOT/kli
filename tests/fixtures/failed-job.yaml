@@ -1,0 +1,44 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: failed-job}
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: broken, namespace: failed-job}
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: job
+          image: busybox:1.36
+          command: ["sh", "-c", "echo 'migration failed'; exit 1"]
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: done-no-ttl, namespace: failed-job}
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: job
+          image: busybox:1.36
+          command: ["sh", "-c", "echo ok"]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: nightly, namespace: failed-job}
+spec:
+  schedule: "0 3 * * *"
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: job
+              image: busybox:1.36
+              command: ["sh", "-c", "echo nightly run"]

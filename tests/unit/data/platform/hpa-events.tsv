@@ -1,0 +1,3 @@
+hpa	web	SuccessfulRescale	New size: 2; reason: Current number of replicas below Spec.MinReplicas
+shop	queue	SuccessfulRescale	New size: 18; reason: external metric queue_depth above target
+shop	queue	SuccessfulRescale	New size: 20; reason: external metric queue_depth above target

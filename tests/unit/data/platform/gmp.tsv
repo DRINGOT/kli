@@ -1,0 +1,3 @@
+PodMonitoring	shop	api	ConfigurationCreateSuccess=True=,	2/0,1/1,
+PodMonitoring	shop	broken	ConfigurationCreateSuccess=False=InvalidSelector,	
+ClusterPodMonitoring		kubelet		

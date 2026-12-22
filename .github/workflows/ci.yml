@@ -1,0 +1,116 @@
+name: ci
+
+on:
+  # Branches are tested through their pull request: one run per change.
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  FZF_VERSION: "0.62.0"
+  # sha256 of fzf-<version>-linux_amd64.tar.gz, from the release's checksums file.
+  # Change both together.
+  FZF_SHA256: "64b56dd484a2317d5f04c28ac0791b36807f034adb419209ad39fb6637255794"
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: tests/lint.sh
+
+  unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools (ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bats jq
+          curl -fsSLo fzf.tgz "https://github.com/junegunn/fzf/releases/download/v${FZF_VERSION}/fzf-${FZF_VERSION}-linux_amd64.tar.gz"
+          echo "${FZF_SHA256}  fzf.tgz" | sha256sum -c -
+          sudo tar -xzf fzf.tgz -C /usr/local/bin fzf && rm -f fzf.tgz
+      - name: Install tools (macos)
+        if: runner.os == 'macOS'
+        run: brew install bats-core jq fzf kubectl
+      - name: Versions
+        run: |
+          bash --version | head -n 1
+          bats --version
+          fzf --version
+          kubectl version --client
+      # macOS runs the suite on the stock bash 3.2: that is the compatibility floor.
+      - name: Unit tests
+        run: bats tests/unit
+
+  # Five runners side by side, each with its own kind cluster, instead of one
+  # runner for all 416 tests (about 40 min). The 102 labs are the slow part:
+  # each one breaks a namespace, waits, fixes it and waits again.
+  integration:
+    name: integration (${{ matrix.suite }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {suite: views,    files: "obs core learn compare"}
+          - {suite: platform, files: "app changes cost doctor gke platform secret"}
+          - {suite: labs-1,   files: "lab", shard: "1/3"}
+          - {suite: labs-2,   files: "lab", shard: "2/3"}
+          - {suite: labs-3,   files: "lab", shard: "3/3"}
+    env:
+      LAB_SHARD: ${{ matrix.shard }}
+      SUITE_FILES: ${{ matrix.files }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bats jq
+          curl -fsSLo fzf.tgz "https://github.com/junegunn/fzf/releases/download/v${FZF_VERSION}/fzf-${FZF_VERSION}-linux_amd64.tar.gz"
+          echo "${FZF_SHA256}  fzf.tgz" | sha256sum -c -
+          sudo tar -xzf fzf.tgz -C /usr/local/bin fzf && rm -f fzf.tgz
+          kind version
+          kubectl version --client
+      # The labs bring their own cluster (kli-lab): no fixtures to wait for.
+      - name: Create kind cluster and fixtures
+        if: matrix.files != 'lab'
+        run: tests/kind/up.sh
+      - name: Wait for fixtures to reach their failing states
+        if: matrix.files != 'lab'
+        run: tests/kind/wait-fixtures.sh
+      - name: Integration tests
+        run: |
+          files=()
+          for f in $SUITE_FILES; do files+=("tests/integration/$f.bats"); done
+          bats "${files[@]}"
+      - name: Cluster state on failure
+        if: failure() && matrix.files != 'lab'
+        run: |
+          tests/kind/with.sh kubectl get pods -A -o wide || true
+          tests/kind/with.sh kubectl get events -A --sort-by=.lastTimestamp | tail -n 60 || true
+      - name: Delete kind clusters
+        if: always()
+        run: |
+          tests/kind/down.sh || true
+          kind delete cluster --name kli-lab || true
+
+  # Every integration file runs in exactly one suite of the matrix above.
+  integration-files:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Each file in one suite
+        run: |
+          grep -E '^ +- \{suite:' .github/workflows/ci.yml | grep -oE 'files: "[^"]*"' | cut -d'"' -f2 | tr ' ' '\n' | sort -u > listed
+          ls tests/integration | sed -n 's/\.bats$//p' | sort > present
+          diff listed present

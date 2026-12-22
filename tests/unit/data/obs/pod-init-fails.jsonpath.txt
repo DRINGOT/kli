@@ -1,0 +1,2 @@
+app	|PodInitializing|	0	false
+init:migrate	|CrashLoopBackOff|	10	false

@@ -1,0 +1,23 @@
+[
+  {
+    "name": "cl",
+    "location": "europe-west4",
+    "locations": ["europe-west4-a", "europe-west4-b"],
+    "status": "RUNNING",
+    "currentMasterVersion": "1.31.4-gke.1183000",
+    "currentNodeCount": 2,
+    "releaseChannel": {"channel": "REGULAR"},
+    "autopilot": {"enabled": false},
+    "endpoint": "203.0.113.20"
+  },
+  {
+    "name": "batch",
+    "location": "europe-west1-b",
+    "zone": "europe-west1-b",
+    "locations": ["europe-west1-b"],
+    "status": "RUNNING",
+    "currentMasterVersion": "1.30.8-gke.1162000",
+    "currentNodeCount": 6,
+    "endpoint": "203.0.113.21"
+  }
+]

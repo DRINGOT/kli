@@ -1,0 +1,8 @@
+ConfigMap (cm) · v1
+
+Configuration non confidentielle sous forme de paires clé/valeur, lue
+par les pods comme variables d'environnement ou comme fichiers dans un
+volume. Garde la configuration hors de l'image du conteneur.
+
+À regarder : une clé ou une ConfigMap manquante bloque le pod (CreateContainerConfigError).
+Docs: https://kubernetes.io/docs/concepts/configuration/configmap/

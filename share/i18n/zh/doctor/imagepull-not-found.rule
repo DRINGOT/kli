@@ -1,0 +1,5 @@
+title=ImagePullBackOff：镜像或标签在镜像仓库中不存在
+summary=镜像仓库已响应，但其中没有 {image} 对应的镜像库或标签。
+cause=镜像名称或标签拼写错误
+cause=该标签从未被推送（CI 构建失败），或已被清理策略删除
+cause=镜像路径中的镜像仓库主机或项目错误

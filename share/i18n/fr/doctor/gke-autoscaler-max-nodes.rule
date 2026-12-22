@@ -1,0 +1,5 @@
+title=Autoscaler GKE : pas de scale-up, le node pool est déjà à sa taille maximale
+summary=Le pod tiendrait sur un nouveau nœud, mais l'autoscaler ne peut pas en ajouter : une limite du node pool ou du cluster est atteinte.
+cause=Le node pool qui convient au pod est à son --max-nodes d'autoscaling
+cause=L'auto-provisionnement des nœuds a atteint ses limites CPU / mémoire du cluster
+cause=Le maximum d'autoscaling est par zone et la zone éligible est déjà pleine

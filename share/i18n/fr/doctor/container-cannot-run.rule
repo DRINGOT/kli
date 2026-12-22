@@ -1,0 +1,5 @@
+title=Le conteneur ne peut pas démarrer : l'entrypoint ou la commande est invalide
+summary=Le runtime a créé le conteneur {container} mais n'a pas pu exécuter son processus.
+cause=La commande / l'entrypoint n'existe pas dans l'image (faute de frappe, mauvais chemin, pas de shell dans une image distroless)
+cause=Le binaire n'est pas exécutable, ou a été compilé pour une autre architecture CPU
+cause=Un volume monté masque le répertoire qui contient le binaire

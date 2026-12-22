@@ -1,0 +1,234 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:53Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": "broken-k8d6r",
+        "namespace": "failed-job",
+        "resourceVersion": "987",
+        "uid": "b84e0e6f-3678-4543-943b-cedc053df928"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:53Z",
+      "message": "Successfully assigned failed-job/broken-k8d6r to kli-test-worker2",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:53Z",
+        "name": "broken-k8d6r.18f1c79153e1df9c",
+        "namespace": "failed-job",
+        "resourceVersion": "1002",
+        "uid": "0be5495a-7abe-485a-b4f6-ad7335e26e6b"
+      },
+      "reason": "Scheduled",
+      "reportingComponent": "default-scheduler",
+      "reportingInstance": "",
+      "source": {
+        "component": "default-scheduler"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:54Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{job}",
+        "kind": "Pod",
+        "name": "broken-k8d6r",
+        "namespace": "failed-job",
+        "resourceVersion": "995",
+        "uid": "b84e0e6f-3678-4543-943b-cedc053df928"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:54Z",
+      "message": "Pulling image \"busybox:1.36\"",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:54Z",
+        "name": "broken-k8d6r.18f1c79192782710",
+        "namespace": "failed-job",
+        "resourceVersion": "1182",
+        "uid": "f777d2e0-fc9c-47e8-bed5-a1a4aa52f7f6"
+      },
+      "reason": "Pulling",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:00Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{job}",
+        "kind": "Pod",
+        "name": "broken-k8d6r",
+        "namespace": "failed-job",
+        "resourceVersion": "995",
+        "uid": "b84e0e6f-3678-4543-943b-cedc053df928"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:06:00Z",
+      "message": "Successfully pulled image \"busybox:1.36\" in 903ms (6.025s including waiting). Image size: 1906887 bytes.",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:00Z",
+        "name": "broken-k8d6r.18f1c792f9a1d797",
+        "namespace": "failed-job",
+        "resourceVersion": "1349",
+        "uid": "91170788-5598-4450-b6ec-dfb43527f612"
+      },
+      "reason": "Pulled",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:00Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{job}",
+        "kind": "Pod",
+        "name": "broken-k8d6r",
+        "namespace": "failed-job",
+        "resourceVersion": "995",
+        "uid": "b84e0e6f-3678-4543-943b-cedc053df928"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:06:00Z",
+      "message": "Container created",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:00Z",
+        "name": "broken-k8d6r.18f1c79303759dd7",
+        "namespace": "failed-job",
+        "resourceVersion": "1351",
+        "uid": "fb829e9c-5e21-47cc-aab7-4487ef021df4"
+      },
+      "reason": "Created",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:00Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{job}",
+        "kind": "Pod",
+        "name": "broken-k8d6r",
+        "namespace": "failed-job",
+        "resourceVersion": "995",
+        "uid": "b84e0e6f-3678-4543-943b-cedc053df928"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:06:00Z",
+      "message": "Container started",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:00Z",
+        "name": "broken-k8d6r.18f1c79313426efc",
+        "namespace": "failed-job",
+        "resourceVersion": "1360",
+        "uid": "26438da8-6ad1-4d8a-bcad-8803b97af57c"
+      },
+      "reason": "Started",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:53Z",
+      "involvedObject": {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "name": "broken",
+        "namespace": "failed-job",
+        "resourceVersion": "979",
+        "uid": "122c8e11-89f0-4ae6-a12d-54367c3ca52e"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:53Z",
+      "message": "Created pod: broken-k8d6r",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:53Z",
+        "name": "broken.18f1c791533503d2",
+        "namespace": "failed-job",
+        "resourceVersion": "1001",
+        "uid": "a1525245-cfa4-440f-a405-955d5234bc6a"
+      },
+      "reason": "SuccessfulCreate",
+      "reportingComponent": "job-controller",
+      "reportingInstance": "",
+      "source": {
+        "component": "job-controller"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:03Z",
+      "involvedObject": {
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "name": "broken",
+        "namespace": "failed-job",
+        "resourceVersion": "1454",
+        "uid": "122c8e11-89f0-4ae6-a12d-54367c3ca52e"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:06:03Z",
+      "message": "Job has reached the specified backoff limit",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:03Z",
+        "name": "broken.18f1c793a9971a21",
+        "namespace": "failed-job",
+        "resourceVersion": "1458",
+        "uid": "c80f12bb-e338-4e05-a1c7-4abd9e188aa0"
+      },
+      "reason": "BackoffLimitExceeded",
+      "reportingComponent": "job-controller",
+      "reportingInstance": "",
+      "source": {
+        "component": "job-controller"
+      },
+      "type": "Warning"
+    }
+  ],
+  "kind": "List",
+  "metadata": {
+    "resourceVersion": ""
+  }
+}

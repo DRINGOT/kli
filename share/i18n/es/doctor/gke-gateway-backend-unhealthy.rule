@@ -1,0 +1,5 @@
+title=GKE Gateway / Ingress: backend en mal estado, el health check del balanceador falla para este pod
+summary=El pod es un endpoint de un network endpoint group (Gateway o Ingress nativo de contenedores) y el balanceador de carga de Google no lo ve sano, así que no recibe tráfico.
+cause=El health check del balanceador comprueba otro puerto u otra ruta distintos de los que sirve la aplicación (sin HealthCheckPolicy: por defecto es GET / en el puerto de servicio)
+cause=Ninguna regla de firewall permite que los rangos de health check de Google (35.191.0.0/16, 130.211.0.0/22) lleguen al puerto del pod
+cause=La aplicación responde al health check con un código distinto de 200 (redirección, autenticación)

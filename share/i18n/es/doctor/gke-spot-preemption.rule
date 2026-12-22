@@ -1,0 +1,5 @@
+title=GKE: pod terminado por el apagado de un nodo (desalojo de una VM Spot / preemptible)
+summary=El nodo {node} se apagó y el kubelet terminó este pod. En los node pools Spot y preemptible, Compute Engine puede recuperar una VM en cualquier momento con unos 30 segundos de aviso.
+cause=El pod se ejecutaba en un nodo Spot / preemptible que Compute Engine reclamó
+cause=El nodo se eliminó por una actualización, una reparación o un scale-down
+cause=Todas las réplicas estaban en capacidad Spot: sin PodDisruptionBudget ni pool on-demand de respaldo

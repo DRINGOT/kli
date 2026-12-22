@@ -1,0 +1,50 @@
+{
+  "_note": "handwritten",
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "name": "api",
+    "namespace": "shop",
+    "labels": {}
+  },
+  "spec": {
+    "containers": [
+      {
+        "name": "app",
+        "image": "busybox:1.36"
+      }
+    ],
+    "serviceAccountName": "default",
+    "nodeName": "kli-test-worker"
+  },
+  "status": {
+    "phase": "Pending",
+    "containerStatuses": [
+      {
+        "name": "app",
+        "image": "busybox:1.36",
+        "ready": false,
+        "restartCount": 0,
+        "state": {
+          "waiting": {
+            "reason": "CreateContainerConfigError",
+            "message": "secret \"db-credentials\" not found"
+          }
+        },
+        "lastState": {}
+      }
+    ],
+    "conditions": [
+      {
+        "type": "Ready",
+        "status": "False",
+        "reason": "ContainersNotReady",
+        "message": "containers with unready status: [app]"
+      },
+      {
+        "type": "PodScheduled",
+        "status": "True"
+      }
+    ]
+  }
+}

@@ -1,0 +1,5 @@
+title=Job en échec : DeadlineExceeded (a tourné plus longtemps que activeDeadlineSeconds)
+summary=Le Job {job} a été arrêté car il tournait encore après spec.activeDeadlineSeconds.
+cause=La tâche est plus lente que prévu (plus de données, dépendance lente, CPU bridé)
+cause=activeDeadlineSeconds est trop court pour une exécution normale
+cause=Le pod n'a pas démarré à temps (non planifiable ou problème de pull d'image)

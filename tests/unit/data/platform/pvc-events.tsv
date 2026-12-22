@@ -1,0 +1,4 @@
+idle	unused-claim	Normal	WaitForFirstConsumer	waiting for first consumer to be created before binding
+pvc-pending	data	Normal	ProvisioningSucceeded	Successfully provisioned volume pvc-157b0fe6
+pvc-pending	orphan	Warning	ProvisioningFailed	storageclass.storage.k8s.io "does-not-exist" not found
+pvc-pending	orphan	Normal	ExternalProvisioning	Waiting for a volume to be created

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Fake fzf for tests: records what a screen would display and answers from a
+# script instead of a terminal.
+#   FZF_FAKE_DIR      directory receiving call-N.args / call-N.stdin
+#   FZF_FAKE_ANSWERS  file; each call pops and prints its first line
+#   FZF_FAKE_VERSION  version string reported by --version
+#   FZF_FAKE_SLEEP    seconds to stay open before answering
+if [[ "${1:-}" == "--version" ]]; then
+    echo "${FZF_FAKE_VERSION:-0.62.0} (fake)"
+    exit 0
+fi
+
+dir="${FZF_FAKE_DIR:-/dev/null}"
+if [[ -d "$dir" ]]; then
+    n=$(find "$dir" -name 'call-*.args' | wc -l | tr -d ' ')
+    n=$((n + 1))
+    printf '%s\n' "$@" > "$dir/call-$n.args"
+    cat > "$dir/call-$n.stdin"
+else
+    cat > /dev/null
+fi
+
+# Stay "open" like an interactive screen would.
+[[ -n "${FZF_FAKE_SLEEP:-}" ]] && sleep "$FZF_FAKE_SLEEP"
+
+answers="${FZF_FAKE_ANSWERS:-}"
+if [[ -s "$answers" ]]; then
+    # A literal \n in an answer is a line break: --print-query / --expect
+    # screens return several lines (query, key, row).
+    printf '%b\n' "$(head -n 1 "$answers")"
+    tail -n +2 "$answers" > "$answers.tmp" && mv "$answers.tmp" "$answers"
+    exit 0
+fi
+exit 130

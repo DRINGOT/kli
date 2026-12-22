@@ -1,0 +1,7 @@
+# Mutating custom action: hidden in read-only mode, asks for confirmation
+# (typed resource name on prod contexts) and warns on ArgoCD-managed objects.
+name=bounce
+description=Rolling restart of this deployment
+resource=deployments
+command=kubectl rollout restart deployment/{name} -n {ns}
+mutating=true

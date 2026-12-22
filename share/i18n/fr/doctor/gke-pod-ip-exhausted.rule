@@ -1,0 +1,5 @@
+title=GKE : plage d'IP des pods épuisée (plus d'IP de pod libre pour un nouveau pod ou nœud)
+summary=La plage secondaire qui contient les IP des pods est pleine : les nouveaux nœuds ne peuvent pas obtenir de CIDR de pods, ou la plage du nœud n'a plus d'adresse.
+cause=La plage secondaire des pods du cluster est trop petite pour le nombre de nœuds (chaque nœud réserve un /24 par défaut)
+cause=max-pods-per-node est laissé à 110 sur de petits nœuds, ce qui gaspille l'essentiel de la plage de chaque nœud
+cause=Des IP de sandbox ont fui sur un nœud après de nombreux redémarrages de pods (épuisement local au nœud)

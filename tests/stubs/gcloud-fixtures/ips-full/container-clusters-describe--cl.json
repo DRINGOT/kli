@@ -1,0 +1,122 @@
+{
+  "_ASSUMPTION": "Built from the documented container.googleapis.com v1 Cluster / NodePool schema, not captured from a real cluster. int64 fields (maxPodsPerNode) are strings as in the REST JSON mapping.",
+  "name": "cl",
+  "location": "europe-west4",
+  "locations": [
+    "europe-west4-a",
+    "europe-west4-b"
+  ],
+  "status": "RUNNING",
+  "currentMasterVersion": "1.31.4-gke.1183000",
+  "currentNodeVersion": "1.31.4-gke.1183000",
+  "currentNodeCount": 2,
+  "releaseChannel": {
+    "channel": "REGULAR"
+  },
+  "autopilot": {
+    "enabled": false
+  },
+  "network": "shared-net",
+  "subnetwork": "shared-subnet",
+  "networkConfig": {
+    "network": "projects/host-proj/global/networks/shared-net",
+    "subnetwork": "projects/host-proj/regions/europe-west4/subnetworks/shared-subnet",
+    "datapathProvider": "ADVANCED_DATAPATH"
+  },
+  "ipAllocationPolicy": {
+    "useIpAliases": true,
+    "clusterSecondaryRangeName": "pods-main",
+    "servicesSecondaryRangeName": "services",
+    "clusterIpv4CidrBlock": "10.8.0.0/20",
+    "servicesIpv4CidrBlock": "10.9.0.0/22",
+    "stackType": "IPV4"
+  },
+  "defaultMaxPodsConstraint": {
+    "maxPodsPerNode": "110"
+  },
+  "workloadIdentityConfig": {
+    "workloadPool": "proj.svc.id.goog"
+  },
+  "nodePools": [
+    {
+      "name": "pool-a",
+      "status": "RUNNING",
+      "version": "1.31.4-gke.1183000",
+      "initialNodeCount": 1,
+      "locations": [
+        "europe-west4-a",
+        "europe-west4-b"
+      ],
+      "config": {
+        "machineType": "e2-standard-4",
+        "diskSizeGb": 100,
+        "imageType": "COS_CONTAINERD",
+        "workloadMetadataConfig": {
+          "mode": "GKE_METADATA"
+        }
+      },
+      "autoscaling": {
+        "enabled": true,
+        "minNodeCount": 1,
+        "maxNodeCount": 5
+      },
+      "management": {
+        "autoUpgrade": true,
+        "autoRepair": true
+      },
+      "upgradeSettings": {
+        "maxSurge": 1,
+        "strategy": "SURGE"
+      },
+      "maxPodsConstraint": {
+        "maxPodsPerNode": "110"
+      },
+      "networkConfig": {
+        "podRange": "pods-main",
+        "podIpv4CidrBlock": "10.8.0.0/20"
+      },
+      "podIpv4CidrSize": 24
+    },
+    {
+      "name": "pool-b",
+      "status": "RUNNING",
+      "version": "1.30.8-gke.1162000",
+      "initialNodeCount": 1,
+      "locations": [
+        "europe-west4-a"
+      ],
+      "config": {
+        "machineType": "n2-standard-8",
+        "diskSizeGb": 100,
+        "imageType": "COS_CONTAINERD",
+        "spot": true,
+        "workloadMetadataConfig": {
+          "mode": "GKE_METADATA"
+        }
+      },
+      "autoscaling": {
+        "enabled": true,
+        "totalMinNodeCount": 0,
+        "totalMaxNodeCount": 3,
+        "locationPolicy": "ANY"
+      },
+      "management": {
+        "autoUpgrade": true,
+        "autoRepair": true
+      },
+      "upgradeSettings": {
+        "maxSurge": 2,
+        "maxUnavailable": 1,
+        "strategy": "SURGE"
+      },
+      "maxPodsConstraint": {
+        "maxPodsPerNode": "32"
+      },
+      "networkConfig": {
+        "podRange": "pods-small",
+        "podIpv4CidrBlock": "10.12.0.0/26"
+      },
+      "podIpv4CidrSize": 26
+    }
+  ]
+}

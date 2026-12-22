@@ -1,0 +1,5 @@
+title=Unschedulable: الـ Pod ينتظر الـ PVC {pvc}، وهو غير مربوط
+summary=يركب الـ Pod الـ PersistentVolumeClaim {pvc} ولا يمكن جدولته حتى يربط هذا الطلب بوحدة تخزين. شخص الطلب: kli doctor pvc/{pvc} -n {ns}
+cause=الـ PVC {pvc} في حالة Pending: الـ StorageClass الخاص به غير موجود أو التجهيز يفشل
+cause=الـ PVC {pvc} غير موجود في namespace {ns} (خطأ إملائي في claimName)
+cause=لا يوجد PersistentVolume يطابق حجم الطلب أو وضع الوصول أو الـ StorageClass الخاص به

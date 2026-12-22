@@ -1,0 +1,5 @@
+title=イメージのアーキテクチャ不一致: "exec format error" (amd64ノード上のarm64イメージ、またはその逆)
+summary={image} のバイナリは、ノード {node} とは別のCPUアーキテクチャ向けにビルドされています。Arm (T2A、C4A) とx86のノードプールが混在するクラスターでよく起こります。
+cause=単一アーキテクチャのイメージが、別のアーキテクチャのノードプールにスケジュールされた
+cause=Apple Siliconのノートパソコン (arm64) でビルドしたイメージを、amd64ノードにデプロイした
+cause=Podはkubernetes.io/arch=arm64のTaintを許容しているが、イメージにarm64版がない

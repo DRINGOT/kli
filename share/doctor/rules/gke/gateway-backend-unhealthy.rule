@@ -1,0 +1,18 @@
+# ASSUMPTION: NEG readiness gate condition type from memory of container-native
+# load balancing (cloud.google.com/load-balancer-neg-ready).
+id=gke-gateway-backend-unhealthy
+title=GKE Gateway / Ingress: backend unhealthy, the load balancer health check fails for this pod
+priority=75
+match_kind=pod
+match_condition=^cloud\.google\.com/load-balancer-neg-ready=False
+summary=The pod is an endpoint of a network endpoint group (Gateway or container-native Ingress) and the Google load balancer does not see it as healthy, so it gets no traffic.
+cause=The load balancer health check probes another port or path than the application serves (no HealthCheckPolicy: it defaults to GET / on the serving port)
+cause=No firewall rule lets the Google health check ranges (35.191.0.0/16, 130.211.0.0/22) reach the pod port
+cause=The application answers the health check with a non-200 code (redirect, auth)
+command=kubectl describe pod {pod} -n {ns}
+command=kubectl get pod {pod} -n {ns} -o jsonpath='{.status.conditions}'
+command=kubectl get svcneg -n {ns}
+command=kubectl get healthcheckpolicies.networking.gke.io -n {ns}
+command=kubectl get gateways.gateway.networking.k8s.io,httproutes.gateway.networking.k8s.io -n {ns}
+command=gcloud compute backend-services list --project {project} --format='table(name,backends[].group.basename(),healthChecks[].basename())'
+learn_more=https://cloud.google.com/kubernetes-engine/docs/troubleshooting/load-balancing

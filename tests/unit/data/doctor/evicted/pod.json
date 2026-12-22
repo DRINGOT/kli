@@ -1,0 +1,25 @@
+{
+  "_note": "handwritten",
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "name": "cache-7d9f8b6c5d-x2x9p",
+    "namespace": "shop",
+    "labels": {}
+  },
+  "spec": {
+    "containers": [
+      {
+        "name": "app",
+        "image": "busybox:1.36"
+      }
+    ],
+    "serviceAccountName": "default",
+    "nodeName": "kli-test-worker"
+  },
+  "status": {
+    "phase": "Failed",
+    "reason": "Evicted",
+    "message": "The node was low on resource: memory. Threshold quantity: 100Mi, available: 61340Ki. Container app was using 1843200Ki, request is 256Mi, has larger consumption of memory."
+  }
+}

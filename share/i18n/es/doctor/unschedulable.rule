@@ -1,0 +1,5 @@
+title=Unschedulable: ningún nodo puede ejecutar este pod
+summary=El scheduler no encontró ningún nodo que satisfaga al pod. Su mensaje indica, por motivo, cuántos nodos se rechazaron.
+cause=No hay suficiente CPU o memoria libre en ningún nodo
+cause=nodeSelector, node affinity o los taints excluyen todos los nodos
+cause=No se puede cumplir una restricción de volumen, puerto o topología

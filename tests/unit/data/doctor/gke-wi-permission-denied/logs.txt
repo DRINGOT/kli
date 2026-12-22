@@ -1,0 +1,2 @@
+INFO listing bucket acme-reports
+ERROR google.api_core.exceptions.Forbidden: 403 GET https://storage.googleapis.com/storage/v1/b/acme-reports/o?projection=noAcl: Caller does not have storage.objects.list access to the Google Cloud Storage bucket. Permission 'storage.objects.list' denied on resource (or it may not exist).

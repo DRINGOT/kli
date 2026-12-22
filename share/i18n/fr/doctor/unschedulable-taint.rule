@@ -1,0 +1,5 @@
+title=Non planifiable : les nœuds ont des taints que ce pod ne tolère pas
+summary=Des nœuds sont réservés par des taints et le pod n'a pas la toleration correspondante. Les nœuds du control plane comptent toujours ici : lisez d'abord les autres raisons du message du scheduler.
+cause=Il manque au pod une toleration pour un node pool dédié (spot, GPU, taint d'équipe)
+cause=Des nœuds sont cordonnés ou NotReady (node.kubernetes.io/unschedulable, not-ready, unreachable)
+cause=Il ne reste que des nœuds avec taint car ceux sans taint sont pleins

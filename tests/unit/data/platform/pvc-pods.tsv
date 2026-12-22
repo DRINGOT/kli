@@ -1,0 +1,5 @@
+pvc-pending	uses-data	data,,
+pvc-pending	uses-data-too	,data,
+pvc-pending	waits-for-pvc	orphan,
+pvc-pending	no-volumes	
+kube-system	coredns	,,

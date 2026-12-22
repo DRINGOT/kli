@@ -1,0 +1,181 @@
+{
+ "skus": [
+  {
+   "description": "Spot Preemptible E2 Instance Ram running in Netherlands",
+   "category": {
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "Preemptible"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 1000000
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "N2D AMD Instance Core running in Netherlands",
+   "category": {
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "pricingExpression": {
+      "usageUnit": "h",
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 30000000
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "N1 Predefined Instance Core running in Netherlands",
+   "category": {
+    "resourceFamily": "Compute",
+    "resourceGroup": "N1Standard",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "pricingExpression": {
+      "usageUnit": "h",
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "1",
+         "nanos": 500000000
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "C4D Instance Ram running in Netherlands",
+   "category": {
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "pricingExpression": {
+      "usageUnit": "GBy.h",
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 1000000
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "N4 Instance Core running in Netherlands",
+   "category": {
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "pricingExpression": {
+      "usageUnit": "h",
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 40000000
+        }
+       },
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 40000000
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "Sole Tenancy Premium for N2D AMD Sole Tenancy Instance Core running in Netherlands",
+   "category": {
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "pricingExpression": {
+      "usageUnit": "h",
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 88000000
+        }
+       }
+      ]
+     }
+    }
+   ]
+  }
+ ],
+ "nextPageToken": ""
+}

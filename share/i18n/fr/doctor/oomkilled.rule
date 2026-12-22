@@ -1,0 +1,5 @@
+title=OOMKilled : le conteneur a dépassé sa limite mémoire et a été tué
+summary=Le conteneur {container} a été tué par l'OOM killer du noyau (code 137) car il utilisait plus de mémoire que sa limite.
+cause=La limite mémoire est inférieure à ce dont l'application a réellement besoin
+cause=Fuite mémoire, ou pic de charge (grosse requête, gros lot, cache qui grossit)
+cause=Le tas du runtime n'est pas dimensionné sur la limite du conteneur (JVM -Xmx, Node --max-old-space-size, GOMEMLIMIT)

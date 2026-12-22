@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# kli-restart - Rolling restart for deployments, statefulsets and daemonsets
+
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "0.2.0")
+
+trap 'kli_clear; exit 0' SIGINT SIGTERM
+
+kli_guard_mutation restart || exit 3
+
+NAMESPACE=$(kubectl config view --minify -o jsonpath='{..namespace}' 2>/dev/null)
+NAMESPACE="${NAMESPACE:-default}"
+QUERY=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -n|--namespace) NAMESPACE="$2"; shift 2 ;;
+        *) QUERY="$1"; shift ;;
+    esac
+done
+
+# --- LIST ALL ROLLOUT-ABLE RESOURCES ---
+LIST=$(
+    for rtype in rollout deployments statefulsets daemonsets; do
+        kubectl get "$rtype" -n "$NAMESPACE" --no-headers 2>/dev/null | \
+            awk -v t="$rtype" '{printf "  %-14s %-50s %s\n", t, $1, $2}'
+    done | smart_color
+)
+
+if [[ -z "$LIST" ]]; then
+    kli_clear; draw_logo "$VERSION"; draw_status_bar "restart"
+    echo -e "\n  ${Y}${ICON_WARN}${NC} No deployments, statefulsets or daemonsets in ${B}$NAMESPACE${NC}."
+    exit 0
+fi
+
+HEADER=$(printf "  %-14s %-50s %s\n" "TYPE" "NAME" "READY")
+
+SEL=$(echo "$LIST" | fzf \
+    "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS --ansi \
+    --header-label=" RESTART · $NAMESPACE " \
+    --input-label=" Resource " \
+    --header="$HEADER" \
+    --query "$QUERY" \
+    --preview-window=down:10:border-top \
+    --preview "bash $SCRIPT_DIR/kli-engine preview {1} {2} $NAMESPACE")
+[[ -z "$SEL" ]] && exit 0
+
+RTYPE=$(echo "$SEL" | awk '{print $1}')
+RESOURCE=$(echo "$SEL" | awk '{print $2}')
+
+# --- CONFIRM ---
+kli_clear
+draw_status_bar "restart"
+echo -e "\n  ${Y}${ICON_WARN}${NC}  Rolling restart: ${B}$RTYPE/$RESOURCE${NC}  ${D}·  ns: $NAMESPACE${NC}\n"
+
+if kli_argocd_gate "$RTYPE" "$RESOURCE" "$NAMESPACE" && kli_confirm "$RTYPE/$RESOURCE" "Confirm?"; then
+    echo ""
+    if [[ "$RTYPE" == "rollout" ]]; then
+        if kubectl argo rollouts version >/dev/null 2>&1; then
+            kli_run kubectl argo rollouts restart "$RESOURCE" -n "$NAMESPACE" && \
+                kubectl argo rollouts status "$RESOURCE" -n "$NAMESPACE" --timeout=60s 2>/dev/null
+        else
+            # Without the plugin, restartAt is what `argo rollouts restart` sets.
+            RESTART_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+            kli_run kubectl patch rollout "$RESOURCE" -n "$NAMESPACE" \
+                --type=merge -p "{\"spec\":{\"restartAt\":\"$RESTART_AT\"}}"
+        fi
+    else
+        if kli_run kubectl rollout restart "$RTYPE/$RESOURCE" -n "$NAMESPACE"; then
+            echo -e "\n  ${G}${ICON_OK}${NC} Restart triggered — watching rollout...\n"
+            kubectl rollout status "$RTYPE/$RESOURCE" -n "$NAMESPACE" --timeout=60s || true
+        fi
+    fi
+fi
+
+kli_pause
+exec "$SCRIPT_DIR/kli"

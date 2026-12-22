@@ -1,0 +1,195 @@
+# kli-completion — shell completion for kli
+# Source this file in your ~/.zshrc or ~/.bashrc:
+#   source /usr/local/bin/kli-completion
+# shellcheck shell=bash disable=SC2034,SC2154,SC2296,SC2207,SC2206,SC1087
+
+_kli_resources="pods deployments services ingress configmaps secrets statefulsets daemonsets replicasets jobs cronjobs endpoints horizontalpodautoscalers persistentvolumeclaims"
+_kli_options="--help --version --explorer --readonly --learn --namespace --pod --resource --instance --action"
+# Fallback when `kli --commands` is unavailable (kli not on PATH yet).
+_kli_static_commands="ctx kubeconfig ns top nodes search find health restarts events doctor app changes compare secret logs exec debug pf restart jobs storage certs hpa argo rollouts crd waste cost rightsize idle gke gen quiz lab cheatsheet audit lang cp apply"
+
+_kli_namespaces() {
+    kubectl get namespaces -o name --request-timeout=2s 2>/dev/null | sed 's/namespace\///'
+}
+
+# --- ZSH ---
+if [[ -n "$ZSH_VERSION" ]]; then
+    _kli_zsh() {
+        local state
+        local -a commands
+
+        commands=(${(f)"$(kli --commands 2>/dev/null)"})
+        (( ${#commands} )) || commands=(${=_kli_static_commands})
+
+        _arguments -C \
+            '(-h --help)'{-h,--help}'[Show help]' \
+            '(-v --version)'{-v,--version}'[Show version]' \
+            '(-n --namespace)'{-n,--namespace}'[Set namespace]:namespace:->namespace' \
+            '--explorer[Jump to resource explorer]' \
+            '--readonly[Hide and refuse mutating actions]' \
+            '--learn[Explain each command before running it]' \
+            '--pod[Jump to pod action menu]:pod:' \
+            '--resource[Pre-select resource type]:resource:->resource' \
+            '--instance[Pre-select resource instance]:instance:' \
+            '--action[Run one action non-interactively]:action:(get describe logs exec debug doctor app changes compare values edit delete scale rollout top explain events port-forward)' \
+            '1:command:->command' \
+            '2:arg:->arg2' \
+            '3:query:'
+
+        case $state in
+            command)
+                _describe 'command' commands
+                ;;
+            namespace)
+                local -a namespaces
+                namespaces=(${(f)"$(_kli_namespaces)"})
+                _describe 'namespace' namespaces
+                ;;
+            resource)
+                local -a resources
+                resources=(${=_kli_resources})
+                _describe 'resource type' resources
+                ;;
+            arg2)
+                case $words[2] in
+                    find)
+                        local -a resources
+                        resources=(${=_kli_resources})
+                        _describe 'resource type' resources
+                        ;;
+                    events)
+                        local -a namespaces
+                        namespaces=(ALL ${(f)"$(_kli_namespaces)"})
+                        _describe 'namespace' namespaces
+                        ;;
+                    gke)
+                        local -a subs
+                        subs=(detect clusters pools wi gateway logs spot upgrade ips)
+                        _describe 'gke command' subs
+                        ;;
+                    lab)
+                        local -a subs
+                        subs=(list start check hint solution reset status shell install uninstall down)
+                        _describe 'lab command' subs
+                        ;;
+                    nodes)
+                        local -a subs
+                        subs=(conditions drain-plan cordon uncordon drain)
+                        _describe 'node command' subs
+                        ;;
+                    jobs)
+                        local -a subs
+                        subs=(trigger suspend resume --plain)
+                        _describe 'jobs command' subs
+                        ;;
+                    rollouts)
+                        local -a subs
+                        subs=(promote pause abort retry --plain)
+                        _describe 'rollout command' subs
+                        ;;
+                    pf)
+                        local -a subs
+                        subs=(list start stop)
+                        _describe 'port-forward command' subs
+                        ;;
+                    kubeconfig)
+                        local -a subs
+                        subs=(use rename namespace delete prune merge edit backups restore --plain)
+                        _describe 'kubeconfig command' subs
+                        ;;
+                    lang)
+                        local -a langs
+                        langs=(auto en fr es zh ja ar)
+                        _describe 'language' langs
+                        ;;
+                    gen)
+                        local -a kinds
+                        kinds=(deployment service ingress configmap secret job cronjob)
+                        _describe 'kind' kinds
+                        ;;
+                    logs|exec|debug|restart|cp|doctor)
+                        local -a ns_opts
+                        ns_opts=('-n:set namespace' '--namespace:set namespace')
+                        _describe 'option' ns_opts
+                        ;;
+                    health|restarts|storage|certs|hpa|argo|crd|waste|cost|rightsize|idle|audit)
+                        local -a opts
+                        opts=('--plain:machine-readable output')
+                        _describe 'option' opts
+                        ;;
+                    cheatsheet)
+                        local -a opts
+                        opts=('--export:write markdown to a file')
+                        _describe 'option' opts
+                        ;;
+                    apply)
+                        _files -g '*.yaml *.yml *.json'
+                        ;;
+                    -n|--namespace)
+                        local -a namespaces
+                        namespaces=(${(f)"$(_kli_namespaces)"})
+                        _describe 'namespace' namespaces
+                        ;;
+                esac
+                ;;
+        esac
+    }
+
+    if (( ${+functions[compdef]} )); then
+        compdef _kli_zsh kli
+    else
+        autoload -U compinit && compinit 2>/dev/null
+        compdef _kli_zsh kli
+    fi
+    return
+fi
+
+# --- BASH ---
+_kli_completions() {
+    local cur="${COMP_WORDS[COMP_CWORD]}"
+    local prev="${COMP_WORDS[COMP_CWORD-1]}"
+    local commands
+    commands=$(kli --commands 2>/dev/null | cut -d: -f1 | tr '\n' ' ')
+    [[ -z "$commands" ]] && commands="$_kli_static_commands"
+
+    case "$prev" in
+        -n|--namespace)
+            COMPREPLY=($(compgen -W "$(_kli_namespaces)" -- "$cur"))
+            return
+            ;;
+        find|--resource)
+            COMPREPLY=($(compgen -W "$_kli_resources" -- "$cur"))
+            return
+            ;;
+        gke)
+            COMPREPLY=($(compgen -W "detect clusters pools wi gateway logs spot upgrade ips" -- "$cur"))
+            return
+            ;;
+        lab)
+            COMPREPLY=($(compgen -W "list start check hint solution reset status shell install uninstall down" -- "$cur"))
+            return
+            ;;
+        pf)
+            COMPREPLY=($(compgen -W "list start stop" -- "$cur"))
+            return
+            ;;
+        kubeconfig)
+            COMPREPLY=($(compgen -W "use rename namespace delete prune merge edit backups restore --plain" -- "$cur"))
+            return
+            ;;
+        lang)
+            COMPREPLY=($(compgen -W "auto en fr es zh ja ar" -- "$cur"))
+            return
+            ;;
+        gen)
+            COMPREPLY=($(compgen -W "deployment service ingress configmap secret job cronjob" -- "$cur"))
+            return
+            ;;
+    esac
+
+    if [[ $COMP_CWORD -eq 1 ]]; then
+        COMPREPLY=($(compgen -W "$commands $_kli_options" -- "$cur"))
+    fi
+}
+
+complete -F _kli_completions kli

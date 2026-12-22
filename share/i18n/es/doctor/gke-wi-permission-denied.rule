@@ -1,0 +1,5 @@
+title=GKE Workload Identity: una API de Google respondió 403 para la identidad de este pod
+summary=Una API de Google Cloud rechazó las credenciales que el pod obtuvo a través del ServiceAccount {sa}.
+cause=El ServiceAccount {sa} no tiene la anotación iam.gke.io/gcp-service-account, así que el pod no es la identidad a la que diste permisos
+cause=A la cuenta de servicio de Google (o al principal de la KSA) le falta el rol IAM para el recurso al que llama
+cause=Workload Identity no está habilitado en el node pool (GKE_METADATA), así que el pod usa la cuenta de servicio del nodo

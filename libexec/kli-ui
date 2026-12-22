@@ -1,0 +1,554 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2034  # sourced library: variables are consumed by the modules
+# kli-ui - Central UI Library for KLI
+
+B=$(printf '\033[1m'); D=$(printf '\033[90m'); G=$(printf '\033[32m')
+R=$(printf '\033[31m'); Y=$(printf '\033[33m'); BL=$(printf '\033[34m')
+CY=$(printf '\033[36m'); NC=$(printf '\033[0m')
+RB=$(printf '\033[1;97;41m')
+# Failures are bold as well as red: readable without relying on the colour.
+RBOLD=$(printf '\033[1;31m')
+
+ICON_OK="●"; ICON_ERR="✖"; ICON_WARN="▲"; ICON_INFO="○"
+ICON_ARROW="›"; ICON_PREFIX="╶╴"
+
+KLI_TITLE="Kubernetes CLI Interface"
+
+# --- FZF CONFIGURATION ---
+FZF_UI_OPTS=(
+    "--ansi"
+    "--height=100%"
+    "--reverse"
+    "--border=rounded"
+    "--pointer=${ICON_ARROW} "
+)
+
+# --- PREVIEW CONFIGURATION ---
+# Context names are long (gke_<project>_<location>_<cluster>): the list needs the room.
+FZF_PREVIEW_CTX="--preview-window=right:45%:border-left:<45(down:50%:border-top)"
+FZF_PREVIEW_NS="--preview-window=right:72%:border-left:wrap:<72(down:65%:border-top:wrap)"
+# The list must show a whole pod name (<deployment>-<hash>-<id>, often 45+ chars).
+# On a terminal narrower than ~100 columns a side preview leaves no room for
+# the list: stack them. (fzf compares the threshold with the preview width.)
+FZF_PREVIEW_DEFAULT="--preview-window=right:58%:border-left:<58(down:55%:border-top)"
+KLI_PREVIEW_HOME="right:45%:border-left:wrap:<45(down:40%:border-top:wrap)"
+KLI_PREVIEW_ACTION="right:55%:border-left:wrap:<55(down:50%:border-top:wrap)"
+FZF_PREVIEW_OPTS="$FZF_PREVIEW_DEFAULT"
+
+FZF_COLOR_OPTS="--color=border:7,label:7,header:7,pointer:2,hl:2,fg:7,fg+:15,bg+:-1,gutter:-1,header-label:bold:cyan,input-label:bold:white"
+
+FZF_STYLE_OPTS=(
+    "--style=full"
+    "--padding=1,2"
+    "--border-label-pos=bottom"
+    "--border-label=$FOOTER_LABEL"
+    "--bind=esc:abort+execute(exit 10),ctrl-c:abort"
+)
+
+SCRIPT_DIR="${SCRIPT_DIR:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")}"
+# shellcheck source=kli-lib
+source "$SCRIPT_DIR/kli-lib" || return 1
+
+# Footer shared by every screen; kli_tv needs kli-lib, and no subshell.
+kli_tv _f_esc footer.esc "esc: return"; kli_tv _f_keys footer.keys "?: keys"; kli_tv _f_quit footer.quit "ctrl+c: quit"
+# shellcheck disable=SC2154 # set by kli_tv through printf -v
+FOOTER_LABEL=" $_f_esc • $_f_keys • $_f_quit "
+
+# --- PROD GUARD ---
+# Label prefix for prod contexts, empty elsewhere. Screens that rewrite their
+# border label at runtime (refresh loops) must prepend it themselves.
+kli_prod_tag() {
+    if [[ -z "${KLI_PROD_TAG+x}" ]]; then
+        KLI_PROD_TAG=""
+        kli_is_prod && KLI_PROD_TAG=" ${ICON_WARN} PROD · $(kli_context) •"
+        kli_is_readonly && KLI_PROD_TAG="$KLI_PROD_TAG read-only •"
+    fi
+    printf '%s' "$KLI_PROD_TAG"
+}
+
+# --- TALKING TO A RUNNING SCREEN ---
+# fzf --listen accepts actions (execute included) from any local process.
+# A per-session key closes that: fzf reads it from the environment, and
+# kli_fzf_post sends it through curl's stdin so it never shows in ps.
+if [[ -z "${FZF_API_KEY:-}" ]]; then
+    FZF_API_KEY=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+    [[ -z "$FZF_API_KEY" ]] && FZF_API_KEY="$RANDOM$RANDOM$RANDOM$RANDOM"
+    export FZF_API_KEY
+fi
+
+# kli_fzf_post PORT ACTION: fails when the screen is gone.
+kli_fzf_post() {
+    printf 'header = "x-api-key: %s"\n' "$FZF_API_KEY" | \
+        curl -sf -m 2 -K - "localhost:$1" -o /dev/null -d "$2" 2>/dev/null
+}
+
+# --- CLOCK ---
+kli_clock_on() {
+    [[ "$(kli_cfg clock)" != "off" && "${KLI_NO_CLOCK:-0}" != "1" ]] && command -v curl >/dev/null 2>&1
+}
+kli_clock_text() { date "+ %a %Y-%m-%d %H:%M "; }
+
+# Keeps the date and time on the list frame of a screen until it closes.
+kli_clock_loop() {
+    local port="$1" tries=0 last="" now
+    until kli_fzf_post "$port" "change-list-label($(kli_clock_text))"; do
+        sleep 0.2
+        tries=$((tries + 1))
+        (( tries > 50 )) && return 0
+    done
+    while sleep 5; do
+        now=$(kli_clock_text)
+        # One request per tick keeps noticing a closed screen; the label only
+        # moves when the minute does.
+        if [[ "$now" != "$last" ]]; then
+            kli_fzf_post "$port" "change-list-label($now)" || return 0
+            last="$now"
+        else
+            kli_fzf_post "$port" "ignore" || return 0
+        fi
+    done
+}
+
+# Compact logo for the top-left corner of every screen. The input label is
+# plain text (fzf strips colors there), so the mark is text only.
+kli_mark() { printf ' KLI ›'; }
+
+# Every fzf screen goes through this wrapper so the prod banner cannot be
+# forgotten by a module: it prefixes the border label and turns the frame red.
+fzf() {
+    local tag args=() a seen=0 has_header=0 label="" i port="" list_label=0 clock_pid="" rc
+    local input_label=0 input_pos=0
+    tag=$(kli_prod_tag)
+    local prev=""
+    for a in "$@"; do
+        # "--listen PORT" and "--listen=PORT", with or without an address.
+        [[ "$prev" == "--listen" && "$a" =~ ^([^:]*:)?[0-9]+$ ]] && port="${a##*:}"
+        prev="$a"
+        case "$a" in
+            --listen=*) port="${a##*[=:]}" ;;
+            --list-label=*) list_label=1 ;;
+            --filter|--filter=*|-f) list_label=1 ;;   # not a screen: no clock
+            --border-label=*)
+                if [[ -n "$tag" ]]; then a="--border-label=$tag${a#--border-label=}"; fi
+                seen=1 ;;
+            --header=*|--header|--header-lines=*|--header-lines) has_header=1 ;;
+            --header-label=*) label="${a#--header-label=}" ;;
+            --input-label=*) [[ "${KLI_MARK:-1}" == 1 ]] && a="--input-label=$(kli_mark)${a#--input-label=}"; input_label=1 ;;
+            --input-label-pos=*) input_pos=1 ;;
+        esac
+        args+=("$a")
+    done
+    # The KLI mark sits top left on every screen (the input box is the first
+    # one); the home screen shows the full logo instead (KLI_MARK=0).
+    if [[ "${KLI_MARK:-1}" == 1 && $list_label -eq 0 ]]; then
+        [[ $input_label -eq 0 ]] && args+=("--input-label=$(kli_mark)")
+        [[ $input_pos -eq 0 ]] && args+=("--input-label-pos=2")
+    fi
+    # fzf draws --header-label on the header box only: a screen that sets a
+    # title without a header would show no title at all.
+    if [[ -n "$label" && $has_header -eq 0 ]]; then
+        for i in "${!args[@]}"; do
+            [[ "${args[$i]}" == --header-label=* ]] && args[i]="--header=$label"
+        done
+    fi
+    # "?" shows the keys on every screen, unless the screen uses it itself.
+    local help=1
+    for a in "${args[@]}"; do [[ "$a" == "?:"* ]] && help=0; done
+    [[ $help -eq 1 ]] && args+=(--bind "?:execute(bash $SCRIPT_DIR/kli --keys-help)")
+    # Date and time on every screen, kept current by a loop that ends with it.
+    if [[ $list_label -eq 0 ]] && kli_clock_on; then
+        if [[ -z "$port" ]]; then
+            port=$(kli_free_port)
+            args+=("--listen=$port")
+        fi
+        args+=("--list-label=$(kli_clock_text)" "--list-label-pos=-3")
+        kli_clock_loop "$port" < /dev/null > /dev/null 2>&1 &
+        clock_pid=$!
+    fi
+    if [[ -z "$tag" ]]; then
+        command fzf "${args[@]}"
+    else
+        [[ $seen -eq 0 ]] && args+=("--border-label=$tag ")
+        if kli_is_prod; then
+            command fzf "${args[@]}" --color=border:1,label:1:bold
+        else
+            command fzf "${args[@]}" --color=border:3,label:3
+        fi
+    fi
+    rc=$?
+    [[ -n "$clock_pid" ]] && kill "$clock_pid" 2>/dev/null
+    return "$rc"
+}
+
+# --- UI ---
+# Terminal width, for tables that size their name column.
+kli_cols() {
+    # fzf exports its own width to the commands it runs (reload, preview).
+    local c="${FZF_COLUMNS:-}"
+    # Inside $(...) stdout is a pipe and tput answers 80: ask the terminal itself.
+    [[ "$c" =~ ^[0-9]+$ ]] || c=$( (stty size < /dev/tty) 2>/dev/null | cut -d' ' -f2)
+    [[ "$c" =~ ^[0-9]+$ && "$c" -gt 0 ]] || c="${COLUMNS:-}"
+    [[ "$c" =~ ^[0-9]+$ && "$c" -gt 0 ]] || c=120
+    echo "$c"
+}
+
+# kli_name_width RESERVED [MIN] [MAX]: width left for a name column once the
+# other columns (RESERVED chars) are placed.
+kli_name_width() {
+    local w=$(( $(kli_cols) - $1 )) min="${2:-24}" max="${3:-60}"
+    (( w < min )) && w=$min
+    (( w > max )) && w=$max
+    echo "$w"
+}
+
+# A slow screen says what it is waiting for (stderr, terminals only, erased
+# by the next screen).
+kli_loading() { [[ -t 2 ]] && printf '  %s%s…%s\n' "$D" "$1" "$NC" >&2; return 0; }
+
+# Screen clearing is noise (and escape codes) when output is piped or scripted.
+kli_clear() { [[ -t 1 ]] && clear; return 0; }
+
+# The logo as a header for the home screen: bold, the version beside it.
+kli_logo_header() {
+    printf '%s\n' \
+        "${B}  _  ___      _____${NC}" \
+        "${B} | |/ / |    |_   _|${NC}" \
+        "${B} | ' /| |      | |${NC}" \
+        "${B} | . \\| |___  _| |_${NC}" \
+        "${B} |_|\\_\\_____||_____|${NC}  ${D}${1}${NC}"
+}
+
+draw_logo() {
+    printf "${B}  _  ___      _____
+ | |/ / |    |_   _|
+ | ' /| |      | |
+ | . \| |___  _| |_
+ |_|\_\_____||_____|${NC}  ${D}${1}${NC}\n"
+}
+
+draw_line() {
+    local text="$1" clean_text width
+    clean_text=$(echo -e "$text" | sed 's/\x1b\[[0-9;]*m//g')
+    width=${#clean_text}
+    [[ $width -eq 0 ]] && width=40
+    printf '%s' "$D"
+    # shellcheck disable=SC2046
+    printf '─%.0s' $(seq 1 $((width + 2)))
+    printf '%s\n' "$NC"
+}
+
+draw_prod_banner() {
+    if kli_is_prod; then
+        echo -e "${RB} ${ICON_WARN} PROD · $(kli_context) ${NC}"
+    fi
+    if kli_is_readonly; then
+        echo -e "${Y}${ICON_INFO} read-only mode: mutating actions are disabled${NC}"
+    fi
+}
+
+draw_status_bar() {
+    local label="$1"
+    echo
+    draw_prod_banner
+    echo -e "${B}${KLI_TITLE}${NC} ${D}${ICON_PREFIX} ${label}${NC}"
+    draw_line "${KLI_TITLE} ╶╴ ${label}"
+}
+
+# Shared "press any key" footer used after an action completes.
+kli_pause() {
+    echo -e "\n${D}────────────────────────────────────────────${NC}"
+    echo -e "  ${D}Press any key to return, Ctrl+C to exit.${NC}"
+    read -r -n 1 -s
+}
+
+# --- FAVORITES AND RECENTS ---
+# Favorites are a choice (config dir, kept), recents are a trace (state dir,
+# capped). Both are per context: "context<TAB>kind<TAB>ns<TAB>name[<TAB>epoch]".
+kli_favorites_file() { printf '%s/favorites' "$KLI_CONFIG_DIR"; }
+kli_recent_file() { printf '%s/recent' "$(kli_state_dir)"; }
+
+# One spelling per kind, whatever the caller used, so rows compare equal.
+kli_obj_kind() {
+    local k
+    k=$(printf '%s' "${1%%.*}" | tr '[:upper:]' '[:lower:]')
+    case "$k" in
+        po|pod) k="pods" ;;
+        deploy|deployment) k="deployments" ;;
+        sts|statefulset) k="statefulsets" ;;
+        ds|daemonset) k="daemonsets" ;;
+        svc|service) k="services" ;;
+        ing|ingress) k="ingresses" ;;
+        job) k="jobs" ;;
+        cj|cronjob) k="cronjobs" ;;
+        cm|configmap) k="configmaps" ;;
+        secret) k="secrets" ;;
+        rollout|ro) k="rollouts" ;;
+        httproute) k="httproutes" ;;
+        persistentvolumeclaim|persistentvolumeclaims) k="pvc" ;;
+        horizontalpodautoscaler|horizontalpodautoscalers) k="hpa" ;;
+    esac
+    printf '%s' "$k"
+}
+
+kli_recent_add() {
+    local kind ns="$2" name="$3" file ctx
+    kind=$(kli_obj_kind "$1")
+    [[ -z "$kind" || -z "$ns" || -z "$name" || "$name" == "ALL" ]] && return 0
+    file=$(kli_recent_file); ctx=$(kli_context)
+    mkdir -p "$(dirname "$file")" 2>/dev/null || return 0
+    {
+        [[ -r "$file" ]] && awk -F'\t' -v c="$ctx" -v k="$kind" -v n="$ns" -v o="$name" \
+            '!($1 == c && $2 == k && $3 == n && $4 == o)' "$file" | tail -n 49
+        printf '%s\t%s\t%s\t%s\t%s\n' "$ctx" "$kind" "$ns" "$name" "$(date +%s)"
+    } > "$file.$$" 2>/dev/null && mv -f "$file.$$" "$file"
+    return 0
+}
+
+kli_favorite_has() {
+    local kind
+    kind=$(kli_obj_kind "$1")
+    [[ -r "$(kli_favorites_file)" ]] || return 1
+    awk -F'\t' -v c="$(kli_context)" -v k="$kind" -v n="$2" -v o="$3" \
+        '$1 == c && $2 == k && $3 == n && $4 == o { f = 1 } END { exit !f }' "$(kli_favorites_file)"
+}
+
+# kli_favorite_toggle KIND NS NAME: prints "added" or "removed".
+kli_favorite_toggle() {
+    local kind ns="$2" name="$3" file ctx
+    kind=$(kli_obj_kind "$1")
+    file=$(kli_favorites_file); ctx=$(kli_context)
+    mkdir -p "$(dirname "$file")" 2>/dev/null || return 1
+    if kli_favorite_has "$kind" "$ns" "$name"; then
+        awk -F'\t' -v c="$ctx" -v k="$kind" -v n="$ns" -v o="$name" \
+            '!($1 == c && $2 == k && $3 == n && $4 == o)' "$file" > "$file.$$" && mv -f "$file.$$" "$file"
+        echo removed
+    else
+        printf '%s\t%s\t%s\t%s\n' "$ctx" "$kind" "$ns" "$name" >> "$file"
+        echo added
+    fi
+}
+
+# --- OUTPUT VIEW ---
+# kli_view TITLE [COMMAND]: stdin shown in the same frame as the lists, so a
+# describe or a YAML does not drop the user into a bare pager. Typing filters
+# the lines; the command that produced them stays on screen.
+kli_view() {
+    local title="${1:-OUTPUT}" cmd="${2:-}"
+    local hdr=()
+    [[ -n "$cmd" ]] && hdr=(--header="${ICON_ARROW} $cmd")
+    # shellcheck disable=SC2086
+    fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+        --no-sort --exact --wrap \
+        --header-label=" $title " --input-label=" Find in output " \
+        "${hdr[@]}" \
+        --border-label=" type: filter lines • esc / enter: back • ?: keys " \
+        --bind "enter:abort" > /dev/null
+    return 0
+}
+
+# kli_notice TITLE LINE...: a message in the kli frame, until enter or esc.
+# For a list screen that closed because it had nothing to show: printed text
+# would land on what is left of the frame, and the menu would redraw over it.
+# Off a terminal the lines are printed.
+kli_notice() {
+    local title="$1"; shift
+    if [[ ! -t 0 || ! -t 1 ]]; then
+        printf '  %s\n' "$@"
+        return 0
+    fi
+    # fzf does not repaint its padding: text printed before would show there.
+    kli_clear
+    # shellcheck disable=SC2086
+    printf '%s\n' "" "$@" | sed '1!s/^/  /' | fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+        --disabled --no-sort --wrap --no-input --no-mouse --info=hidden \
+        --pointer=' ' --color=fg+:7,bg+:-1 \
+        --list-label="$(kli_prod_tag) $title " \
+        --border-label=" enter / $_f_esc " \
+        --bind='enter:accept' --bind='esc:abort' > /dev/null
+    return 0
+}
+
+# --- LIST FEED ---
+# kli_feed NAME TTL CMD...: rows for a list screen, meant to be piped straight
+# into fzf so the screen opens before the cluster answers. A complete answer
+# is kept for TTL seconds: coming back from an action shows the list at once.
+kli_feed_file() {
+    printf '%s/feed-%s-%s' "$(kli_state_dir)" "$1" "$(kli_context | tr -c 'A-Za-z0-9._-' '_')"
+}
+kli_feed() {
+    local file ttl="$2" st
+    file=$(kli_feed_file "$1"); shift 2
+    if [[ -s "$file" ]] && (( $(date +%s) - $(kli_mtime "$file") < ttl )); then
+        cat "$file"; return 0
+    fi
+    mkdir -p "$(dirname "$file")" 2>/dev/null
+    # Both exit codes go through files: PIPESTATUS does not survive a DEBUG
+    # trap, and tee dying on a closed fzf must not look like a full list.
+    { "$@"; echo $? > "$file.$$.p"; } | { tee "$file.$$"; echo $? > "$file.$$.t"; }
+    st="$(cat "$file.$$.p" 2>/dev/null):$(cat "$file.$$.t" 2>/dev/null)"
+    rm -f "$file.$$.p" "$file.$$.t"
+    # Only a list that was produced and read to the end is worth keeping. A
+    # producer that failed (cluster unreachable, access denied) is noted, so
+    # its empty answer is never shown as "nothing to show".
+    if [[ "$st" == "0:0" ]]; then
+        mv -f "$file.$$" "$file"; rm -f "$file.failed"
+    else
+        rm -f "$file.$$"
+        [[ "$st" == *":0" ]] && : > "$file.failed"
+    fi
+    return 0
+}
+# fzf bind for fed lists: close the screen when the answer is empty, so the
+# caller can say why instead of leaving an empty list on screen.
+# shellcheck disable=SC2016
+KLI_FEED_EMPTY_BIND='load:transform:[[ $FZF_TOTAL_COUNT -eq 0 ]] && echo abort'
+# An empty answer is kept too (as an empty file): callers use this to tell
+# "nothing to show" from "esc".
+# kli_feed_empty NAME [SINCE]: the last list was produced in full and was
+# empty. With SINCE (epoch), only a list produced since then counts: a screen
+# left before its list arrived has not been told the cluster has nothing.
+# Empty lists are never served from the cache, so a fresh one is rewritten.
+kli_feed_empty() {
+    local file
+    file=$(kli_feed_file "$1")
+    [[ -e "$file" && ! -s "$file" ]] || return 1
+    [[ -z "${2:-}" ]] || (( $(kli_mtime "$file") >= $2 ))
+}
+# kli_feed_failed NAME SINCE: the list producer failed since SINCE.
+kli_feed_failed() {
+    local file
+    file="$(kli_feed_file "$1").failed"
+    [[ -e "$file" ]] && (( $(kli_mtime "$file") >= $2 ))
+}
+# After a change to the cluster every kept list is stale.
+kli_feed_drop() { rm -f "$(kli_state_dir)"/feed-* 2>/dev/null; return 0; }
+
+# Shown by "?" on any screen.
+kli_keys_help() {
+    # One key per line: a translation longer than the English one cannot
+    # push a second column off the screen.
+    _kh() { printf '    %-14s %s\n' "$1" "$2"; }
+    _ks() { printf '\n  %s%s%s %s%s%s\n' "$CY" "$1" "$NC" "$D" "${2:-}" "$NC"; }
+    echo
+    printf '  %s%s%s\n' "$B" "$(kli_t keys.title 'KLI keys')" "$NC"
+    _ks "$(kli_t keys.everywhere 'Everywhere')"
+    _kh "type"       "$(kli_t keys.type 'filter the list (any part of a word, several words)')"
+    _kh "^word"      "$(kli_t keys.prefix 'rows that start with word')"
+    _kh "'word"      "$(kli_t keys.exact 'exact match')"
+    _kh "up / down"  "$(kli_t keys.move 'move')"
+    _kh "enter"      "$(kli_t keys.open 'open / act')"
+    _kh "esc"        "$(kli_t keys.back 'back one screen')"
+    _kh "ctrl+c"     "$(kli_t keys.quit 'quit kli')"
+    _kh "?"          "$(kli_t keys.help 'this help')"
+    _ks "$(kli_t keys.object_rows 'On an object row')" "($(kli_t keys.object_rows_where 'search, health, restarts, find, doctor, certs, jobs, storage, app'))"
+    _kh "ctrl+l"     "$(kli_t keys.logs 'logs')"
+    _kh "ctrl+d"     "$(kli_t keys.describe 'describe')"
+    _kh "ctrl+x"     "$(kli_t keys.doctor 'doctor: why is it failing')"
+    _kh "ctrl+y"     "$(kli_t keys.yaml 'YAML')"
+    _kh "ctrl+s"     "$(kli_t keys.shell 'shell in the pod (not in read-only; suspend/resume on the jobs list)')"
+    _kh "ctrl+r"     "$(kli_t keys.reload 'reload the list')"
+    _ks "$(kli_t keys.search 'In search')"
+    _kh "ctrl+f"     "$(kli_t keys.favorite 'add / remove a favorite (★ favorites first, then ↺ recently opened)')"
+    _kh "tab"        "$(kli_t keys.select 'select several rows, then enter for a batch action')"
+    _ks "$(kli_t keys.screens 'Some screens add their own')" "($(kli_t keys.screens_where 'shown in the bottom border'))"
+    _kh "tab"        "$(kli_t keys.cost_toggle 'cost: namespace / workload')"
+    _kh "ctrl+p"     "$(kli_t keys.cost_prices 'cost: download prices')"
+    _kh "ctrl+t"     "$(kli_t keys.jobs_trigger 'jobs: trigger a CronJob now')"
+    _kh "ctrl+y"     "$(kli_t keys.secret_copy 'secret: copy the value')"
+    echo
+    printf '  %s%s%s\n' "$D" "$(kli_t keys.note_back "After an action on an object you come back to that object's actions.")" "$NC"
+    printf '  %s%s%s\n\n' "$D" "$(kli_t keys.note_confirm 'Nothing that changes the cluster runs without a confirmation; none in read-only.')" "$NC"
+}
+
+# --- DIRECT KEYS ON OBJECT ROWS ---
+# ctrl+letter, because plain letters go to the search box. The shell key is
+# not offered in read-only mode.
+kli_obj_keys() {
+    if kli_is_readonly; then printf 'ctrl-l,ctrl-d,ctrl-x,ctrl-y'; else printf 'ctrl-l,ctrl-d,ctrl-x,ctrl-y,ctrl-s'; fi
+}
+kli_obj_keys_hint() {
+    printf '^l %s • ^d %s • ^x %s • ^y %s' "$(kli_t hint.logs logs)" "$(kli_t hint.describe describe)" "$(kli_t hint.doctor doctor)" "$(kli_t hint.yaml yaml)"
+    kli_is_readonly || printf ' • ^s %s' "$(kli_t hint.shell shell)"
+}
+
+# kli_obj_key_run KEY NS KIND NAME: run the action bound to KEY on the object.
+# Returns 1 when KEY is not a direct key (the caller handles enter itself).
+kli_obj_key_run() {
+    local key="$1" ns="$2" kind="$3" name="$4" action="" rc
+    local extra=()
+    case "$key" in
+        ctrl-l) action="logs" ;;
+        ctrl-d) action="describe" ;;
+        ctrl-x) action="doctor" ;;
+        ctrl-y) action="get"; extra=(--output yaml) ;;
+        ctrl-s) action="exec" ;;
+        *) return 1 ;;
+    esac
+    if ! kli_verb_fits "$action" "$kind"; then
+        echo -e "\n  ${Y}${ICON_WARN}${NC} No ${B}$action${NC} for $kind."
+        sleep 1
+        return 0
+    fi
+    kli_clear
+    # Ctrl+C in a stream or a shell must come back to the list.
+    trap ':' INT
+    KLI_CONNECTED=1 KLI_RUN_PAGER=1 "$SCRIPT_DIR/kli" -n "$ns" --resource "$kind" --instance "$name" \
+        --action "$action" "${extra[@]}"
+    rc=$?
+    trap - INT
+    # A refusal or an error is one line: leave it on screen until a key is pressed.
+    [[ $rc -ne 0 && $rc -ne 130 ]] && kli_pause
+    return 0
+}
+
+# --- UNIVERSAL COLORIZATION ---
+smart_color() {
+    sed -E \
+        -e "s/(Running|Active|Ready|True|Complete|Healthy|Succeeded)/${G}\1${NC}/g" \
+        -e "s/(Pending|ContainerCreating|Terminating|False|Unknown|Degraded|Progressing|Suspended)/${Y}\1${NC}/g" \
+        -e "s/(Failed|Error|CrashLoopBackOff|ErrImagePull|ImagePullBackOff|OOMKilled|Evicted|Unhealthy|BackOff)/${RBOLD}\1${NC}/g" \
+        -e "s/([0-9a-z-]+-deployment-[0-9a-z-]+)/${CY}\1${NC}/g" \
+        -e "s/^/  /"
+}
+
+# Auto-refresh loop shared by live screens. Runs in the background, drives fzf
+# through --listen. Caller must `trap 'kill "$PID"' EXIT` after capturing $!.
+# kli_refresh_loop PORT BASE_LABEL RELOAD_CMD [INTERVAL]
+kli_refresh_loop() {
+    local port="$1" base="$2" reload="$3" interval="${4:-$KLI_CFG_refresh_interval}"
+    local spin=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+    local n=${#spin[@]} idx=0 i tries=0
+    [[ "$interval" =~ ^[0-9]+$ && "$interval" -ge 2 ]] || interval=15
+    until kli_fzf_post "$port" "change-border-label($base • ${spin[0]} ${interval}s )"; do
+        sleep 0.1
+        tries=$((tries + 1))
+        # fzf never came up (or already exited): do not spin forever.
+        (( tries > 100 )) && return 0
+    done
+    idx=1
+    while true; do
+        for (( i = interval - 1; i >= 1; i-- )); do
+            sleep 1
+            kli_fzf_post "$port" "change-border-label($base • ${spin[$((idx % n))]} ${i}s )" || return 0
+            idx=$((idx + 1))
+        done
+        sleep 1
+        kli_fzf_post "$port" "reload($reload)+change-border-label($base • ↻ refreshing... )" || return 0
+        sleep 0.3
+        kli_fzf_post "$port" "change-border-label($base • ${spin[$((idx % n))]} ${interval}s )" || return 0
+        idx=$((idx + 1))
+    done
+}
+
+# Free TCP port for fzf --listen / port-forward suggestions.
+kli_free_port() {
+    local p i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+        p=$(( RANDOM % 20000 + 40000 ))
+        if ! (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null; then
+            printf '%s' "$p"
+            return 0
+        fi
+    done
+    printf '%s' "$p"
+}

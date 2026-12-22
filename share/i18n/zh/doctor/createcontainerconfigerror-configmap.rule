@@ -1,0 +1,5 @@
+title=CreateContainerConfigError：引用的 ConfigMap（或其中的某个键）不存在
+summary=容器 {container} 从命名空间 {ns} 中不存在的 ConfigMap 读取环境变量，或读取了其中不存在的键。
+cause=ConfigMap 从未在命名空间 {ns} 中创建（尚未部署、命名空间错误、名称拼写错误）
+cause=ConfigMap 存在，但 configMapKeyRef 引用的键不存在
+cause=ConfigMap 已被重命名或删除，而工作负载仍在引用它

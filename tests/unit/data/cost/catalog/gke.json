@@ -1,0 +1,144 @@
+{
+ "skus": [
+  {
+   "description": "Autopilot Pod mCPU Requests (europe-west4)",
+   "category": {
+    "resourceFamily": "Compute",
+    "resourceGroup": "Kubernetes",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "pricingExpression": {
+      "usageUnit": "h",
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 50000
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "Autopilot Pod Memory Requests (europe-west4)",
+   "category": {
+    "resourceFamily": "Compute",
+    "resourceGroup": "Kubernetes",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 5000000
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "Autopilot Spot Pod mCPU Requests (europe-west4)",
+   "category": {
+    "resourceFamily": "Compute",
+    "resourceGroup": "Kubernetes",
+    "usageType": "Preemptible"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "pricingExpression": {
+      "usageUnit": "h",
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 10000
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "Autopilot Balanced Pod mCPU Requests (europe-west4)",
+   "category": {
+    "resourceFamily": "Compute",
+    "resourceGroup": "Kubernetes",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "pricingExpression": {
+      "usageUnit": "h",
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 99000
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "Autopilot Pod mCPU Requests (us-central1)",
+   "category": {
+    "resourceFamily": "Compute",
+    "resourceGroup": "Kubernetes",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-central1"
+   ],
+   "pricingInfo": [
+    {
+     "pricingExpression": {
+      "usageUnit": "h",
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 77000
+        }
+       }
+      ]
+     }
+    }
+   ]
+  }
+ ]
+}

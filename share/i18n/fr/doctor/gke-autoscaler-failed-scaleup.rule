@@ -1,0 +1,5 @@
+title=Autoscaler GKE : un scale-up a été tenté et a échoué
+summary=L'autoscaler du cluster a choisi un node pool pour ce pod mais le nouveau nœud n'a pas pu être créé.
+cause=Compute Engine n'a plus de capacité pour ce type de machine dans la zone (rupture, fréquent avec Spot et les GPU)
+cause=Quota dépassé, ou plus de plage d'IP libre pour le nouveau nœud
+cause=Le nœud a été créé mais ne s'est pas enregistré à temps dans le cluster

@@ -1,0 +1,5 @@
+title=ImagePullBackOff : le nœud n'arrive pas à joindre le registre
+summary=Le pull de {image} a échoué avant que le registre ne réponde : résolution de nom, réseau, TLS ou limite de débit.
+cause=Mauvais nom d'hôte du registre dans le chemin de l'image (la résolution DNS échoue)
+cause=Les nœuds n'ont pas de route vers le registre (nœuds privés sans NAT, pare-feu, proxy)
+cause=Certificat du registre non reconnu par le nœud, ou limite de débit du registre atteinte

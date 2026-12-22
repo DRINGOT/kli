@@ -1,0 +1,8 @@
+Deployment (deploy) · apps/v1
+
+Declares a stateless application: a pod template and a replica count.
+Changing the template starts a rolling update through a new
+ReplicaSet; the previous revisions are kept so you can roll back.
+
+Look at: READY, UP-TO-DATE, AVAILABLE; kubectl rollout status/undo.
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/

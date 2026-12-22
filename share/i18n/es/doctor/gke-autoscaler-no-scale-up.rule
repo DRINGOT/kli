@@ -1,0 +1,5 @@
+title=Autoscaler de GKE: sin scale-up, ningún node pool puede alojar este pod
+summary=El cluster autoscaler revisó todos los node pools y en ninguno cabría este pod, ni siquiera con un nodo completamente nuevo.
+cause=nodeSelector / affinity / tolerations no coinciden con ningún node pool existente (y el aprovisionamiento automático de nodos está desactivado)
+cause=El pod pide más CPU o memoria que el tipo de máquina más grande de los pools elegibles
+cause=El autoescalado está desactivado en el pool que coincide, o el pool no puede escalar en la zona requerida (PV zonal)

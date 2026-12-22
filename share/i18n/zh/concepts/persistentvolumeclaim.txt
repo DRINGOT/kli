@@ -1,0 +1,8 @@
+PersistentVolumeClaim (pvc) · v1 (持久卷申领)
+
+工作负载对存储的请求：大小、访问模式和 StorageClass。
+集群将其绑定到一个 PersistentVolume，该卷通常按需制备。
+Pod 挂载的是申领，而不是卷。
+
+关注：STATUS 为 Bound 还是 Pending；Pending 的申领会阻塞使用它的 Pod。
+Docs: https://kubernetes.io/docs/concepts/storage/persistent-volumes/

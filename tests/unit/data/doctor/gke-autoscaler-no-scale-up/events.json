@@ -1,0 +1,19 @@
+{
+  "_note": "handwritten; ASSUMPTION: GKE message text written from memory of the GKE docs, verify on a real cluster",
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "type": "Warning",
+      "reason": "FailedScheduling",
+      "count": 5,
+      "message": "0/6 nodes are available: 6 Insufficient cpu. preemption: 0/6 nodes are available: 6 No preemption victims found for incoming pod."
+    },
+    {
+      "type": "Normal",
+      "reason": "NotTriggerScaleUp",
+      "count": 14,
+      "message": "pod didn't trigger scale-up (it wouldn't fit if a new node is added): 3 Insufficient cpu, 1 node(s) didn't match Pod's node affinity/selector"
+    }
+  ]
+}

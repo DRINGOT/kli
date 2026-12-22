@@ -1,0 +1,9 @@
+StatefulSet (sts) · apps/v1
+
+Comme un Deployment, pour des pods qui ont besoin d'une identité stable :
+noms fixes (web-0, web-1...), démarrage et arrêt dans l'ordre, et un
+PersistentVolumeClaim par pod qui survit aux replanifications. Typique
+des bases de données et des files de messages.
+
+À regarder : READY ; le supprimer ne supprime pas ses PVC.
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/

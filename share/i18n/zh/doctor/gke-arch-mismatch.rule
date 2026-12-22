@@ -1,0 +1,5 @@
+title=镜像架构不匹配："exec format error"（arm64 镜像运行在 amd64 节点上，或相反）
+summary={image} 中的二进制文件是为与节点 {node} 不同的 CPU 架构构建的。在混用 Arm（T2A、C4A）和 x86 节点池的集群中很常见。
+cause=单架构镜像被调度到了另一种架构的节点池上
+cause=镜像在 Apple Silicon 笔记本（arm64）上构建，却部署到了 amd64 节点
+cause=Pod 容忍 kubernetes.io/arch=arm64 污点，但其镜像没有 arm64 变体

@@ -1,0 +1,5 @@
+title=Autoscaler de GKE: se intentó un scale-up y falló
+summary=El cluster autoscaler eligió un node pool para este pod pero no se pudo crear el nodo nuevo.
+cause=Compute Engine no tiene capacidad para este tipo de máquina en la zona (stockout, frecuente con Spot y GPUs)
+cause=Cuota superada, o no hay rango de IP libre para el nodo nuevo
+cause=El nodo se creó pero no se registró en el clúster a tiempo

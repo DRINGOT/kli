@@ -1,0 +1,3 @@
+Deployment    shop    api      shop-prod:apps/Deployment:shop/api   shop-prod
+StatefulSet   shop    db       <none>                               helm-release
+Deployment    tools   nodata   <none>                               <none>

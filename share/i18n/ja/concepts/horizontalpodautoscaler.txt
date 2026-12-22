@@ -1,0 +1,8 @@
+HorizontalPodAutoscaler (hpa) · autoscaling/v2
+
+メトリクス (CPU、メモリ、カスタム) を目標値付近に保つよう、最小値と最大値の
+範囲でワークロードのレプリカ数を自動的に変更します。
+手動の kubectl scale は上書きされます。
+
+確認: TARGETS の現在値/目標値。<unknown> はメトリクスがないことを意味します。
+Docs: https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/

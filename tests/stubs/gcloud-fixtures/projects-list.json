@@ -1,0 +1,6 @@
+[
+  {"projectId": "proj", "name": "Main project", "projectNumber": "111111111111", "lifecycleState": "ACTIVE", "createTime": "2024-01-10T09:00:00.000Z"},
+  {"projectId": "proj-staging", "name": "Staging", "projectNumber": "222222222222", "lifecycleState": "ACTIVE", "createTime": "2024-02-11T09:00:00.000Z"},
+  {"projectId": "proj-noapi", "name": "No container API", "projectNumber": "333333333333", "lifecycleState": "ACTIVE", "createTime": "2024-03-12T09:00:00.000Z"},
+  {"projectId": "proj-deleted", "name": "Pending deletion", "projectNumber": "444444444444", "lifecycleState": "DELETE_REQUESTED", "createTime": "2023-03-12T09:00:00.000Z"}
+]

@@ -1,0 +1,16 @@
+# ASSUMPTION: status message of the kubelet graceful node shutdown, which is what
+# a Spot / preemptible VM preemption triggers on GKE.
+id=gke-spot-preemption
+title=GKE: pod terminated by a node shutdown (Spot / preemptible VM preemption)
+priority=80
+match_kind=pod
+match_message=imminent node shutdown|node is shutting down
+summary=Node {node} was shut down and the kubelet terminated this pod. On Spot and preemptible node pools Compute Engine can reclaim a VM at any time with about 30 seconds of notice.
+cause=The pod ran on a Spot / preemptible node that Compute Engine preempted
+cause=The node was removed by an upgrade, a repair or a scale-down
+cause=Every replica sat on Spot capacity: no PodDisruptionBudget or on-demand fallback pool
+command=kubectl get node {node} -L cloud.google.com/gke-spot,cloud.google.com/gke-preemptible,cloud.google.com/gke-nodepool
+command=kubectl get pods -n {ns} -o wide
+command=kubectl get events -A --field-selector reason=NodeNotReady
+command=gcloud compute operations list --project {project} --filter='operationType=compute.instances.preempted' --limit 20
+learn_more=https://cloud.google.com/kubernetes-engine/docs/concepts/spot-vms

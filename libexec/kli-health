@@ -1,0 +1,439 @@
+#!/usr/bin/env bash
+# kli-health - Cluster health screen and restart tracker
+
+# Sourced (KLI_SOURCE_ONLY) by kli-events and the unit tests: $0 is not us then.
+[[ -n "${KLI_SOURCE_ONLY:-}" && -n "${SCRIPT_DIR:-}" ]] || SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+
+HEALTH_RESTART_WINDOW=3600
+HEALTH_EVENT_WINDOW=900
+HEALTH_HEADER=$'GROUP\tNAMESPACE\tKIND/NAME\tREASON\tDETAIL'
+RESTARTS_HEADER=$'NAMESPACE\tPOD\tCONTAINER\tRESTARTS\tLAST_RESTART\tREASON\tEXIT_CODE'
+TAB=$'\t'
+
+# --- SHARED HELPERS (also used by kli-events) ---
+# KLI_NO_JQ=1 forces the degraded path so it can be tested on a box with jq.
+obs_has_jq() { [[ "${KLI_NO_JQ:-0}" != "1" ]] && has_jq; }
+
+# kubectl's human durations ("3m41s", "2d4h") to seconds; -1 when unparsable
+# ("<unknown>", "<invalid>").
+OBS_AWK_SECS='function secs(d,   t, n, u) {
+    t = 0
+    if (d == "") return -1
+    while (match(d, /^[0-9]+[ydhms]/)) {
+        n = substr(d, 1, RLENGTH - 1) + 0; u = substr(d, RLENGTH, 1)
+        t += n * (u == "y" ? 31536000 : u == "d" ? 86400 : u == "h" ? 3600 : u == "m" ? 60 : 1)
+        d = substr(d, RLENGTH + 1)
+    }
+    return (d == "" ? t : -1)
+}'
+
+obs_dur_seconds() {
+    awk -v d="$1" "$OBS_AWK_SECS"' BEGIN { print secs(d) }'
+}
+
+# Kind (any case) -> plural resource the action menu understands.
+# Empty for kinds we cannot open (cluster-scoped or unknown).
+obs_kind_resource() {
+    local k
+    k=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    case "$k" in
+        pod|deployment|replicaset|statefulset|daemonset|job|cronjob|service|secret|configmap) printf '%ss' "$k" ;;
+        persistentvolumeclaim|horizontalpodautoscaler|poddisruptionbudget|rollout) printf '%ss' "$k" ;;
+        ingress) printf 'ingresses' ;;
+        endpoints) printf 'endpoints' ;;
+        node) printf 'nodes' ;;
+    esac
+}
+
+# obs_jump NS KIND/NAME BACK: open the action menu (or the node dashboard).
+# Returns 1 when the kind has no menu.
+obs_jump() {
+    local ns="$1" kind="${2%%/*}" name="${2#*/}" back="$3" res
+    res=$(obs_kind_resource "$kind")
+    [[ -z "$res" || -z "$name" ]] && return 1
+    if [[ "$res" == "nodes" ]]; then
+        exec "$SCRIPT_DIR/kli-node" "$name"
+    fi
+    [[ -z "$ns" || "$ns" == "-" ]] && return 1
+    exec "$SCRIPT_DIR/kli" -n "$ns" --resource "$res" --instance "$name" --back "$back"
+}
+
+obs_now() { printf '%s' "${KLI_NOW:-$(date +%s)}"; }
+
+# --- JQ PROGRAMS ---
+OBS_JQ_DEFS='
+def ts: if . == null then null else (sub("\\.[0-9]+Z$"; "Z") | (try fromdateiso8601 catch null)) end;
+def ago: floor as $s
+  | if $s < 0 then "0s" elif $s < 60 then "\($s)s" elif $s < 3600 then "\($s / 60 | floor)m"
+    elif $s < 86400 then "\($s / 3600 | floor)h" else "\($s / 86400 | floor)d" end;
+def clean: tostring | gsub("[\\t\\n\\r]+"; " ") | if length > 300 then .[0:297] + "..." else . end;
+def row: map(clean) | join("\t");
+'
+
+# The reason logic mirrors kubectl'"'"'s pod printer (init containers first, then
+# the first container that is waiting or terminated) so both always agree.
+HEALTH_JQ="$OBS_JQ_DEFS"'
+def term_reason: .reason // (if .signal then "Signal:\(.signal)" else "ExitCode:\(.exitCode)" end);
+def cdetail:
+  [ .name,
+    (if .state.terminated then "exit code \(.state.terminated.exitCode)" else empty end),
+    (if .lastState.terminated then "last exit: \(.lastState.terminated | term_reason) (code \(.lastState.terminated.exitCode))" else empty end),
+    (if (.restartCount // 0) > 0 then "restarts: \(.restartCount)" else empty end),
+    ((.state.waiting.message // .state.terminated.message // "") | select(. != "" and (startswith("back-off") | not)))
+  ] | join(" · ");
+def pod_status:
+  . as $p
+  | ($p.status.initContainerStatuses // []) as $ics
+  | ($p.status.containerStatuses // []) as $cs
+  | [($p.spec.initContainers // [])[] | select(.restartPolicy == "Always") | .name] as $sidecars
+  | ([ $ics | to_entries[]
+       | select(((.value.state.terminated.exitCode // -1) == 0) | not)
+       | select((.value.name as $n | ($sidecars | index($n)) != null and (.value.started // false)) | not)
+     ] | first) as $init
+  | ([$cs[] | select((.state.waiting.reason // "") != "")] | first) as $wait
+  | ([$cs[] | select(.state.terminated != null)] | first) as $term
+  | ([($p.status.conditions // [])[] | select(.type == "PodScheduled" and .status == "False")] | first) as $unsched
+  | if $p.metadata.deletionTimestamp then ["Terminating", "since \($p.metadata.deletionTimestamp)"]
+    elif $init != null then
+      ($init.value) as $c
+      | if $c.state.terminated then ["Init:" + ($c.state.terminated | term_reason), ($c | cdetail)]
+        elif (($c.state.waiting.reason // "") | (. != "" and . != "PodInitializing")) then ["Init:" + $c.state.waiting.reason, ($c | cdetail)]
+        else ["Init:\($init.key)/\($p.spec.initContainers | length)", ($c | cdetail)] end
+    elif $wait != null then [$wait.state.waiting.reason, ($wait | cdetail)]
+    elif $term != null and $p.status.phase != "Succeeded" then [($term.state.terminated | term_reason), ($term | cdetail)]
+    elif $unsched != null then [($unsched.reason // "Unschedulable"), ($unsched.message // "")]
+    elif $p.status.phase == "Running" then
+      ["NotReady", "\([$cs[] | select(.ready)] | length)/\($cs | length) containers ready"
+        + (([$cs[] | select(.ready | not) | .name] | join(",")) | if . != "" then " (not ready: " + . + ")" else "" end)]
+    else [($p.status.reason // $p.status.phase // "Unknown"), ($p.status.message // "")] end;
+def pod_broken:
+  (.status.phase // "") as $ph
+  | if $ph == "Succeeded" then false
+    elif $ph != "Running" then true
+    elif .metadata.deletionTimestamp then true
+    else ([(.status.containerStatuses // [])[] | select(.ready | not)] | length) > 0 end;
+
+($pods[0].items // []) as $P
+| ($events[0].items // []) as $E
+| [ $P[] | select(pod_broken) | pod_status as $s
+    | ["PODS", .metadata.namespace, "pod/" + .metadata.name, $s[0], $s[1]] ] as $g_pods
+| [ $P[] | . as $p
+    | ((.status.initContainerStatuses // []) + (.status.containerStatuses // []))[]
+    | select((.restartCount // 0) > 0)
+    | (.lastState.terminated // .state.terminated) as $t
+    | select($t != null)
+    | ($t.finishedAt | ts) as $f
+    | select($f != null and ($now - $f) <= $rwin)
+    | ["RESTARTS", $p.metadata.namespace, "pod/" + $p.metadata.name, ($t | term_reason),
+       "\(.name): \(.restartCount) restarts, last \($now - $f | ago) ago (exit \($t.exitCode))"] ] as $g_restarts
+| [ ($jobs[0].items // [])[]
+    | ([(.status.conditions // [])[] | select(.type == "Failed" and .status == "True")] | first) as $c
+    | select($c != null)
+    | ["JOBS", .metadata.namespace, "job/" + .metadata.name, ($c.reason // "Failed"), ($c.message // "")] ] as $g_jobs
+| [ ($pvcs[0].items // [])[] | select(.status.phase != "Bound") | . as $c
+    | ([$E[] | select(.involvedObject.kind == "PersistentVolumeClaim"
+          and .involvedObject.namespace == $c.metadata.namespace
+          and .involvedObject.name == $c.metadata.name)] | last | .message // "") as $msg
+    | ["PVC", .metadata.namespace, "persistentvolumeclaim/" + .metadata.name, (.status.phase // "Unknown"),
+       "storageClass=\(.spec.storageClassName // "<default>") request=\(.spec.resources.requests.storage // "?")"
+        + (if $msg != "" then " · " + $msg else "" end)] ] as $g_pvc
+| [ ($nodes[0].items // [])[] | . as $n
+    | ( ((.status.conditions // [])[]
+          | if .type == "Ready" then select(.status != "True") | ["NotReady", (.message // .reason // "")]
+            # node-problem-detector also reports informational conditions
+            # (SysctlChanged on every GKE node): only real trouble is listed.
+            else select(.status == "True" and (.type | IN("SysctlChanged") | not))
+                 | [.type, (.message // .reason // "")] end),
+        (select(.spec.unschedulable == true) | ["SchedulingDisabled", "cordoned"]) )
+    | ["NODES", "-", "node/" + $n.metadata.name, .[0], .[1]] ] as $g_nodes
+| [ $E[] | select(.type == "Warning")
+    | {e: ., t: ((.lastTimestamp // .series.lastObservedTime // .eventTime // .metadata.creationTimestamp) | ts)}
+    | select(.t != null and ($now - .t) <= $ewin) ]
+  | group_by([.e.involvedObject.namespace // "-", .e.involvedObject.kind, .e.involvedObject.name, .e.reason])
+  | [ .[] | (max_by(.t)) as $l
+      | (map(.e.count // .e.series.count // 1) | add) as $n
+      | ["EVENTS", ($l.e.involvedObject.namespace // "-"),
+         (($l.e.involvedObject.kind // "?") | ascii_downcase) + "/" + ($l.e.involvedObject.name // "?"),
+         ($l.e.reason // "?"), "\($l.e.message // "") (x\($n), \($now - $l.t | ago) ago)"] ] as $g_events
+| ($g_pods, $g_restarts, $g_jobs, $g_pvc, $g_nodes, $g_events) | sort | .[] | row
+'
+
+RESTARTS_JQ="$OBS_JQ_DEFS"'
+def term_reason: .reason // (if .signal then "Signal:\(.signal)" else "ExitCode:\(.exitCode)" end);
+[ (.items // [])[] | . as $p
+  | ( ((.status.initContainerStatuses // [])[] | .name = "init:" + .name),
+      (.status.containerStatuses // [])[] )
+  | select((.restartCount // 0) > 0)
+  | (.lastState.terminated // .state.terminated) as $t
+  | { ns: $p.metadata.namespace, pod: $p.metadata.name, c: .name, n: .restartCount,
+      last: ($t.finishedAt // "-"), reason: (if $t then ($t | term_reason) else "-" end),
+      code: (if $t then $t.exitCode else "-" end) } ]
+| sort_by([-.n, .ns, .pod, .c]) | .[]
+| [.ns, .pod, .c, .n, .last, .reason, .code] | row
+'
+
+# --- DATA ---
+# One kubectl call per resource type, run in parallel. An unreadable type
+# (RBAC) degrades to an empty group plus one line on stderr.
+health_fetch_one() {
+    local dir="$1" key="$2"
+    shift 2
+    if ! kubectl "$@" --request-timeout=30s > "$dir/$key.json" 2>/dev/null; then
+        printf '{"items":[]}' > "$dir/$key.json"
+        printf '%s\n' "$key" >> "$dir/failed"
+    fi
+}
+
+health_rows_jq() {
+    local dir pid pids=()
+    dir=$(mktemp -d) || return 1
+    health_fetch_one "$dir" pods   get pods -A -o json & pids+=($!)
+    health_fetch_one "$dir" jobs   get jobs -A -o json & pids+=($!)
+    health_fetch_one "$dir" pvcs   get pvc -A -o json & pids+=($!)
+    health_fetch_one "$dir" nodes  get nodes -o json & pids+=($!)
+    health_fetch_one "$dir" events get events -A --field-selector type=Warning -o json & pids+=($!)
+    for pid in "${pids[@]}"; do wait "$pid"; done
+    if [[ -s "$dir/failed" ]]; then
+        echo "kli-health: could not read: $(sort "$dir/failed" | tr '\n' ' ')(permission or unreachable cluster)" >&2
+    fi
+    health_rows_from_files "$dir/pods.json" "$dir/jobs.json" "$dir/pvcs.json" "$dir/nodes.json" "$dir/events.json"
+    rm -rf "$dir"
+}
+
+# health_rows_from_files PODS JOBS PVCS NODES EVENTS: pure, used by unit tests.
+health_rows_from_files() {
+    jq -rn --argjson now "$(obs_now)" \
+        --argjson rwin "$HEALTH_RESTART_WINDOW" --argjson ewin "$HEALTH_EVENT_WINDOW" \
+        --slurpfile pods "$1" --slurpfile jobs "$2" --slurpfile pvcs "$3" \
+        --slurpfile nodes "$4" --slurpfile events "$5" "$HEALTH_JQ" 2>/dev/null
+}
+
+# Without jq: kubectl's own table output. Same groups, no termination reason,
+# no per-container detail.
+health_pods_awk() {
+    awk -v OFS='\t' -v rwin="$HEALTH_RESTART_WINDOW" "$OBS_AWK_SECS"'
+    {
+        ns = $1; name = $2; st = $4; n = $5; last = ""
+        if ($6 ~ /^\(/) { last = $6; sub(/^\(/, "", last) }
+        split($3, r, "/")
+        if (st != "Running" && st != "Completed" && st != "Succeeded")
+            print "PODS", ns, "pod/" name, st, "ready=" $3 " restarts=" n
+        else if (st == "Running" && r[1] != r[2])
+            print "PODS", ns, "pod/" name, "NotReady", "ready=" $3 " restarts=" n
+        if (last != "" && secs(last) >= 0 && secs(last) <= rwin)
+            print "RESTARTS", ns, "pod/" name, "Restarted", n " restarts, last " last " ago"
+    }'
+}
+
+health_events_awk() {
+    awk -v OFS='\t' -v ewin="$HEALTH_EVENT_WINDOW" "$OBS_AWK_SECS"'
+    {
+        s = secs($2)
+        if (s < 0 || s > ewin) next
+        msg = ""; for (i = 6; i <= NF; i++) msg = msg (i > 6 ? " " : "") $i
+        print "EVENTS", $1, $5, $4, msg " (" $2 " ago)"
+    }'
+}
+
+health_rows_nojq() {
+    local rows g
+    rows=$(
+        kubectl get pods -A --no-headers 2>/dev/null | health_pods_awk
+        kubectl get jobs -A --no-headers 2>/dev/null \
+            -o 'custom-columns=NS:.metadata.namespace,NAME:.metadata.name,FAILED:.status.conditions[?(@.type=="Failed")].status,REASON:.status.conditions[?(@.type=="Failed")].reason' | \
+            awk -v OFS='\t' '$3 == "True" { print "JOBS", $1, "job/" $2, $4, "" }'
+        kubectl get pvc -A --no-headers 2>/dev/null \
+            -o 'custom-columns=NS:.metadata.namespace,NAME:.metadata.name,PHASE:.status.phase,SC:.spec.storageClassName' | \
+            awk -v OFS='\t' '$3 != "Bound" { print "PVC", $1, "persistentvolumeclaim/" $2, $3, "storageClass=" $4 }'
+        kubectl get nodes --no-headers 2>/dev/null \
+            -o 'custom-columns=NAME:.metadata.name,READY:.status.conditions[?(@.type=="Ready")].status,MEM:.status.conditions[?(@.type=="MemoryPressure")].status,DISK:.status.conditions[?(@.type=="DiskPressure")].status,PID:.status.conditions[?(@.type=="PIDPressure")].status,CORDON:.spec.unschedulable' | \
+            awk -v OFS='\t' '{
+                if ($2 != "True") print "NODES", "-", "node/" $1, "NotReady", ""
+                if ($3 == "True") print "NODES", "-", "node/" $1, "MemoryPressure", ""
+                if ($4 == "True") print "NODES", "-", "node/" $1, "DiskPressure", ""
+                if ($5 == "True") print "NODES", "-", "node/" $1, "PIDPressure", ""
+                if ($6 == "true") print "NODES", "-", "node/" $1, "SchedulingDisabled", "cordoned"
+            }'
+        kubectl get events -A --field-selector type=Warning --no-headers 2>/dev/null | health_events_awk
+    )
+    for g in PODS RESTARTS JOBS PVC NODES EVENTS; do
+        printf '%s\n' "$rows" | awk -F'\t' -v g="$g" '$1 == g' | sort
+    done
+}
+
+health_rows() {
+    if obs_has_jq; then
+        health_rows_jq
+    else
+        echo "kli-health: jq not found, reduced detail (no termination reasons, no per-container state)" >&2
+        health_rows_nojq
+    fi
+}
+
+restarts_rows() {
+    if obs_has_jq; then
+        kubectl get pods -A -o json --request-timeout=30s 2>/dev/null | jq -r "$RESTARTS_JQ" 2>/dev/null
+    else
+        echo "kli-health: jq not found, reduced detail (no termination reason, relative time only)" >&2
+        kubectl get pods -A --no-headers 2>/dev/null | awk -v OFS='\t' '
+            $5 + 0 > 0 {
+                last = "-"
+                if ($6 ~ /^\(/) { last = $6; sub(/^\(/, "", last); last = last " ago" }
+                print $1, $2, "-", $5 + 0, last, "-", "-"
+            }' | sort -t "$TAB" -k4,4nr -k1,1 -k2,2
+    fi
+}
+
+# --- RENDERING (interactive list) ---
+# Output: DISPLAY \t GROUP \t NS \t KIND/NAME \t REASON \t DETAIL
+# fzf shows field 1 only; the rest is what enter/preview read back.
+health_render() {
+    awk -F'\t' -v OFS='\t' -v R="$R" -v Y="$Y" -v G="$G" -v D="$D" -v B="$B" -v CY="$CY" -v BL="$BL" -v NC="$NC" '
+    function gcolor(g) { return g == "PODS" || g == "NODES" || g == "JOBS" ? R : g == "EVENTS" ? BL : Y }
+    function label(g) {
+        return g == "PODS" ? "pods not running" : g == "RESTARTS" ? "restarts in the last hour" \
+             : g == "JOBS" ? "failed jobs" : g == "PVC" ? "unbound volume claims" \
+             : g == "NODES" ? "nodes not ready / under pressure" : "warning events, last 15 min"
+    }
+    function cut(s, n) { return length(s) > n ? substr(s, 1, n - 2) ".." : s }
+    { n[$1]++; rows[$1, n[$1]] = $0; if (!($1 in seen)) { seen[$1] = 1; order[++k] = $1 } }
+    END {
+        if (k == 0) {
+            print "  " G "● No problems found." NC "  " D "Pods, jobs, volume claims and nodes look healthy; no recent warning." NC, "", "", "", "", ""
+            exit
+        }
+        for (i = 1; i <= k; i++) {
+            g = order[i]; c = gcolor(g)
+            print c B "▌ " g NC D "  " label(g) " · " n[g] NC, g, "", "", "", ""
+            for (j = 1; j <= n[g]; j++) {
+                split(rows[g, j], f, "\t")
+                printf "  %s%-9s%s %-18s %s%-46s%s %s%-26s%s %s%s%s", D, g, NC, cut(f[2], 18), CY, cut(f[3], 46), NC, c, cut(f[4], 26), NC, D, f[5], NC
+                print "", f[1], f[2], f[3], f[4], f[5]
+            }
+        }
+    }'
+}
+
+restarts_render() {
+    awk -F'\t' -v OFS='\t' -v now="$(obs_now)" -v R="$R" -v Y="$Y" -v G="$G" -v D="$D" -v CY="$CY" -v NC="$NC" '
+    function cut(s, n) { return length(s) > n ? substr(s, 1, n - 2) ".." : s }
+    {
+        c = ($4 + 0 >= 5) ? R : Y
+        printf "  %-18s %s%-50s%s %-18s %s%5s%s  %-22s %s%s%s", cut($1, 18), CY, cut($2, 50), NC, cut($3, 18), c, $4, NC, $5, ($6 == "-" ? D : R), ($6 == "-" ? "-" : $6 " (exit " $7 ")"), NC
+        print "", "RESTARTS", $1, "pod/" $2, $6, ""
+        n++
+    }
+    END { if (!n) print "  " G "● No container has restarted." NC, "", "", "", "", "" }'
+}
+
+[[ -n "${KLI_SOURCE_ONLY:-}" ]] && return 0 2>/dev/null
+
+# --- ARGUMENTS ---
+MODE="health"; OUT=""; PREVIEW_ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --restarts) MODE="restarts"; shift ;;
+        --plain)    OUT="plain"; shift ;;
+        --list)     OUT="list"; shift ;;
+        --preview)  OUT="preview"; shift; PREVIEW_ARGS=("$@"); break ;;
+        -n|--namespace) shift 2 ;;   # accepted for `kli -n x health`; the screen is cluster-wide
+        *) shift ;;
+    esac
+done
+[[ -z "$OUT" && ! -t 1 ]] && OUT="plain"
+
+case "$OUT" in
+    plain)
+        if [[ "$MODE" == "restarts" ]]; then
+            printf '%s\n' "$RESTARTS_HEADER"; restarts_rows
+        else
+            printf '%s\n' "$HEALTH_HEADER"; health_rows
+        fi
+        exit 0
+        ;;
+    list)
+        if [[ "$MODE" == "restarts" ]]; then
+            restarts_rows 2>/dev/null | restarts_render
+        else
+            health_rows 2>/dev/null | health_render
+        fi
+        exit 0
+        ;;
+    preview)
+        # --preview GROUP NS KIND/NAME REASON DETAIL
+        P_GROUP="${PREVIEW_ARGS[0]:-}"; P_NS="${PREVIEW_ARGS[1]:-}"; P_OBJ="${PREVIEW_ARGS[2]:-}"
+        P_REASON="${PREVIEW_ARGS[3]:-}"; P_DETAIL="${PREVIEW_ARGS[4]:-}"
+        if [[ -z "$P_OBJ" ]]; then
+            echo -e "  ${D}enter on a row opens the action menu of that object.${NC}"
+            exit 0
+        fi
+        echo -e "${B}$P_OBJ${NC}  ${D}ns: $P_NS${NC}  ${R}$P_REASON${NC}"
+        [[ -n "$P_DETAIL" ]] && printf '  %s\n' "$P_DETAIL"
+        P_NSARG=(-n "$P_NS"); [[ "$P_NS" == "-" || -z "$P_NS" ]] && P_NSARG=()
+        if [[ "$P_GROUP" == "NODES" ]]; then
+            P_NSARG=(-A)
+        fi
+        EV=$(kubectl get events "${P_NSARG[@]}" --field-selector "involvedObject.name=${P_OBJ#*/}" \
+            --sort-by=.lastTimestamp --no-headers 2>/dev/null | tail -n 8)
+        if [[ -n "$EV" ]]; then
+            echo -e "\n  ${D}Recent events:${NC}"
+            printf '%s\n' "$EV" | cut -c1-400 | smart_color
+        fi
+        exit 0
+        ;;
+esac
+
+# --- INTERACTIVE ---
+kli_check_fzf || exit 1
+SELF_ARGS=(); BACK="kli-health"
+if [[ "$MODE" == "restarts" ]]; then
+    SELF_ARGS=(--restarts); BACK="kli-health:--restarts"
+    TITLE=" RESTARTS — ALL NAMESPACES (by restart count) "
+    HEADER=$(printf "  %-18s %-50s %-18s %5s  %-22s %s" "NAMESPACE" "POD" "CONTAINER" "COUNT" "LAST RESTART" "LAST TERMINATION")
+else
+    TITLE=" CLUSTER HEALTH — ALL NAMESPACES "
+    HEADER=$(printf "  %-9s %-18s %-46s %-26s %s" "GROUP" "NAMESPACE" "OBJECT" "REASON" "DETAIL")
+fi
+obs_has_jq || TITLE="${TITLE}(reduced detail: install jq) "
+
+RELOAD="bash $SCRIPT_DIR/kli-health ${SELF_ARGS[*]} --list"
+# Piped, not preloaded: the screen is up while the cluster answers.
+FEED="health"; [[ "$MODE" == "restarts" ]] && FEED="restarts"
+PORT="${KLI_LISTEN_PORT:-$(kli_free_port)}"
+BASE="$(kli_prod_tag) esc: return • enter: actions • $(kli_obj_keys_hint) • ctrl+r: refresh"
+kli_refresh_loop "$PORT" "$BASE" "$RELOAD" &
+BG_PID=$!
+trap 'kill "$BG_PID" 2>/dev/null' EXIT
+trap 'exit 130' INT TERM HUP
+
+# shellcheck disable=SC2086
+SEL=$(kli_feed "$FEED" 20 $RELOAD | fzf \
+    "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+    --listen "$PORT" --no-sort --delimiter='\t' --with-nth=1 \
+    --expect="$(kli_obj_keys)" \
+    --header-label="$TITLE" --input-label=" Filter " \
+    --header="$HEADER" \
+    --border-label="$BASE " \
+    --preview-window=down:12:border-top:wrap \
+    --preview "bash $SCRIPT_DIR/kli-health --preview {2} {3} {4} {5} {6}" \
+    --bind "ctrl-r:reload($RELOAD)" \
+    --bind "enter:transform:[[ -n {4} ]] && echo accept")
+# --expect: line 1 is the key (empty for enter), line 2 the row.
+KEY=$(printf '%s\n' "$SEL" | sed -n '1p')
+SEL=$(printf '%s\n' "$SEL" | sed -n '2p')
+[[ -z "$SEL" ]] && exit 0
+
+kill "$BG_PID" 2>/dev/null
+IFS="$TAB" read -r _ _ S_NS S_OBJ _ <<< "$SEL"
+if [[ -n "$KEY" ]]; then
+    S_RES=$(obs_kind_resource "${S_OBJ%%/*}")
+    if [[ -n "$S_RES" && "$S_RES" != "nodes" && -n "$S_NS" && "$S_NS" != "-" ]]; then
+        kli_obj_key_run "$KEY" "$S_NS" "$S_RES" "${S_OBJ#*/}"
+    fi
+    exec "$SCRIPT_DIR/kli-health" "${SELF_ARGS[@]}"
+fi
+obs_jump "$S_NS" "$S_OBJ" "$BACK"
+echo -e "\n  ${Y}${ICON_WARN}${NC} No action menu for ${B}$S_OBJ${NC}. Try: kubectl describe ${S_OBJ%%/*} ${S_OBJ#*/}"
+sleep 1.5
+exec "$SCRIPT_DIR/kli-health" "${SELF_ARGS[@]}"

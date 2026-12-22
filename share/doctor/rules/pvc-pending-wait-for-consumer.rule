@@ -1,0 +1,14 @@
+id=pvc-pending-wait-for-consumer
+title=PVC Pending: waiting for a first consumer pod (WaitForFirstConsumer)
+priority=55
+match_kind=pvc
+match_status=^Pending$
+match_event=^WaitForFirstConsumer$
+summary=StorageClass {storageclass} binds lazily: the volume is created only when a pod that mounts {pvc} is scheduled. This is expected for an unused claim.
+cause=No pod mounts this claim yet (normal until one is created)
+cause=The pod that mounts it is itself unschedulable, so the volume is never provisioned
+cause=The claim is a leftover that nothing uses any more
+command=kubectl describe pvc {pvc} -n {ns}
+command=kubectl get pods -n {ns} -o custom-columns=NAME:.metadata.name,STATUS:.status.phase,CLAIMS:.spec.volumes[*].persistentVolumeClaim.claimName
+command=kubectl get storageclass
+learn_more=https://kubernetes.io/docs/concepts/storage/storage-classes/

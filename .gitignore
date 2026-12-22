@@ -36,3 +36,7 @@ Temporary Items
 # Test outputs
 test-output/
 *.log
+tests/.kubeconfig
+tests/.kubeconfig-lab
+# Test data needs its sample audit log.
+!tests/unit/data/**/*.log

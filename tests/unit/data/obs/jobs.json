@@ -1,0 +1,117 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "batch/v1",
+      "kind": "Job",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:53Z",
+        "generation": 1,
+        "labels": {
+          "batch.kubernetes.io/controller-uid": "122c8e11-89f0-4ae6-a12d-54367c3ca52e",
+          "batch.kubernetes.io/job-name": "broken",
+          "controller-uid": "122c8e11-89f0-4ae6-a12d-54367c3ca52e",
+          "job-name": "broken"
+        },
+        "name": "broken",
+        "namespace": "failed-job"
+      },
+      "spec": {
+        "backoffLimit": 0,
+        "completionMode": "NonIndexed",
+        "completions": 1,
+        "manualSelector": false,
+        "parallelism": 1,
+        "podReplacementPolicy": "TerminatingOrFailed",
+        "selector": {
+          "matchLabels": {
+            "batch.kubernetes.io/controller-uid": "122c8e11-89f0-4ae6-a12d-54367c3ca52e"
+          }
+        },
+        "suspend": false
+      },
+      "status": {
+        "conditions": [
+          {
+            "lastProbeTime": "2026-12-16T16:06:03Z",
+            "lastTransitionTime": "2026-12-16T16:06:03Z",
+            "message": "Job has reached the specified backoff limit",
+            "reason": "BackoffLimitExceeded",
+            "status": "True",
+            "type": "FailureTarget"
+          },
+          {
+            "lastProbeTime": "2026-12-16T16:06:03Z",
+            "lastTransitionTime": "2026-12-16T16:06:03Z",
+            "message": "Job has reached the specified backoff limit",
+            "reason": "BackoffLimitExceeded",
+            "status": "True",
+            "type": "Failed"
+          }
+        ],
+        "failed": 1,
+        "ready": 0,
+        "startTime": "2026-12-16T16:05:53Z",
+        "terminating": 0,
+        "uncountedTerminatedPods": {}
+      }
+    },
+    {
+      "apiVersion": "batch/v1",
+      "kind": "Job",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:53Z",
+        "generation": 1,
+        "labels": {
+          "batch.kubernetes.io/controller-uid": "0f452abc-a632-48f3-8152-5776eca7941d",
+          "batch.kubernetes.io/job-name": "done-no-ttl",
+          "controller-uid": "0f452abc-a632-48f3-8152-5776eca7941d",
+          "job-name": "done-no-ttl"
+        },
+        "name": "done-no-ttl",
+        "namespace": "failed-job"
+      },
+      "spec": {
+        "backoffLimit": 6,
+        "completionMode": "NonIndexed",
+        "completions": 1,
+        "manualSelector": false,
+        "parallelism": 1,
+        "podReplacementPolicy": "TerminatingOrFailed",
+        "selector": {
+          "matchLabels": {
+            "batch.kubernetes.io/controller-uid": "0f452abc-a632-48f3-8152-5776eca7941d"
+          }
+        },
+        "suspend": false
+      },
+      "status": {
+        "completionTime": "2026-12-16T16:06:02Z",
+        "conditions": [
+          {
+            "lastProbeTime": "2026-12-16T16:06:02Z",
+            "lastTransitionTime": "2026-12-16T16:06:02Z",
+            "message": "Reached expected number of succeeded pods",
+            "reason": "CompletionsReached",
+            "status": "True",
+            "type": "SuccessCriteriaMet"
+          },
+          {
+            "lastProbeTime": "2026-12-16T16:06:02Z",
+            "lastTransitionTime": "2026-12-16T16:06:02Z",
+            "message": "Reached expected number of succeeded pods",
+            "reason": "CompletionsReached",
+            "status": "True",
+            "type": "Complete"
+          }
+        ],
+        "ready": 0,
+        "startTime": "2026-12-16T16:05:53Z",
+        "succeeded": 1,
+        "terminating": 0,
+        "uncountedTerminatedPods": {}
+      }
+    }
+  ],
+  "kind": "List"
+}

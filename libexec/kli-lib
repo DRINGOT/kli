@@ -1,0 +1,633 @@
+#!/usr/bin/env bash
+# shellcheck disable=SC2034,SC2120  # sourced library: variables and optional args are used by the modules
+# kli-lib - Config, state, prod safety, audit and cache helpers.
+# Sourced by kli-ui, so every module gets it. Must stay side-effect free at
+# source time: previews source this on every keystroke.
+
+KLI_MIN_FZF="0.59.0"
+KLI_CONFIG_DIR="${KLI_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/kli}"
+KLI_STATE_DIR="${KLI_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/kli}"
+# Scripts live in <root>/libexec, read-only data in <root>/share.
+KLI_ROOT_DIR="${SCRIPT_DIR%/libexec}"
+KLI_DATA_DIR="${KLI_DATA_DIR:-$KLI_ROOT_DIR/share}"
+
+# --- CONFIG ---
+# Defaults. Every key listed here is a valid config key; anything else is ignored.
+KLI_CFG_prod_patterns='*prod*'
+KLI_CFG_readonly_contexts=''
+KLI_CFG_safe_context=''
+KLI_CFG_prod_session_minutes=''
+KLI_CFG_shell=''
+KLI_CFG_refresh_interval='15'
+KLI_CFG_theme='default'
+KLI_CFG_learn='off'
+KLI_CFG_audit_log=''
+KLI_CFG_debug_image='busybox'
+KLI_CFG_gke_project=''
+KLI_CFG_gke_location=''
+KLI_CFG_gke_cluster=''
+KLI_CFG_gcloud_timeout='20'
+KLI_CFG_waste_samples='1'
+KLI_CFG_waste_interval='5'
+KLI_CFG_headroom='1.3'
+KLI_CFG_pricing_region='europe-west4'
+KLI_CFG_idle_days='7'
+KLI_CFG_currency=''
+KLI_CFG_cost_label=''
+KLI_CFG_clock='on'
+KLI_CFG_lang=''
+KLI_CFG_cache_ttl='300'
+
+KLI_CONFIG_KEYS=" prod_patterns readonly_contexts safe_context prod_session_minutes shell refresh_interval theme learn audit_log debug_image gke_project gke_location gke_cluster gcloud_timeout waste_samples waste_interval headroom pricing_region idle_days cache_ttl currency cost_label clock lang "
+
+# Parse key=value without sourcing or eval: the file is user-writable but a
+# typo or a pasted command must never execute.
+kli_load_config() {
+    local file="${1:-$KLI_CONFIG_DIR/config}" line key val
+    [[ -r "$file" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*([a-z_]+)[[:space:]]*=[[:space:]]*(.*)$ ]] || continue
+        key="${BASH_REMATCH[1]}"; val="${BASH_REMATCH[2]}"
+        [[ "$KLI_CONFIG_KEYS" == *" $key "* ]] || continue
+        val="${val%"${val##*[![:space:]]}"}"
+        case "$val" in
+            \"*\") val="${val#\"}"; val="${val%\"}" ;;
+            \'*\') val="${val#\'}"; val="${val%\'}" ;;
+        esac
+        printf -v "KLI_CFG_$key" '%s' "$val"
+    done < "$file"
+}
+
+# kli_config_set KEY VALUE: writes one key of the config file, keeping its
+# comments and other lines; an empty VALUE removes the key. The file is
+# replaced in one move so a reader never sees half of it.
+kli_config_set() {
+    local key="$1" val="$2" file="$KLI_CONFIG_DIR/config" tmp
+    [[ "$KLI_CONFIG_KEYS" == *" $key "* ]] || return 2
+    [[ "$val" == *$'\n'* ]] && return 2
+    mkdir -p "$KLI_CONFIG_DIR" || return 1
+    tmp=$(mktemp "$KLI_CONFIG_DIR/.config.XXXXXX") || return 1
+    if [[ -f "$file" ]]; then
+        # Every value line of KEY goes; the comments above it stay.
+        grep -v -E "^[[:space:]]*${key}[[:space:]]*=" "$file" > "$tmp"
+    fi
+    [[ -n "$val" ]] && printf '%s=%s\n' "$key" "$val" >> "$tmp"
+    mv "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+    printf -v "KLI_CFG_$key" '%s' "$val"
+}
+
+kli_cfg() {
+    local var="KLI_CFG_$1"
+    printf '%s' "${!var}"
+}
+
+# Private (700): it holds the audit log, cluster inventories and caches.
+# A folder made by an older kli (755) is closed once; the marker saves the
+# chmod on every later call.
+kli_state_dir() {
+    [[ -d "$KLI_STATE_DIR" ]] || (umask 077; mkdir -p "$KLI_STATE_DIR") 2>/dev/null
+    if [[ ! -e "$KLI_STATE_DIR/.private" && -d "$KLI_STATE_DIR" ]]; then
+        chmod 700 "$KLI_STATE_DIR" 2>/dev/null && : > "$KLI_STATE_DIR/.private" 2>/dev/null
+    fi
+    printf '%s' "$KLI_STATE_DIR"
+}
+
+# KLI_NO_JQ=1 forces the jq-less paths (tests, and a quick way to compare).
+has_jq() { [[ "${KLI_NO_JQ:-}" != "1" ]] && command -v jq >/dev/null 2>&1; }
+
+# --- VERSION CHECK ---
+# version_ge A B: true when A >= B (dotted numeric).
+version_ge() {
+    local a="$1" b="$2" x y i
+    local IFS=.
+    # shellcheck disable=SC2206
+    local av=($a) bv=($b)
+    for i in 0 1 2; do
+        x="${av[$i]:-0}"; y="${bv[$i]:-0}"
+        x="${x%%[!0-9]*}"; y="${y%%[!0-9]*}"
+        (( ${x:-0} > ${y:-0} )) && return 0
+        (( ${x:-0} < ${y:-0} )) && return 1
+    done
+    return 0
+}
+
+kli_check_fzf() {
+    local v
+    if ! command -v fzf >/dev/null 2>&1; then
+        echo "kli: fzf is required (>= $KLI_MIN_FZF). Install: https://github.com/junegunn/fzf#installation" >&2
+        return 1
+    fi
+    v=$(command fzf --version 2>/dev/null | awk '{print $1}')
+    if ! version_ge "$v" "$KLI_MIN_FZF"; then
+        echo "kli: fzf $v is too old, >= $KLI_MIN_FZF is required (--style, --input-label, --no-input)." >&2
+        echo "     Upgrade: brew upgrade fzf  |  https://github.com/junegunn/fzf/releases" >&2
+        return 1
+    fi
+}
+
+# --- CONTEXT / PROD / READ-ONLY ---
+# Reads current-context straight from the kubeconfig file(s). The prod banner
+# needs the name on every fzf call, and those run in subshells where a cache
+# cannot stick: forking kubectl each time cost ~1s per explorer walk.
+# Same merge rule as kubectl: the first file that sets a non-empty value wins.
+kli_kubeconfig_context() {
+    local files="${KUBECONFIG:-$HOME/.kube/config}" f line val
+    local IFS=:
+    for f in $files; do
+        [[ -r "$f" ]] || continue
+        while IFS= read -r line; do
+            [[ "$line" =~ ^current-context:[[:space:]]*(.*)$ ]] || continue
+            val="${BASH_REMATCH[1]}"
+            val="${val%"${val##*[![:space:]]}"}"
+            case "$val" in
+                \"*\") val="${val#\"}"; val="${val%\"}" ;;
+                \'*\') val="${val#\'}"; val="${val%\'}" ;;
+            esac
+            if [[ -n "$val" ]]; then
+                printf '%s' "$val"
+                return 0
+            fi
+        done < "$f"
+    done
+    return 1
+}
+
+# KLI_TEST_CONTEXT overrides the name only (tests, stubs). kubectl itself
+# still talks to the real current context.
+kli_context() {
+    if [[ -n "${KLI_TEST_CONTEXT:-}" ]]; then
+        printf '%s' "$KLI_TEST_CONTEXT"
+        return 0
+    fi
+    if [[ -z "${KLI_CTX_CACHE:-}" ]]; then
+        # Fallback covers kubeconfigs the fast path cannot read (JSON, exotic).
+        KLI_CTX_CACHE=$(kli_kubeconfig_context) || \
+            KLI_CTX_CACHE=$(kubectl config current-context 2>/dev/null)
+    fi
+    printf '%s' "$KLI_CTX_CACHE"
+}
+
+# Drop per-process context caches after a context switch.
+kli_reset_context() { KLI_CTX_CACHE=""; unset KLI_PROD_TAG; }
+
+# kli_match_patterns NAME "glob,glob": case-insensitive glob match.
+kli_match_patterns() {
+    local name pats pat rc=1 restore_glob=0
+    name=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    pats=$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')
+    [[ -z "$name" || -z "$pats" ]] && return 1
+    # Splitting the list must not glob it against the working directory:
+    # "*prod*" would turn into whatever file happens to match, and the
+    # context would silently stop being prod.
+    if [[ $- != *f* ]]; then set -f; restore_glob=1; fi
+    local IFS=,
+    for pat in $pats; do
+        pat="${pat#"${pat%%[![:space:]]*}"}"; pat="${pat%"${pat##*[![:space:]]}"}"
+        [[ -z "$pat" ]] && continue
+        # shellcheck disable=SC2053
+        if [[ "$name" == $pat ]]; then rc=0; break; fi
+    done
+    [[ $restore_glob -eq 1 ]] && set +f
+    return "$rc"
+}
+
+kli_is_prod() {
+    kli_match_patterns "${1:-$(kli_context)}" "$KLI_CFG_prod_patterns"
+}
+
+kli_is_readonly() {
+    [[ "${KLI_READONLY:-0}" == "1" ]] && return 0
+    kli_match_patterns "${1:-$(kli_context)}" "$KLI_CFG_readonly_contexts"
+}
+
+KLI_MUTATING_VERBS=" edit delete scale rollout restart undo exec port-forward cordon uncordon drain debug trigger suspend resume apply cp patch promote pause abort retry "
+# "rollout" is listed because its menu mixes read and write subcommands; the
+# read ones (status, history) are whitelisted here.
+kli_is_mutating() {
+    case "$1" in
+        status|history|"rollout status"|"rollout history") return 1 ;;
+    esac
+    [[ "$KLI_MUTATING_VERBS" == *" ${1%% *} "* ]] && return 0
+    [[ "$1" == *" "* && "$KLI_MUTATING_VERBS" == *" ${1##* } "* ]]
+}
+
+# Refuse a mutating verb in read-only mode. Returns 3 so callers can `|| exit`.
+kli_guard_mutation() {
+    kli_is_mutating "$1" || return 0
+    kli_is_readonly || return 0
+    echo -e "${R}${ICON_ERR}${NC} $(kli_t guard.refused Refused): ${B}$1${NC} $(kli_t guard.mutating 'is a mutating action and') ${B}$(kli_context)${NC} $(kli_t guard.readonly 'is read-only.')" >&2
+    return 3
+}
+
+# kli_confirm TARGET [QUESTION] [CONTEXT]
+# Prod: the user must type the resource name. Elsewhere: y/N.
+kli_confirm() {
+    local target="$1" question="${2:-}" ctx="${3:-}" name answer yes
+    name="${target##*/}"
+    [[ -z "$question" ]] && question=$(kli_t confirm.default 'Confirm?')
+    # CONTEXT: the action is about that context (kubeconfig edits), not about
+    # the current one.
+    if kli_is_prod ${ctx:+"$ctx"}; then
+        echo -e "  ${R}${ICON_WARN} PROD${NC} ${D}$(kli_t confirm.context context):${NC} ${B}${ctx:-$(kli_context)}${NC}"
+        echo -n "  $question $(kli_t confirm.type_name 'Type the resource name') (${name}) $(kli_t confirm.to_confirm 'to confirm'): "
+        read -r answer
+        [[ "$answer" == "$name" ]] && return 0
+    else
+        # y always works; a language may add its own letter (o, s, ...).
+        kli_tv yes confirm.yes_letters "y"
+        echo -n "  $question $(kli_t confirm.yes_no '(y/N)'): "
+        read -r answer
+        # Either case: O and S are as much a yes as Y.
+        [[ ${#answer} -eq 1 ]] && answer=$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]')
+        [[ "$answer" == y || ( ${#answer} -eq 1 && "$yes" == *"$answer"* ) ]] && return 0
+    fi
+    echo -e "\n  ${Y}${ICON_WARN}${NC} ${D}$(kli_t confirm.cancelled 'Cancelled.')${NC}"
+    return 1
+}
+
+# --- PROD SESSION TIMER (F06) ---
+# The start time is persisted so the timer spans kli invocations: the point is
+# time spent on prod, not time spent in one process.
+kli_session_expired() {
+    local start="$1" now="$2" minutes="$3"
+    [[ "$minutes" =~ ^[0-9]+$ && "$minutes" -gt 0 && "$start" =~ ^[0-9]+$ ]] || return 1
+    (( now - start >= minutes * 60 ))
+}
+
+kli_prod_session_reset() {
+    printf '%s\t%s\n' "$(kli_context)" "${KLI_NOW:-$(date +%s)}" > "$(kli_state_dir)/prod-session" 2>/dev/null
+}
+
+# True when the prod session outlived prod_session_minutes. Starts the timer
+# on first sight of a prod context, drops it when leaving prod.
+kli_prod_session_due() {
+    local minutes="$KLI_CFG_prod_session_minutes" file ctx start
+    [[ "$minutes" =~ ^[0-9]+$ && "$minutes" -gt 0 ]] || return 1
+    file="$(kli_state_dir)/prod-session"
+    if ! kli_is_prod; then
+        rm -f "$file"
+        return 1
+    fi
+    if [[ -r "$file" ]]; then
+        IFS=$'\t' read -r ctx start < "$file"
+    fi
+    if [[ "${ctx:-}" != "$(kli_context)" || ! "${start:-}" =~ ^[0-9]+$ ]]; then
+        kli_prod_session_reset
+        return 1
+    fi
+    kli_session_expired "$start" "${KLI_NOW:-$(date +%s)}" "$minutes"
+}
+
+# --- ARGOCD ---
+# Prints the owning ArgoCD application name, empty when unmanaged.
+kli_argocd_app() {
+    local resource="$1" name="$2" ns="$3" out tracking instance
+    out=$(kubectl get "$resource" "$name" -n "$ns" \
+        -o jsonpath='{.metadata.annotations.argocd\.argoproj\.io/tracking-id}{"|"}{.metadata.labels.app\.kubernetes\.io/instance}' 2>/dev/null)
+    tracking="${out%%|*}"; instance="${out#*|}"
+    if [[ -n "$tracking" ]]; then
+        printf '%s' "${tracking%%:*}"
+        return 0
+    fi
+    # The instance label alone is ambiguous (Helm sets it too): only trust it
+    # when an Application with that name exists.
+    if [[ -n "$instance" ]] && kli_has_crd applications.argoproj.io; then
+        if kubectl get applications.argoproj.io -A --no-headers 2>/dev/null | awk -v a="$instance" '$2==a{f=1} END{exit !f}'; then
+            printf '%s' "$instance"
+        fi
+    fi
+}
+
+# Warn before a live change on a GitOps-managed object. Returns 1 unless the
+# user explicitly overrides.
+kli_argocd_gate() {
+    local resource="$1" name="$2" ns="$3" app answer
+    app=$(kli_argocd_app "$resource" "$name" "$ns")
+    [[ -z "$app" ]] && return 0
+    # "override" is typed as is in every language: it is the safety word.
+    echo -e "\n  ${Y}${ICON_WARN}${NC} $(kli_t argocd.managed 'This resource is managed by ArgoCD') (app ${B}$app${NC})."
+    echo -e "     $(kli_t argocd.reverted 'A live change will be reverted on next sync. Change it in Git instead.')"
+    echo -n "     $(kli_t argocd.override "Type 'override' to change it live anyway"): "
+    read -r answer
+    [[ "$answer" == "override" ]] && return 0
+    echo -e "\n  ${Y}${ICON_WARN}${NC} ${D}$(kli_t argocd.cancelled 'Cancelled. Nothing was changed.')${NC}"
+    return 1
+}
+
+kli_has_crd() {
+    kli_cache "crd-$1" "$KLI_CFG_cache_ttl" kubectl get crd "$1" -o name >/dev/null 2>&1
+}
+
+# --- AUDIT ---
+kli_audit_file() {
+    if [[ -n "$KLI_CFG_audit_log" ]]; then
+        printf '%s' "${KLI_CFG_audit_log/#\~/$HOME}"
+    else
+        printf '%s/audit.log' "$(kli_state_dir)"
+    fi
+}
+
+# Mask literal secret material before a command line is persisted.
+# kli_cmdline single-quotes a word with spaces or quotes ('a b', 'it'\''s'):
+# such a word is masked whole first, else only its first part would be.
+kli_redact() {
+    local rest="([^']|'\\\\'')*'" flags="token|password|docker-password|client-key|client-secret|bearer-token"
+    local key="[Pp][Aa][Ss][Ss][Ww][Oo]?[Rr]?[Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii]_?[Kk][Ee][Yy]"
+    sed -E \
+        -e "s/'--from-literal=([^=' ]+)=$rest/--from-literal=\\1=***/g" \
+        -e "s/'--($flags)=$rest/--\\1=***/g" \
+        -e "s/(--($flags)) '$rest/\\1 ***/g" \
+        -e "s/'([A-Za-z0-9_.-]*($key)[A-Za-z0-9_.-]*=)$rest/\\1***/g" \
+        -e "s/(--from-literal[= ][^= ]+=)[^ ']+/\\1***/g" \
+        -e "s/(--(token|password|docker-password|client-key|client-secret|bearer-token)[= ])[^ ']+/\\1***/g" \
+        -e 's/(([Pp][Aa][Ss][Ss][Ww][Oo]?[Rr]?[Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii]_?[Kk][Ee][Yy])=)[^ &"]+/\1***/g'
+}
+
+# kli_audit EXIT_CODE "command line"
+# TSV: timestamp, context, namespace, exit code, command.
+kli_audit() {
+    local rc="$1" cmd="$2" ns file
+    file=$(kli_audit_file)
+    mkdir -p "$(dirname "$file")" 2>/dev/null || return 0
+    ns=$(printf '%s\n' "$cmd" | sed -nE 's/.*(^| )(-n|--namespace)[= ]([^ ]+).*/\3/p')
+    [[ -z "$ns" && "$cmd" == *" -A"* ]] && ns="*"
+    printf '%s\t%s\t%s\t%s\t%s\n' \
+        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(kli_context)" "${ns:--}" "$rc" \
+        "$(printf '%s' "$cmd" | kli_redact)" >> "$file" 2>/dev/null
+}
+
+# Render argv as a copy-pasteable command line.
+kli_cmdline() {
+    local out="" a sq="'" esc="'\\''"
+    for a in "$@"; do
+        case "$a" in
+            # Replacement via variables: quoting inside ${//} differs between
+            # bash 3.2 and 4+.
+            *[!A-Za-z0-9_./:=@%+,-]*|"") a="$sq${a//$sq/$esc}$sq" ;;
+        esac
+        out="$out${out:+ }$a"
+    done
+    printf '%s' "$out"
+}
+
+kli_learn_on() {
+    [[ -n "${KLI_LEARN:-}" ]] && { [[ "$KLI_LEARN" == "1" || "$KLI_LEARN" == "on" ]]; return; }
+    [[ -f "$KLI_STATE_DIR/learn" ]] && { [[ "$(cat "$KLI_STATE_DIR/learn" 2>/dev/null)" == "on" ]]; return; }
+    [[ "$KLI_CFG_learn" == "on" ]]
+}
+
+kli_learn_toggle() {
+    local new=on
+    kli_learn_on && new=off
+    printf '%s\n' "$new" > "$(kli_state_dir)/learn"
+    printf '%s' "$new"
+}
+
+# kli_run CMD ARGS...
+# Single execution path: show the real command, explain it in learn mode,
+# run it, audit it. KLI_RUN_PAGER=1 pipes the output through less.
+kli_run() {
+    local line rc
+    line=$(kli_cmdline "$@")
+    local view=0
+    [[ "${KLI_RUN_PAGER:-0}" == "1" && -t 1 ]] && declare -F kli_view >/dev/null && view=1
+    # In the view the command is the header of the frame.
+    [[ $view -eq 0 ]] && echo -e "${G}${ICON_ARROW}${NC} Executing: ${B}$line${NC}\n"
+    if kli_learn_on; then
+        bash "$SCRIPT_DIR/kli-engine" explain-cmd "$@"
+        if [[ -t 0 ]]; then
+            echo -ne "\n  ${D}enter: run • ctrl+c: abort${NC} "
+            read -r _
+            echo
+        fi
+    fi
+    if [[ $view -eq 1 ]]; then
+        # Errors belong in the frame too: nothing is left behind on the terminal.
+        "$@" 2>&1 | kli_view "${KLI_VIEW_TITLE:-OUTPUT}" "$line"
+        rc=${PIPESTATUS[0]}
+        KLI_VIEWED=1
+    elif [[ "${KLI_RUN_PAGER:-0}" == "1" && -t 1 ]]; then
+        "$@" | less -R
+        rc=${PIPESTATUS[0]}
+    else
+        "$@"
+        rc=$?
+    fi
+    kli_audit "$rc" "$line"
+    return "$rc"
+}
+
+# --- CACHE ---
+# GNU first: on Linux `stat -f` means "filesystem status" and succeeds with
+# garbage, while BSD stat rejects -c cleanly.
+# kli_verb_fits VERB KIND: does this action make sense for this kind?
+# Used when the object is chosen before the action, so the menu only offers
+# what can work. Unknown kinds (CRDs) keep the generic verbs.
+kli_verb_fits() {
+    local verb="$1" kind
+    kind=$(printf '%s' "${2%%.*}" | tr '[:upper:]' '[:lower:]')
+    case "$kind" in
+        po|pod) kind="pods" ;;
+        deploy|deployment) kind="deployments" ;;
+        sts|statefulset) kind="statefulsets" ;;
+        ds|daemonset) kind="daemonsets" ;;
+        rs|replicaset) kind="replicasets" ;;
+        svc|service) kind="services" ;;
+        secret) kind="secrets" ;;
+        job) kind="jobs" ;;
+        rollout|ro) kind="rollouts" ;;
+        pvc|persistentvolumeclaim) kind="persistentvolumeclaims" ;;
+    esac
+    case "$verb" in
+        exec|debug|top) [[ "$kind" == "pods" ]] ;;
+        logs)         [[ " pods deployments statefulsets daemonsets replicasets rollouts jobs " == *" $kind "* ]] ;;
+        doctor)       [[ " pods deployments statefulsets daemonsets replicasets rollouts jobs persistentvolumeclaims " == *" $kind "* ]] ;;
+        port-forward) [[ " pods services deployments statefulsets replicasets " == *" $kind "* ]] ;;
+        rollout)      [[ " deployments statefulsets daemonsets " == *" $kind "* ]] ;;
+        scale)        [[ " deployments statefulsets replicasets rollouts " == *" $kind "* ]] ;;
+        app)          [[ " pods deployments statefulsets daemonsets rollouts services " == *" $kind "* ]] ;;
+        changes)      [[ " pods deployments statefulsets daemonsets rollouts " == *" $kind "* ]] ;;
+        compare)      [[ " deployments statefulsets daemonsets rollouts " == *" $kind "* ]] ;;
+        values)       [[ "$kind" == "secrets" ]] ;;
+        *) return 0 ;;
+    esac
+}
+
+kli_mtime() {
+    stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0
+}
+
+# kli_cache KEY TTL_SECONDS CMD ARGS...
+# Caches stdout of a successful command, scoped to the current context.
+kli_cache() {
+    local key="$1" ttl="$2" dir file now age rc
+    shift 2
+    dir="$(kli_state_dir)/cache"
+    mkdir -p "$dir" 2>/dev/null || { "$@" < /dev/null; return; }
+    key=$(printf '%s' "$(kli_context)__$key" | tr -c 'A-Za-z0-9._-' '_')
+    file="$dir/$key"
+    if [[ -s "$file" && "${KLI_NO_CACHE:-0}" != "1" ]]; then
+        now=$(date +%s); age=$(( now - $(kli_mtime "$file") ))
+        if (( age < ttl )); then
+            cat "$file"
+            return 0
+        fi
+    fi
+    # stdin closed: a kubectl whose credentials expired would otherwise sit
+    # on a "Please enter Username:" prompt nobody can see.
+    "$@" > "$file.$$" 2>/dev/null < /dev/null
+    rc=$?
+    if [[ $rc -eq 0 && -s "$file.$$" ]]; then
+        mv -f "$file.$$" "$file"
+        cat "$file"
+    else
+        rm -f "$file.$$"
+    fi
+    return "$rc"
+}
+
+kli_cache_clear() { rm -rf "$(kli_state_dir)/cache"; }
+
+# --- GKE DETECTION ---
+# Parses gke_<project>_<location>_<cluster>; config overrides win.
+# Sets KLI_GKE_PROJECT / KLI_GKE_LOCATION / KLI_GKE_CLUSTER.
+kli_gke_parse_context() {
+    local ctx="${1:-$(kli_context)}" rest
+    KLI_GKE_PROJECT=""; KLI_GKE_LOCATION=""; KLI_GKE_CLUSTER=""
+    # A renamed context (kubectx, "prod-ew4") usually still points at a
+    # cluster entry that kept the name gcloud gave it. Local read, no API call.
+    if [[ ! "$ctx" =~ ^gke_[^_]+_[^_]+_.+$ && -z "${1:-}" && "${KLI_GKE:-}" != "off" ]]; then
+        rest=$(kli_cache gke-cluster-entry 3600 kubectl config view --minify -o jsonpath='{.clusters[0].name}')
+        [[ "$rest" =~ ^gke_[^_]+_[^_]+_.+$ ]] && ctx="$rest"
+    fi
+    if [[ "$ctx" =~ ^gke_([^_]+)_([^_]+)_(.+)$ ]]; then
+        KLI_GKE_PROJECT="${BASH_REMATCH[1]}"
+        KLI_GKE_LOCATION="${BASH_REMATCH[2]}"
+        KLI_GKE_CLUSTER="${BASH_REMATCH[3]}"
+    fi
+    rest="$KLI_CFG_gke_project";  [[ -n "$rest" ]] && KLI_GKE_PROJECT="$rest"
+    rest="$KLI_CFG_gke_location"; [[ -n "$rest" ]] && KLI_GKE_LOCATION="$rest"
+    rest="$KLI_CFG_gke_cluster";  [[ -n "$rest" ]] && KLI_GKE_CLUSTER="$rest"
+    [[ -n "$KLI_GKE_PROJECT" && -n "$KLI_GKE_LOCATION" && -n "$KLI_GKE_CLUSTER" ]]
+}
+
+# Negative answers are cached too (sentinel), otherwise a non-GKE cluster or a
+# logged-out gcloud would be re-queried on every home redraw.
+kli_gke_nodes_probe() {
+    local n
+    n=$(kubectl get nodes -l cloud.google.com/gke-nodepool -o name --request-timeout=5s 2>/dev/null < /dev/null | head -n 1)
+    # Anything that is not a node name (a login prompt, an error) means "unknown".
+    [[ "$n" == node/* ]] || n="none"
+    printf '%s\n' "$n"
+}
+
+kli_gcloud_auth_probe() {
+    local a
+    a=$(gcloud auth list --filter=status:ACTIVE --format='value(account)' 2>/dev/null | head -n 1)
+    printf '%s\n' "${a:-none}"
+}
+
+kli_cluster_is_gke() {
+    [[ "$(kli_context)" =~ ^gke_[^_]+_[^_]+_.+$ ]] && return 0
+    [[ "$(kli_cache gke-nodes "$KLI_CFG_cache_ttl" kli_gke_nodes_probe)" != "none" ]]
+}
+
+kli_gcloud_ready() {
+    command -v gcloud >/dev/null 2>&1 || return 1
+    [[ "$(kli_cache gcloud-auth "$KLI_CFG_cache_ttl" kli_gcloud_auth_probe)" != "none" ]]
+}
+
+# GKE module is on only when the cluster is GKE and gcloud is usable.
+kli_gke_enabled() {
+    [[ "${KLI_GKE:-}" == "off" ]] && return 1
+    kli_cluster_is_gke && kli_gcloud_ready
+}
+
+# --- CUSTOM ACTIONS ---
+# kli_action_field FILE KEY: reads one key from a *.action file.
+kli_action_field() {
+    sed -nE "s/^[[:space:]]*$2[[:space:]]*=[[:space:]]*(.*)$/\1/p" "$1" 2>/dev/null | head -n 1
+}
+
+# Lists custom action files applicable to RESOURCE (singular/plural tolerant).
+kli_actions_for() {
+    local resource="$1" f res
+    for f in "$KLI_CONFIG_DIR"/actions.d/*.action; do
+        [[ -r "$f" ]] || continue
+        res=$(kli_action_field "$f" resource)
+        if [[ -z "$res" || "$res" == "*" || "$res" == "$resource" || "${res}s" == "$resource" || "$res" == "${resource}s" ]]; then
+            printf '%s\n' "$f"
+        fi
+    done
+}
+
+# --- LANGUAGE ---
+# Interface text only: kubectl commands, resource names and statuses, --plain
+# output and the audit log stay in English, whatever the language.
+KLI_LANGS="en fr es zh ja ar"
+
+# kli_lang: lang= in the config, then KLI_LANG, then the locale. Anything
+# without a catalog is English.
+kli_lang() {
+    local l
+    for l in "$(kli_cfg lang)" "${KLI_LANG:-}" "${LC_ALL:-}" "${LC_MESSAGES:-}" "${LANG:-}"; do
+        [[ -z "$l" || "$l" == "C" || "$l" == "POSIX" || "$l" == "auto" ]] && continue
+        l=$(printf '%s' "$l" | tr '[:upper:]' '[:lower:]')
+        case "$l" in
+            # Traditional Chinese is not simplified Chinese.
+            zh_tw*|zh_hk*|zh_mo*|zh-tw*|zh-hk*|zh-hant*) echo en; return 0 ;;
+        esac
+        l="${l:0:2}"
+        if [[ " $KLI_LANGS " == *" $l "* ]]; then echo "$l"; else echo en; fi
+        return 0
+    done
+    echo en
+}
+
+# Catalog: share/i18n/<lang>/messages, "id=text" per line, \n for a line
+# break. Parsed, never sourced. Each entry becomes a variable __kt_<id>.
+kli_i18n_load() {
+    local file line id val n=0
+    KLI_LANG_ACTIVE=$(kli_lang)
+    [[ "$KLI_LANG_ACTIVE" == "en" ]] && return 0
+    file="$KLI_DATA_DIR/i18n/$KLI_LANG_ACTIVE/messages"
+    [[ -r "$file" ]] || { KLI_LANG_ACTIVE=en; return 0; }
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        [[ "$line" == *=* ]] || continue
+        id="${line%%=*}"; val="${line#*=}"
+        [[ "$id" =~ ^[A-Za-z0-9_.-]+$ ]] || continue
+        id="__kt_${id//[.-]/_}"
+        val="${val//\\n/$'\n'}"
+        printf -v "$id" '%s' "$val"
+        n=$((n + 1))
+    done < "$file"
+    return 0
+}
+
+# kli_t ID ENGLISH: the text in the active language, else the English one.
+# kli_tv VAR ID ENGLISH: same, into VAR, without a subshell (loops, menus).
+# Setting KLI_LANG_ACTIVE=en switches a process back to English (--plain).
+kli_t() {
+    local v="__kt_${1//[.-]/_}"
+    if [[ "${KLI_LANG_ACTIVE:-en}" != "en" && -n "${!v:-}" ]]; then printf '%s' "${!v}"; else printf '%s' "$2"; fi
+}
+kli_tv() {
+    # Odd local name: printf -v into a caller variable named like a local
+    # would set the local instead.
+    local __kli_tv_id="__kt_${2//[.-]/_}"
+    if [[ "${KLI_LANG_ACTIVE:-en}" != "en" && -n "${!__kli_tv_id:-}" ]]; then
+        printf -v "$1" '%s' "${!__kli_tv_id}"
+    else
+        printf -v "$1" '%s' "$3"
+    fi
+}
+
+# kli_data_file DIR NAME: the file for the active language, else the English one.
+kli_data_file() {
+    local f="$KLI_DATA_DIR/i18n/${KLI_LANG_ACTIVE:-en}/$1/$2"
+    if [[ "${KLI_LANG_ACTIVE:-en}" != "en" && -r "$f" ]]; then printf '%s' "$f"; else printf '%s' "$KLI_DATA_DIR/$1/$2"; fi
+}
+
+kli_load_config
+kli_i18n_load

@@ -1,0 +1,5 @@
+title=PVC Pending : le claim n'est lié à aucun volume
+summary=Le PersistentVolumeClaim {pvc} n'a pas encore de volume. Les pods qui le montent restent Pending.
+cause=Aucune StorageClass (ou pas de StorageClass par défaut) ne peut provisionner le volume
+cause=Le provisionneur échoue : quota, zone, taille ou mode d'accès non supporté
+cause=Aucun PersistentVolume pré-provisionné ne correspond au claim

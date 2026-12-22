@@ -1,0 +1,8 @@
+PodDisruptionBudget (pdb) · policy/v1
+
+Limita cuántos pods de una aplicación pueden estar caídos a la vez durante
+interrupciones voluntarias, como drains de nodos y actualizaciones. No
+protege contra crashes ni fallos de nodos.
+
+Fíjate en: ALLOWED DISRUPTIONS; 0 bloquea kubectl drain.
+Docs: https://kubernetes.io/docs/concepts/workloads/pods/disruptions/

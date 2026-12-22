@@ -1,0 +1,5 @@
+title=Job fallido: DeadlineExceeded (duró más que activeDeadlineSeconds)
+summary=El Job {job} se detuvo porque seguía ejecutándose después de spec.activeDeadlineSeconds.
+cause=La tarea es más lenta de lo previsto (más datos, dependencia lenta, CPU limitada)
+cause=activeDeadlineSeconds es demasiado corto para una ejecución normal
+cause=El pod no arrancó a tiempo (no programable o problema al descargar la imagen)

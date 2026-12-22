@@ -1,0 +1,5 @@
+title=GKE Workload Identity: أجابت Google API برمز 403 لهوية هذا الـ Pod
+summary=رفضت إحدى واجهات Google Cloud API بيانات الاعتماد التي حصل عليها الـ Pod عبر الـ ServiceAccount {sa}.
+cause=الـ ServiceAccount {sa} ليس عليه annotation iam.gke.io/gcp-service-account، لذا ليس الـ Pod هو الهوية التي منحتها الصلاحيات
+cause=حساب خدمة Google (أو كيان الـ KSA) يفتقد دور IAM للمورد الذي يستدعيه
+cause=Workload Identity غير مفعل على مجموعة العقد (GKE_METADATA)، لذا يستخدم الـ Pod حساب خدمة العقدة

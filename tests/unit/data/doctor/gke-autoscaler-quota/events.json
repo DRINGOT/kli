@@ -1,0 +1,19 @@
+{
+  "_note": "handwritten; ASSUMPTION: GKE message text written from memory of the GKE docs, verify on a real cluster",
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "type": "Warning",
+      "reason": "FailedScheduling",
+      "count": 5,
+      "message": "0/6 nodes are available: 6 Insufficient cpu. preemption: 0/6 nodes are available: 6 No preemption victims found for incoming pod."
+    },
+    {
+      "type": "Warning",
+      "reason": "FailedScaleUp",
+      "count": 2,
+      "message": "Node scale up in zones europe-west4-a associated with this pod failed: GCE quota exceeded. Pod is at risk of not being scheduled."
+    }
+  ]
+}

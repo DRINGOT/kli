@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: pending}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: toobig, namespace: pending}
+spec:
+  containers:
+    - name: app
+      image: registry.k8s.io/pause:3.9
+      resources:
+        requests: {cpu: "64"}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: wrong-selector, namespace: pending}
+spec:
+  nodeSelector: {disktype: does-not-exist}
+  containers:
+    - name: app
+      image: registry.k8s.io/pause:3.9

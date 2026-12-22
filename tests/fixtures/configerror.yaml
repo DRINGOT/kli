@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: configerror}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: missing-key, namespace: configerror}
+spec:
+  containers:
+    - name: app
+      image: registry.k8s.io/pause:3.9
+      env:
+        - name: API_URL
+          valueFrom: {configMapKeyRef: {name: app-config, key: api_url}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: bad-probe, namespace: configerror}
+spec:
+  containers:
+    - name: app
+      image: busybox:1.36
+      command: ["sleep", "infinity"]
+      readinessProbe:
+        exec: {command: ["sh", "-c", "exit 1"]}
+        periodSeconds: 3

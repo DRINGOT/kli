@@ -1,0 +1,428 @@
+#!/usr/bin/env bash
+# kli-changes - what changed for one workload: rollouts, config updates, scaling and events on one timeline
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+
+CHANGES_TIMEOUT="--request-timeout=20s"
+# The ReplicaSets of a Rollout carry their revision in this annotation
+# (checked on a GKE cluster running Argo Rollouts; the kind cluster has none).
+CHANGES_ROLLOUT_REV_ANN="rollout.argoproj.io/revision"
+CHANGES_DEPLOY_REV_ANN="deployment.kubernetes.io/revision"
+# Metadata only: the data of a Secret never leaves kubectl's memory.
+CHANGES_CFG_JSONPATH='{.metadata.creationTimestamp}{"\t"}{range .metadata.managedFields[*]}{.time}={.manager},{end}'
+
+changes_usage() {
+    cat <<'USAGE'
+kli-changes - what changed for one workload, newest first
+
+Usage: kli-changes <kind>/<name> [-n NAMESPACE] [--since 7d] [--plain]
+
+  kind      deployment, statefulset, daemonset, rollout (Argo) or pod
+            (a pod shows the timeline of the workload that owns it)
+  --since   Nm, Nh, Nd or Nw (default 7d). The latest rollout revision is
+            always shown, even when it is older.
+  --plain   TSV: TIME AGE TYPE WHAT DETAIL (automatic when piped)
+
+Rows: DEPLOY (rollout revisions and what differs from the previous one),
+CONFIG (ConfigMaps/Secrets the pods use), SCALE (HPA rescales),
+WARN / EVENT (events of the workload, its ReplicaSets and current pods).
+Read-only: only `kubectl get`. Needs jq.
+USAGE
+}
+
+changes_now() { printf '%s' "${KLI_NOW:-$(date +%s)}"; }
+
+# changes_since_seconds 7d -> 604800; fails on anything else.
+changes_since_seconds() {
+    local n="${1%[mhdw]}" unit="${1: -1}"
+    [[ "$n" =~ ^[0-9]+$ && "$n" -gt 0 ]] || return 1
+    case "$unit" in
+        m) echo $((n * 60)) ;;
+        h) echo $((n * 3600)) ;;
+        d) echo $((n * 86400)) ;;
+        w) echo $((n * 604800)) ;;
+        *) return 1 ;;
+    esac
+}
+
+# changes_resource KIND -> "resource<TAB>label<TAB>Kind"; fails on other kinds.
+changes_resource() {
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+        deploy|deployment|deployments|deployment.apps|deployments.apps)
+            printf 'deployments\tdeployment\tDeployment\n' ;;
+        sts|statefulset|statefulsets|statefulset.apps|statefulsets.apps)
+            printf 'statefulsets\tstatefulset\tStatefulSet\n' ;;
+        ds|daemonset|daemonsets|daemonset.apps|daemonsets.apps)
+            printf 'daemonsets\tdaemonset\tDaemonSet\n' ;;
+        ro|rollout|rollouts|rollout.argoproj.io|rollouts.argoproj.io)
+            printf 'rollouts.argoproj.io\trollout\tRollout\n' ;;
+        po|pod|pods)
+            printf 'pods\tpod\tPod\n' ;;
+        *) return 1 ;;
+    esac
+}
+
+# changes_get RESOURCE NAME NS FILE LABEL: one object as JSON. On failure, one line
+# saying why and return 1.
+changes_get() {
+    local res="$1" name="$2" ns="$3" file="$4" label="$5" err
+    # shellcheck disable=SC2086
+    # No stdin: a kubeconfig without credentials makes kubectl ask for a username.
+    err=$(kubectl get "$res" "$name" -n "$ns" -o json $CHANGES_TIMEOUT 2>&1 >"$file" </dev/null) && return 0
+    case "$err" in
+        *"doesn't have a resource type"*)
+            echo "kli-changes: this cluster has no '${res}' resource (Argo Rollouts not installed?)." >&2 ;;
+        *NotFound*|*"not found"*)
+            echo "kli-changes: $label/$name not found in namespace $ns." >&2 ;;
+        *Forbidden*|*forbidden*)
+            echo "kli-changes: no permission to read $label/$name in namespace $ns." >&2 ;;
+        *)
+            echo "kli-changes: cannot reach the cluster (context: $(kli_context))." >&2 ;;
+    esac
+    return 1
+}
+
+# Controller owner of an object: "Kind<TAB>name", empty when it has none.
+changes_owner() {
+    jq -r '[.metadata.ownerReferences[]? | select(.controller == true)][0] // empty | [.kind, .name] | @tsv' "$1" 2>/dev/null
+}
+
+# stdin: workload JSON -> "sel<TAB>k=v,..." then one "configmap|secret<TAB>name"
+# per object the pod template reads.
+# shellcheck disable=SC2016
+CHANGES_REFS_JQ='
+(if $kind == "Pod" then . else (.spec.template // {}) end) as $tpl
+| (if $kind == "Pod" then "" else ((.spec.selector.matchLabels // {}) | to_entries | map("\(.key)=\(.value)") | join(",")) end) as $sel
+| (["sel", $sel] | @tsv),
+  ( [ ( ($tpl.spec.containers // [])[], ($tpl.spec.initContainers // [])[]
+        | ( (.env // [])[] | (["configmap", .valueFrom.configMapKeyRef.name], ["secret", .valueFrom.secretKeyRef.name]) ),
+          ( (.envFrom // [])[] | (["configmap", .configMapRef.name], ["secret", .secretRef.name]) ) ),
+      ( ($tpl.spec.volumes // [])[]
+        | ["configmap", .configMap.name], ["secret", .secret.secretName],
+          ( (.projected.sources // [])[] | (["configmap", .configMap.name], ["secret", .secret.name]) ) )
+    ] | map(select(.[1] != null and .[1] != "")) | unique | .[] | @tsv )
+'
+
+# Rows: EPOCH TIME AGE TYPE WHAT DETAIL FULL (FULL has its line breaks as "\n"), newest first.
+# shellcheck disable=SC2016
+CHANGES_JQ='
+def epoch: if type != "string" or . == "" then null
+    else (try (sub("\\.[0-9]+"; "") | fromdateiso8601) catch null) end;
+def age: ($now - .) as $d
+    | if $d < 60 then "\(if $d < 0 then 0 else $d end)s"
+      elif $d < 3600 then "\($d / 60 | floor)m"
+      elif $d < 86400 then "\($d / 3600 | floor)h"
+      else "\($d / 86400 | floor)d" end;
+def oneline: tostring | gsub("[\\t\\r\\n]+"; " ");
+def clip($n): if length > $n then .[0:$n] + ".." else . end;
+def sensitive: test("PASSWORD|PASSWD|SECRET|TOKEN|KEY|CREDENTIAL"; "i");
+def has_creds: (. // "" | tostring) | test("://[^/@ ]+:[^/@ ]+@");
+def envval:
+    if .valueFrom.configMapKeyRef then "configmap \(.valueFrom.configMapKeyRef.name)/\(.valueFrom.configMapKeyRef.key)"
+    elif .valueFrom.secretKeyRef then "secret \(.valueFrom.secretKeyRef.name)/\(.valueFrom.secretKeyRef.key)"
+    elif .valueFrom.fieldRef then "field \(.valueFrom.fieldRef.fieldPath)"
+    elif .valueFrom then "<reference>"
+    else (.value // "" | oneline | clip(60)) end;
+def ctrs: [(.spec.initContainers // [])[], (.spec.containers // [])[]];
+def byname: map({key: .name, value: .}) | from_entries;
+def envdiff($a; $b; $sfx):
+    (($a.env // []) | byname) as $x | (($b.env // []) | byname) as $y
+    | ( ($y | keys_unsorted[]) as $k | select($x | has($k) | not) | "env +\($k)\($sfx)" ),
+      ( ($x | keys_unsorted[]) as $k | select($y | has($k) | not) | "env -\($k)\($sfx)" ),
+      ( ($y | keys_unsorted[]) as $k | select(($x | has($k)) and $x[$k] != $y[$k])
+        | if ($k | sensitive) or ($x[$k].value | has_creds) or ($y[$k].value | has_creds)
+          then "env \($k)\($sfx): <changed>"
+          else "env \($k)\($sfx): \($x[$k] | envval) -> \($y[$k] | envval)" end ),
+      ( select(($a.envFrom // []) != ($b.envFrom // [])) | "envFrom\($sfx) changed" );
+def resdiff($a; $b; $c):
+    ("requests", "limits") as $k
+    | ($a.resources[$k] // {}) as $x | ($b.resources[$k] // {}) as $y
+    | (($x + $y) | keys[]) as $r | select($x[$r] != $y[$r])
+    | "resources \($c) \($k).\($r): \($x[$r] // "-") -> \($y[$r] // "-")";
+def tdiff($o; $n):
+    ($o | ctrs | byname) as $oc | ($n | ctrs | byname) as $nc
+    | (if ($nc | length) > 1 then true else false end) as $multi
+    | [ ( ($nc | keys_unsorted[]) as $c | select($oc | has($c) | not) | "container +\($c): \($nc[$c].image)" ),
+        ( ($oc | keys_unsorted[]) as $c | select($nc | has($c) | not) | "container -\($c)" ),
+        ( ($nc | keys_unsorted[]) as $c | select($oc | has($c)) | $oc[$c] as $a | $nc[$c] as $b
+          | ( select($a.image != $b.image) | "image \($c): \($a.image) -> \($b.image)" ),
+            envdiff($a; $b; (if $multi then " [\($c)]" else "" end)),
+            resdiff($a; $b; $c) ) ]
+    | if length > 0 then .
+      elif ($o.metadata.annotations["kubectl.kubernetes.io/restartedAt"]) != ($n.metadata.annotations["kubectl.kubernetes.io/restartedAt"])
+      then ["restart (kubectl rollout restart)"]
+      else ["other pod template fields changed"] end;
+
+$w[0] as $wl
+| $wl.metadata.uid as $uid
+| ($revs[0].items // []) as $rawrevs
+| ($pods[0].items // []) as $podlist
+| ($events[0].items // []) as $evs
+
+# --- rollout history ---
+| ( if $kind == "Deployment" or $kind == "Rollout" then
+        [ $rawrevs[] | select(any(.metadata.ownerReferences[]?; .uid == $uid))
+          | { rev: ((.metadata.annotations[$revann] // "0") | tonumber? // 0),
+              t: (.metadata.creationTimestamp | epoch), tpl: .spec.template,
+              obj: "replicaset/\(.metadata.name)", uid: .metadata.uid,
+              cause: .metadata.annotations["kubernetes.io/change-cause"] } ]
+    elif $kind == "StatefulSet" or $kind == "DaemonSet" then
+        [ $rawrevs[] | select(any(.metadata.ownerReferences[]?; .uid == $uid))
+          | { rev: (.revision // 0), t: (.metadata.creationTimestamp | epoch), tpl: .data.spec.template,
+              obj: "controllerrevision/\(.metadata.name)", uid: null,
+              cause: .metadata.annotations["kubernetes.io/change-cause"] } ]
+    else [] end | sort_by(.rev) ) as $history
+| ( [ range(0; $history | length) as $i | $history[$i] as $h
+      | ( if $i > 0 then tdiff($history[$i - 1].tpl; $h.tpl)
+          elif $h.rev == 1 then ["initial"]
+          # revisionHistoryLimit pruned what came before: there is nothing to diff against.
+          else ["oldest revision kept (earlier history pruned)"] end ) as $d
+      | ( if ($h.cause // "") != "" then ["change-cause: \($h.cause)"] else [] end ) as $cause
+      # ord: revisions created within the same second still read newest first.
+      | { t: $h.t, pri: 0, ord: (0 - $h.rev), type: "DEPLOY", what: "revision \($h.rev)",
+          detail: (($d + $cause) | join("; ")),
+          full: ( ["revision \($h.rev)  \($h.obj)"] + $d + $cause
+                  + ( if $i == 0 then [($h.tpl | ctrs[] | "image \(.name): \(.image)")] else [] end ) | join("\n") ),
+          keep: ($i == ($history | length) - 1) } ] ) as $deploys
+
+# --- config objects ---
+| ( [ $cfg | split("\n")[] | select(length > 0) | split("\t")
+      | (.[2] | epoch) as $created
+      | ( [ (.[3] // "") | split(",")[] | select(length > 0)
+            | { t: (.[0:index("=")] | epoch), by: .[index("=") + 1:] } | select(.t != null) ]
+          | max_by(.t) ) as $last
+      | select($created != null)
+      | ( if $last == null or $last.t <= $created then "created" else "updated" end ) as $verb
+      | { t: (if $verb == "updated" then $last.t else $created end), pri: 1, type: "CONFIG",
+          what: "\(.[0])/\(.[1]) \($verb)",
+          detail: ( if $last != null and ($last.by // "") != "" then "by \($last.by)" else "" end ),
+          keep: false }
+      | .full = ( "\(.what)\n" + (if .detail != "" then "last writer: \(.detail[3:])\n" else "" end)
+                  + "created \($created | todate)\nread by the current pod template" ) ] ) as $configs
+
+# --- events ---
+| ( [ $uid ] + [ $history[].uid | select(. != null) ] + [ $podlist[]
+        | select( $kind == "Pod" or any(.metadata.ownerReferences[]?; .uid as $o | ([$uid] + [$history[].uid]) | index($o)) )
+        | .metadata.uid ] ) as $uids
+| ( [ ($hpa[0].items // [])[] | select(.spec.scaleTargetRef.kind == $kind and .spec.scaleTargetRef.name == $wl.metadata.name)
+      | .metadata.name ] ) as $hpas
+| ( [ $evs[] | . + { ts: ((.lastTimestamp | epoch) // (.series.lastObservedTime | epoch) // (.eventTime | epoch) // (.metadata.creationTimestamp | epoch)) }
+      | select(.ts != null) ] ) as $tevs
+| ( [ $tevs[] | select(.involvedObject.kind == "HorizontalPodAutoscaler" and .reason == "SuccessfulRescale")
+      | select(.involvedObject.name as $n | $hpas | index($n))
+      | { t: .ts, pri: 2, type: "SCALE", what: "hpa/\(.involvedObject.name) rescale",
+          detail: (.message // ""), full: "hpa/\(.involvedObject.name)\n\(.message // "")", keep: false } ] ) as $scales
+| ( [ $tevs[] | select(.involvedObject.uid as $u | $u != null and ($uids | index($u))) ]
+    | group_by([.type, .reason, .involvedObject.kind])
+    | map( (max_by(.ts)) as $l
+           | (map(.count // .series.count // 1) | add) as $n
+           | ([.[].involvedObject.name] | unique) as $objs
+           | { t: $l.ts, pri: 3, type: (if $l.type == "Warning" then "WARN" else "EVENT" end),
+               what: ("\($l.reason // "-") \($l.involvedObject.kind | ascii_downcase)" + (if $n > 1 then " x\($n)" else "" end)),
+               detail: "\($l.involvedObject.name): \($l.message // "")",
+               full: ( "\($l.reason // "-")  (\($l.type // "-"), seen \($n) time\(if $n > 1 then "s" else "" end))\n"
+                       + "on: " + ($objs | map("\($l.involvedObject.kind | ascii_downcase)/\(.)") | join(", ")) + "\n\n"
+                       + ($l.message // "") ),
+               keep: false } ) ) as $evrows
+
+| [ ($deploys + $configs + $scales + $evrows)[] | select(.t != null) | select(.keep or .t >= $now - $since) ]
+| sort_by([-.t, .pri, (.ord // 0)])[]
+| [ .t, (.t | todate), (.t | age), .type, (.what | oneline), (.detail | oneline),
+    (.full | gsub("\\\\"; "\\\\") | gsub("\\r?\\n"; "\\n") | gsub("\\t"; " ")) ]
+| map(tostring) | join("\t")
+'
+
+# changes_rows DIR: the timeline for the workload already saved in DIR/workload.json.
+# Uses CH_RES CH_KIND CH_NAME CH_NS CH_SINCE_S.
+changes_rows() {
+    local dir="$1" sel="" kind name revres="" revann="$CHANGES_DEPLOY_REV_ANN" tab i=0
+    tab=$(printf '\t')
+    : > "$dir/refs"
+    jq -r --arg kind "$CH_KIND" "$CHANGES_REFS_JQ" "$dir/workload.json" > "$dir/refs.all" 2>/dev/null
+    while IFS="$tab" read -r kind name; do
+        if [[ "$kind" == "sel" ]]; then sel="$name"; else printf '%s\t%s\n' "$kind" "$name" >> "$dir/refs"; fi
+    done < "$dir/refs.all"
+
+    case "$CH_KIND" in
+        Deployment) revres="replicasets" ;;
+        Rollout) revres="replicasets"; revann="$CHANGES_ROLLOUT_REV_ANN" ;;
+        StatefulSet|DaemonSet) revres="controllerrevisions" ;;
+    esac
+
+    local f
+    for f in revs pods events hpa; do echo '{"items":[]}' > "$dir/$f.json"; done
+    # Read in parallel: the screen waits for the slowest call, not for their sum.
+    # shellcheck disable=SC2086
+    {
+        if [[ -n "$revres" ]]; then
+            kubectl get "$revres" -n "$CH_NS" ${sel:+-l "$sel"} -o json $CHANGES_TIMEOUT > "$dir/revs.tmp" 2>/dev/null \
+                && mv "$dir/revs.tmp" "$dir/revs.json" &
+        fi
+        if [[ "$CH_KIND" == "Pod" ]]; then
+            jq '{items: [.]}' "$dir/workload.json" > "$dir/pods.json" 2>/dev/null
+        else
+            kubectl get pods -n "$CH_NS" ${sel:+-l "$sel"} -o json $CHANGES_TIMEOUT > "$dir/pods.tmp" 2>/dev/null \
+                && mv "$dir/pods.tmp" "$dir/pods.json" &
+            kubectl get hpa -n "$CH_NS" -o json $CHANGES_TIMEOUT > "$dir/hpa.tmp" 2>/dev/null \
+                && mv "$dir/hpa.tmp" "$dir/hpa.json" &
+        fi
+        kubectl get events -n "$CH_NS" -o json $CHANGES_TIMEOUT > "$dir/events.tmp" 2>/dev/null \
+            && mv "$dir/events.tmp" "$dir/events.json" &
+        while IFS="$tab" read -r kind name; do
+            i=$((i + 1))
+            kubectl get "$kind" "$name" -n "$CH_NS" --show-managed-fields \
+                -o jsonpath="$CHANGES_CFG_JSONPATH" $CHANGES_TIMEOUT > "$dir/cfg.$i" 2>/dev/null &
+        done < "$dir/refs"
+        wait
+    }
+    : > "$dir/cfg"
+    i=0
+    while IFS="$tab" read -r kind name; do
+        i=$((i + 1))
+        [[ -s "$dir/cfg.$i" ]] && printf '%s\t%s\t%s\n' "$kind" "$name" "$(head -n 1 "$dir/cfg.$i")" >> "$dir/cfg"
+    done < "$dir/refs"
+
+    jq -r --arg kind "$CH_KIND" --arg revann "$revann" --arg cfg "$(cat "$dir/cfg")" \
+        --argjson now "$(changes_now)" --argjson since "$CH_SINCE_S" \
+        --slurpfile w "$dir/workload.json" --slurpfile revs "$dir/revs.json" \
+        --slurpfile pods "$dir/pods.json" --slurpfile events "$dir/events.json" \
+        --slurpfile hpa "$dir/hpa.json" -n "$CHANGES_JQ"
+}
+
+CHANGES_FMT='%-20s %4s  %-6s  %-34s %s'
+# stdin: rows -> "N<TAB>coloured line" (N: row number, used by the preview).
+changes_format() {
+    awk -F'\t' -v fmt="$CHANGES_FMT" -v cy="$CY" -v bl="$BL" -v y="$Y" -v r="$R" -v d="$D" -v nc="$NC" '{
+        c = d
+        if ($4 == "DEPLOY") c = cy; else if ($4 == "CONFIG") c = bl
+        else if ($4 == "SCALE") c = y; else if ($4 == "WARN") c = r
+        what = length($5) > 34 ? substr($5, 1, 32) ".." : $5
+        det = length($6) > 160 ? substr($6, 1, 158) ".." : $6
+        printf "%d\t  %-20s %4s  %s%-6s%s  %-34s %s\n", NR, $2, $3, c, $4, nc, what, det
+    }'
+}
+
+# changes_preview FILE N: everything known about row N.
+changes_preview() {
+    local file="$1" n="$2" line tab
+    tab=$(printf '\t')
+    [[ "$n" =~ ^[0-9]+$ && -r "$file" ]] || return 0
+    line=$(sed -n "${n}p" "$file")
+    [[ -z "$line" ]] && return 0
+    printf '%s' "$line" | awk -F'\t' -v b="$B" -v d="$D" -v nc="$NC" \
+        '{ printf "  %s%s%s  %s%s · %s ago%s\n\n", b, $4, nc, d, $2, $3, nc }'
+    # The rows escape "\" and line breaks: %b undoes exactly that.
+    printf '%b\n' "$(printf '%s' "$line" | cut -d "$tab" -f7)" | sed 's/^/  /'
+}
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+PLAIN=0; NS=""; SINCE="7d"; POS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) changes_usage; exit 0 ;;
+        --plain) PLAIN=1; shift ;;
+        --preview-row) changes_preview "${2:-}" "${3:-}"; exit 0 ;;
+        -n|--namespace) NS="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        --namespace=*) NS="${1#*=}"; shift ;;
+        --since) SINCE="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        --since=*) SINCE="${1#*=}"; shift ;;
+        -*) echo "kli-changes: unknown option $1 (see kli-changes --help)" >&2; exit 1 ;;
+        *) POS+=("$1"); shift ;;
+    esac
+done
+
+TARGET="${POS[0]:-}"
+# "kind name" is accepted as well as "kind/name".
+[[ -n "$TARGET" && "$TARGET" != */* && -n "${POS[1]:-}" ]] && TARGET="$TARGET/${POS[1]}"
+if [[ "$TARGET" != */* || -z "${TARGET%%/*}" || -z "${TARGET#*/}" ]]; then
+    echo "kli-changes: which workload? Usage: kli-changes <kind>/<name> [-n NS] [--since 7d] [--plain]" >&2
+    exit 1
+fi
+if ! RESOLVED=$(changes_resource "${TARGET%%/*}"); then
+    echo "kli-changes: unsupported kind '${TARGET%%/*}' (deployment, statefulset, daemonset, rollout, pod)." >&2
+    exit 1
+fi
+if ! CH_SINCE_S=$(changes_since_seconds "$SINCE"); then
+    echo "kli-changes: --since takes Nm, Nh, Nd or Nw (got '$SINCE')." >&2
+    exit 1
+fi
+if ! has_jq; then
+    echo "kli-changes: jq is required to build the timeline (install jq)." >&2
+    exit 1
+fi
+
+CH_NAME="${TARGET#*/}"
+IFS="$(printf '\t')" read -r CH_RES CH_LABEL CH_KIND <<< "$RESOLVED"
+CH_NS="$NS"
+[[ -z "$CH_NS" ]] && CH_NS=$(kubectl config view --minify -o 'jsonpath={..namespace}' 2>/dev/null)
+CH_NS="${CH_NS:-default}"
+
+INTERACTIVE=1
+[[ $PLAIN -eq 1 || ! -t 1 ]] && INTERACTIVE=0
+
+TMP=$(mktemp -d) || exit 1
+trap 'rm -rf "$TMP"' EXIT
+trap 'exit 130' INT TERM HUP
+
+[[ $INTERACTIVE -eq 1 ]] && kli_loading "Reading the history of $CH_LABEL/$CH_NAME"
+changes_get "$CH_RES" "$CH_NAME" "$CH_NS" "$TMP/workload.json" "$CH_LABEL" || exit 1
+
+# A pod shows the timeline of the workload that owns it.
+if [[ "$CH_KIND" == "Pod" ]]; then
+    IFS="$(printf '\t')" read -r OWNER_KIND OWNER_NAME <<< "$(changes_owner "$TMP/workload.json")"
+    if [[ "$OWNER_KIND" == "ReplicaSet" ]]; then
+        if kubectl get replicasets "$OWNER_NAME" -n "$CH_NS" -o json $CHANGES_TIMEOUT > "$TMP/rs.json" 2>/dev/null; then
+            IFS="$(printf '\t')" read -r OWNER_KIND OWNER_NAME <<< "$(changes_owner "$TMP/rs.json")"
+        else
+            OWNER_KIND=""
+        fi
+    fi
+    case "$OWNER_KIND" in
+        Deployment|Rollout|StatefulSet|DaemonSet)
+            IFS="$(printf '\t')" read -r O_RES O_LABEL O_KIND <<< "$(changes_resource "$OWNER_KIND")"
+            if kubectl get "$O_RES" "$OWNER_NAME" -n "$CH_NS" -o json $CHANGES_TIMEOUT > "$TMP/owner.json" 2>/dev/null; then
+                mv "$TMP/owner.json" "$TMP/workload.json"
+                CH_RES="$O_RES"; CH_LABEL="$O_LABEL"; CH_KIND="$O_KIND"; CH_NAME="$OWNER_NAME"
+            fi ;;
+    esac
+fi
+
+changes_rows "$TMP" > "$TMP/rows"
+
+if [[ $INTERACTIVE -eq 0 ]]; then
+    printf '# %s/%s/%s on %s, last %s\n' "$CH_NS" "$CH_LABEL" "$CH_NAME" "$(kli_context)" "$SINCE"
+    if [[ ! -s "$TMP/rows" ]]; then
+        echo "# nothing recorded in the last $SINCE"
+        exit 0
+    fi
+    printf 'TIME\tAGE\tTYPE\tWHAT\tDETAIL\n'
+    cut -f2-6 "$TMP/rows"
+    exit 0
+fi
+
+kli_clear
+if [[ ! -s "$TMP/rows" ]]; then
+    echo -e "\n  ${Y}${ICON_WARN}${NC} $CH_NS/$CH_LABEL/$CH_NAME: nothing recorded in the last $SINCE."
+    [[ -t 0 ]] && kli_pause
+    exit 0
+fi
+# shellcheck disable=SC2059
+HEADER="  $(printf "$CHANGES_FMT" "TIME (UTC)" AGE TYPE WHAT DETAIL)"
+# shellcheck disable=SC2086
+SEL=$(changes_format < "$TMP/rows" | fzf \
+    "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+    --no-sort --delimiter="$(printf '\t')" --with-nth=2.. \
+    --header-label=" WHAT CHANGED — $CH_NS/$CH_LABEL/$CH_NAME, LAST $SINCE " \
+    --input-label=" Search " \
+    --header="$HEADER" \
+    --border-label=" esc: return • enter: actions on the $CH_LABEL • newest first " \
+    --preview-window=down:12:border-top:wrap \
+    --preview "bash $SCRIPT_DIR/kli-changes --preview-row $TMP/rows {1}")
+[[ -z "$SEL" ]] && exit 0
+
+# exec skips the EXIT trap.
+rm -rf "$TMP"
+exec "$SCRIPT_DIR/kli" -n "$CH_NS" --resource "$CH_RES" --instance "$CH_NAME" \
+    --back "kli-changes:$CH_LABEL/$CH_NAME:-n:$CH_NS:--since:$SINCE"

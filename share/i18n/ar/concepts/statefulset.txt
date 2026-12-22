@@ -1,0 +1,8 @@
+StatefulSet (sts) · apps/v1 (مجموعة ذات حالة)
+
+مثل Deployment، لكن لـ Pods تحتاج إلى هوية ثابتة: أسماء ثابتة
+(web-0، web-1...)، بدء وإيقاف مرتبان، و PersistentVolumeClaim واحد
+لكل Pod يبقى بعد إعادة الجدولة. نموذجي لقواعد البيانات وطوابير الرسائل.
+
+راقب: READY؛ حذفه لا يحذف الـ PVCs الخاصة به.
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/

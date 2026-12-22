@@ -1,0 +1,5 @@
+title=Jobが失敗: BackoffLimitExceeded (すべてのリトライが失敗)
+summary=Job {job} はFailedになりました: Podの失敗回数がspec.backoffLimitの許容を超えました。原因は失敗したPodのログにあります。
+cause=Jobのコマンドが0以外で終了する (アプリケーションエラー、不正な引数、入力の欠落): Podのログを確認
+cause=Jobの実行中に依存先 (データベース、API、バケット) に到達できなかった
+cause=一時的な失敗が起こりうる処理に対して、backoffLimitが低すぎる

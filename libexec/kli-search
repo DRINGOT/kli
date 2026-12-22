@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# kli-search - one list of the objects people actually look for, in every
+# namespace: pick the object first, then act on it.
+#
+#   kli-search [query]            interactive
+#   kli-search --plain [query]    TSV: KIND NAMESPACE NAME INFO
+#   kli-search --list             rows for the screen (fzf reload)
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+
+SEARCH_KINDS="pods,deployments.apps,statefulsets.apps,daemonsets.apps,services,ingresses.networking.k8s.io,jobs.batch,cronjobs.batch,horizontalpodautoscalers.autoscaling,persistentvolumeclaims,configmaps"
+
+# One kubectl call for every kind. Rollouts and HTTPRoutes are added only
+# where the CRD exists: asking for an unknown kind fails the whole request.
+search_kinds() {
+    local kinds="$SEARCH_KINDS"
+    kli_has_crd rollouts.argoproj.io && kinds="$kinds,rollouts.argoproj.io"
+    kli_has_crd httproutes.gateway.networking.k8s.io && kinds="$kinds,httproutes.gateway.networking.k8s.io"
+    echo "$kinds"
+}
+
+# TSV: KIND NAMESPACE NAME INFO. kubectl prints "<ns> <kind>[.group]/<name> <cols...>".
+search_rows() {
+    kubectl get "$(search_kinds)" -A --no-headers --request-timeout=20s 2>/dev/null < /dev/null | awk '
+        NF >= 2 && $2 ~ /\// {
+            kind = $2; sub(/\/.*/, "", kind); sub(/\..*/, "", kind)
+            name = $2; sub(/^[^\/]*\//, "", name)
+            kind = (kind ~ /s$/) ? kind : kind "s"
+            # kubectl short names: they fit the column and work in every command.
+            if (kind == "horizontalpodautoscalers") kind = "hpa"
+            else if (kind == "persistentvolumeclaims") kind = "pvc"
+            info = ""
+            for (i = 3; i <= NF; i++) info = info (info == "" ? "" : " ") $i
+            printf "%s\t%s\t%s\t%s\n", kind, $1, name, info
+        }'
+}
+
+# TSV in, TSV out with a leading mark: favorites first (★), then what was
+# opened recently (↺, newest first), then everything else in cluster order.
+search_mark() {
+    local fav rec
+    fav=$(kli_favorites_file); rec=$(kli_recent_file)
+    [[ -r "$fav" ]] || fav=/dev/null
+    [[ -r "$rec" ]] || rec=/dev/null
+    awk -F'\t' -v ctx="$(kli_context)" -v favfile="$fav" -v recfile="$rec" '
+        BEGIN {
+            while ((getline line < favfile) > 0) {
+                split(line, f, "\t")
+                if (f[1] == ctx) isfav[f[2] "\t" f[3] "\t" f[4]] = 1
+            }
+            n = 0
+            while ((getline line < recfile) > 0) {
+                split(line, f, "\t")
+                if (f[1] == ctx) rank[f[2] "\t" f[3] "\t" f[4]] = ++n
+            }
+        }
+        {
+            key = $1 "\t" $2 "\t" $3
+            if (key in isfav)      printf "0\t%08d\t★\t%s\n", NR, $0
+            else if (key in rank)  printf "1\t%08d\t↺\t%s\n", n - rank[key], $0
+            else                   printf "2\t%08d\t·\t%s\n", NR, $0
+        }' | sort -t "$(printf '\t')" -k1,1n -k2,2n | cut -f3-
+}
+
+# The mark is a column of its own so that ^pods still anchors on the kind
+# (the screen searches from the second field).
+search_format() {
+    local w
+    w=$(kli_name_width 72 28 60)
+    awk -F'\t' -v w="$w" '{ printf "%s %-12s %-20s %-" w "s %s\n", $1, $2, $3, $4, $5 }' | smart_color | sed 's/^  //' \
+        | sed -e "s/^★/${Y}★${NC}/" -e "s/^↺/${CY}↺${NC}/" -e "s/^·/${D}·${NC}/"
+}
+
+# --- BATCH ---
+# Several rows selected: one action for all of them. Every command is shown
+# and audited like a single one; mutations ask once, for the whole batch.
+batch_confirm() {
+    local n="$1" question="$2" answer
+    if kli_is_prod; then
+        echo -e "  ${R}${ICON_WARN} PROD${NC} ${D}context:${NC} ${B}$(kli_context)${NC}"
+        echo -n "  $question Type the number of objects ($n) to confirm: "
+        read -r answer
+        [[ "$answer" == "$n" ]] && return 0
+    else
+        echo -n "  $question (y/N): "
+        read -r answer
+        [[ "$answer" =~ ^[yY]$ ]] && return 0
+    fi
+    echo -e "\n  ${Y}${ICON_WARN}${NC} ${D}Cancelled.${NC}"
+    return 1
+}
+
+# batch_each ROWS CMD...: run CMD once per row; {kind} {ns} {name} are replaced.
+batch_each() {
+    local rows="$1" kind ns name arg rc=0
+    shift
+    while IFS=$'\t' read -r kind ns name; do
+        [[ -z "$name" ]] && continue
+        local argv=()
+        for arg in "$@"; do
+            arg="${arg//\{kind\}/$kind}"; arg="${arg//\{ns\}/$ns}"; arg="${arg//\{name\}/$name}"
+            argv+=("$arg")
+        done
+        echo -e "${G}${ICON_ARROW}${NC} ${B}$(kli_cmdline "${argv[@]}")${NC}"
+        "${argv[@]}" 2>&1 < /dev/null | sed 's/^/  /'
+        local one=${PIPESTATUS[0]}
+        kli_audit "$one" "$(kli_cmdline "${argv[@]}")"
+        [[ $one -ne 0 ]] && rc=$one
+        echo
+    done <<< "$rows"
+    return "$rc"
+}
+
+# What can be done to this set of kinds. One line per action: "verb<TAB>label".
+batch_actions() {
+    local rows="$1" n kinds all_pods=1 all_restartable=1 all_loggable=1 k
+    n=$(printf '%s\n' "$rows" | grep -c .)
+    kinds=$(printf '%s\n' "$rows" | cut -f1 | sort -u)
+    for k in $kinds; do
+        [[ "$k" == "pods" ]] || all_pods=0
+        [[ "$k" =~ ^(deployments|statefulsets|daemonsets)$ ]] || all_restartable=0
+        kli_verb_fits logs "$k" || all_loggable=0
+    done
+    printf 'describe\tDescribe the %s objects\n' "$n"
+    printf 'get\tGet the %s objects (wide)\n' "$n"
+    [[ $all_loggable -eq 1 ]] && printf 'logs\tLast 100 log lines of each\n'
+    printf 'favorite\tAdd the %s objects to favorites\n' "$n"
+    if ! kli_is_readonly; then
+        [[ $all_restartable -eq 1 ]] && printf 'restart\tRollout restart the %s workloads\n' "$n"
+        [[ $all_pods -eq 1 ]] && printf 'delete\tDelete the %s pods\n' "$n"
+    fi
+    return 0
+}
+
+# batch_run VERB ROWS (ROWS: "kind<TAB>ns<TAB>name" lines).
+batch_run() {
+    local verb="$1" rows="$2" n kind ns name
+    n=$(printf '%s\n' "$rows" | grep -c .)
+    case "$verb" in
+        describe) batch_each "$rows" kubectl describe "{kind}" "{name}" -n "{ns}" | batch_show "DESCRIBE · $n objects" ;;
+        get)      batch_each "$rows" kubectl get "{kind}" "{name}" -n "{ns}" -o wide | batch_show "GET · $n objects" ;;
+        logs)     batch_each "$rows" kubectl logs "{kind}/{name}" -n "{ns}" --tail=100 --all-containers --prefix | batch_show "LOGS · $n objects" ;;
+        favorite)
+            while IFS=$'\t' read -r kind ns name; do
+                kli_favorite_has "$kind" "$ns" "$name" || kli_favorite_toggle "$kind" "$ns" "$name" >/dev/null
+            done <<< "$rows"
+            ;;
+        restart|delete)
+            if kli_is_readonly; then
+                echo -e "${R}${ICON_ERR}${NC} Refused: ${B}$verb${NC} is a mutating action and ${B}$(kli_context)${NC} is read-only." >&2
+                return 3
+            fi
+            echo -e "\n${BL}${ICON_PREFIX}${NC} ${B}$verb${NC} ${D}on $n objects${NC}\n"
+            printf '%s\n' "$rows" | awk -F'\t' '{ printf "    %-14s %-22s %s\n", $1, $2, $3 }'
+            echo
+            # Same ArgoCD rule as a single action, asked once for the batch.
+            local managed="" app answer
+            if [[ "$verb" == "restart" ]]; then
+                while IFS=$'\t' read -r kind ns name; do
+                    app=$(kli_argocd_app "$kind" "$name" "$ns")
+                    [[ -n "$app" ]] && managed="$managed    $kind/$name ($ns) -> app $app"$'\n'
+                done <<< "$rows"
+            fi
+            if [[ -n "$managed" ]]; then
+                echo -e "  ${Y}${ICON_WARN}${NC} Managed by ArgoCD: a live change may be reverted on next sync."
+                printf '%s' "$managed"
+                echo -n "     Type 'override' to change them live anyway: "
+                read -r answer
+                if [[ "$answer" != "override" ]]; then
+                    echo -e "\n  ${Y}${ICON_WARN}${NC} ${D}Cancelled.${NC}"; return 1
+                fi
+                echo
+            fi
+            batch_confirm "$n" "$(printf '%s' "$verb" | awk '{ print toupper(substr($0,1,1)) substr($0,2) }') these $n objects?" || return 1
+            echo
+            if [[ "$verb" == "restart" ]]; then
+                batch_each "$rows" kubectl rollout restart "{kind}/{name}" -n "{ns}"
+            else
+                batch_each "$rows" kubectl delete pod "{name}" -n "{ns}" --wait=false
+            fi
+            local rc=$?
+            kli_feed_drop
+            [[ -t 0 ]] && kli_pause
+            return "$rc"
+            ;;
+        *) return 2 ;;
+    esac
+}
+
+# Read-only batch output goes to the same frame as every other output.
+batch_show() {
+    if [[ -t 1 ]]; then kli_view "$1"; else cat; fi
+}
+
+# --- ARGUMENTS ---
+MODE="tui"; QUERY=""; FORCE_TUI=0; FAV_ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --plain) MODE="plain"; shift ;;
+        --list)  MODE="list"; shift ;;
+        --list-cached) MODE="cached"; shift ;;
+        --favorite) MODE="favorite"; FAV_ARGS=("${2:-}" "${3:-}" "${4:-}"); shift $(( $# < 4 ? $# : 4 )) ;;
+        --favorites) MODE="favorites"; shift ;;
+        --tui)   FORCE_TUI=1; shift ;;   # tests: keep the screen when stdout is captured
+        -h|--help)
+            echo "Usage: kli search [--plain] [query]"
+            echo "       kli search --favorites                    list favorites (TSV)"
+            echo "       kli search --favorite KIND NS NAME        add / remove a favorite"
+            echo "  One list of pods, workloads, services, ingresses, jobs, HPAs, PVCs and"
+            echo "  ConfigMaps in every namespace. In the screen, ^pods keeps pods only,"
+            echo "  ctrl+f pins a favorite, tab selects several rows for a batch action."
+            echo "  Favorites come first, then recently opened objects."
+            exit 0 ;;
+        -*) shift ;;
+        *) QUERY="$1"; shift ;;
+    esac
+done
+
+[[ "$MODE" == "tui" && "$FORCE_TUI" != "1" && ! -t 1 ]] && MODE="plain"
+
+if [[ "$MODE" == "plain" ]]; then
+    ROWS=$(search_rows)
+    if [[ -z "$ROWS" ]]; then
+        echo "kli search: nothing found (cluster unreachable or no access)." >&2
+        exit 0
+    fi
+    printf 'KIND\tNAMESPACE\tNAME\tINFO\n'
+    if [[ -n "$QUERY" ]]; then
+        printf '%s\n' "$ROWS" | grep -i -F -- "$QUERY"
+    else
+        printf '%s\n' "$ROWS"
+    fi
+    exit 0
+fi
+
+if [[ "$MODE" == "favorite" ]]; then
+    if [[ -z "${FAV_ARGS[2]}" ]]; then
+        echo "kli search: --favorite needs KIND NAMESPACE NAME" >&2; exit 2
+    fi
+    kli_favorite_toggle "${FAV_ARGS[0]}" "${FAV_ARGS[1]}" "${FAV_ARGS[2]}"
+    exit 0
+fi
+
+if [[ "$MODE" == "favorites" ]]; then
+    printf 'KIND\tNAMESPACE\tNAME\n'
+    [[ -r "$(kli_favorites_file)" ]] && awk -F'\t' -v c="$(kli_context)" \
+        '$1 == c { printf "%s\t%s\t%s\n", $2, $3, $4 }' "$(kli_favorites_file)"
+    exit 0
+fi
+
+if [[ "$MODE" == "list" ]]; then
+    search_rows | search_mark | search_format
+    exit 0
+fi
+
+# Same rows as the screen already has, with fresh marks: no cluster call.
+if [[ "$MODE" == "cached" ]]; then
+    if [[ -s "$(kli_feed_file search)" ]]; then
+        search_mark < "$(kli_feed_file search)" | search_format
+    else
+        search_rows | search_mark | search_format
+    fi
+    exit 0
+fi
+
+# --- SCREEN ---
+KEYS=$(kli_obj_keys)
+FOOTER=" enter: actions • tab: select • ^f favorite • $(kli_obj_keys_hint) • esc: back "
+
+NAME_W=$(kli_name_width 72 28 60)
+HEADER=$(printf '  %-12s %-20s %-'"$NAME_W"'s %s' KIND NAMESPACE NAME INFO)
+
+# The screen opens at once and fills as kubectl answers (kli_feed keeps the
+# raw rows 30 s, so coming back from an action costs nothing); marks are
+# applied on the way so a new favorite shows without asking the cluster.
+while true; do
+    kli_clear
+    SINCE=$(date +%s)
+    OUT=$(kli_feed search 30 search_rows | search_mark | search_format | fzf \
+        "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+        --ansi --multi --nth 2.. --tiebreak=index --print-query --expect="$KEYS" \
+        --bind "$KLI_FEED_EMPTY_BIND" \
+        --header-label=" SEARCH — ALL NAMESPACES " \
+        --input-label=" Type a name, a namespace or a kind  ·  ^pods = pods only " \
+        --header="$HEADER" \
+        --border-label="$FOOTER" \
+        --query "$QUERY" \
+        --bind "ctrl-r:reload(bash $SCRIPT_DIR/kli-search --list)" \
+        --bind "ctrl-f:execute-silent(bash $SCRIPT_DIR/kli-search --favorite {2} {3} {4})+reload(bash $SCRIPT_DIR/kli-search --list-cached)" \
+        --preview-window=down:12:border-top \
+        --preview "bash $SCRIPT_DIR/kli-engine preview {2} {4} {3}")
+    rc=$?
+
+    # --print-query + --expect: line 1 query, line 2 key (empty for enter),
+    # then one line per selected row.
+    QUERY=$(printf '%s\n' "$OUT" | sed -n '1p')
+    KEY=$(printf '%s\n' "$OUT" | sed -n '2p')
+    SELECTED=$(printf '%s\n' "$OUT" | sed -n '3,$p' | awk 'NF >= 4 { printf "%s\t%s\t%s\n", $2, $3, $4 }')
+    if [[ -z "$SELECTED" ]]; then
+        if kli_feed_empty search "$SINCE"; then
+            kli_notice "SEARCH" "${Y}${ICON_WARN}${NC} Nothing found (cluster unreachable or no access)."
+        fi
+        [[ $rc -eq 130 ]] && exit 130
+        exit 0
+    fi
+
+    if [[ $(printf '%s\n' "$SELECTED" | grep -c .) -gt 1 ]]; then
+        COUNT=$(printf '%s\n' "$SELECTED" | grep -c .)
+        kli_clear
+        VERB=$(batch_actions "$SELECTED" | fzf \
+            "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+            --delimiter='\t' --with-nth=2 --no-input \
+            --header-label=" $COUNT OBJECTS SELECTED " \
+            --header="$(printf '%s\n' "$SELECTED" | awk -F'\t' 'NR <= 8 { printf "%-14s %-22s %s\n", $1, $2, $3 } NR == 9 { print "…" }')" \
+            --border-label=" enter: run on all • esc: back to the list " | cut -f1)
+        if [[ -n "$VERB" ]]; then
+            kli_clear
+            batch_run "$VERB" "$SELECTED"
+        fi
+        continue
+    fi
+
+    IFS=$'\t' read -r KIND NS NAME <<< "$SELECTED"
+
+    kli_obj_key_run "$KEY" "$NS" "$KIND" "$NAME" && continue
+
+    # Object first: its action menu, which comes back here on esc.
+    kli_recent_add "$KIND" "$NS" "$NAME"
+    export KLI_CONNECTED=1
+    # shellcheck disable=SC2093
+    exec "$SCRIPT_DIR/kli" -n "$NS" --resource "$KIND" --instance "$NAME" --back "kli-search:$QUERY"
+done

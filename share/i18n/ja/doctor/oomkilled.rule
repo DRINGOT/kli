@@ -1,0 +1,5 @@
+title=OOMKilled: コンテナがメモリのlimitを超え、強制終了された
+summary=コンテナ {container} はlimitを超えるメモリを使用したため、カーネルのOOM killerに強制終了されました (終了コード 137)。
+cause=メモリのlimitが、アプリケーションに実際に必要な量より低い
+cause=メモリリーク、または負荷の急増 (大きなリクエスト、大規模なバッチ、キャッシュの肥大化)
+cause=ランタイムのヒープサイズがコンテナのlimitに合わせて設定されていない (JVM -Xmx、Node --max-old-space-size、GOMEMLIMIT)

@@ -1,0 +1,5 @@
+title=GKE: rango de IPs de Pod agotado (no hay IP de Pod libre para un pod o nodo nuevo)
+summary=El rango secundario que contiene las IPs de Pod está lleno: los nodos nuevos no pueden obtener un CIDR de Pod, o al rango propio del nodo no le queda ninguna dirección.
+cause=El rango secundario de Pods del clúster es demasiado pequeño para el número de nodos (cada nodo reserva un /24 por defecto)
+cause=max-pods-per-node se deja en 110 en nodos pequeños, desperdiciando la mayor parte del rango de cada nodo
+cause=IPs de sandbox perdidas en un nodo tras muchos reinicios de pods (agotamiento local del nodo)

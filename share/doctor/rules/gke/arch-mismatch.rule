@@ -1,0 +1,15 @@
+# "exec format error" is the kernel's ENOEXEC as printed by the container runtime.
+id=gke-arch-mismatch
+title=Image architecture mismatch: "exec format error" (arm64 image on amd64 node, or the reverse)
+priority=87
+match_kind=pod|job
+match_text=exec format error
+summary=The binary in {image} was built for another CPU architecture than node {node}. Frequent when a cluster mixes Arm (T2A, C4A) and x86 node pools.
+cause=Single-architecture image scheduled on a node pool of the other architecture
+cause=Image built on an Apple Silicon laptop (arm64) and deployed to amd64 nodes
+cause=The pod tolerates the kubernetes.io/arch=arm64 taint but its image has no arm64 variant
+command=kubectl get node {node} -L kubernetes.io/arch,cloud.google.com/gke-nodepool
+command=kubectl get nodes -L kubernetes.io/arch,cloud.google.com/gke-nodepool
+command=kubectl get pod {pod} -n {ns} -o jsonpath='{.spec.nodeSelector}{"\n"}{.spec.tolerations}'
+command=docker buildx imagetools inspect {image}
+learn_more=https://cloud.google.com/kubernetes-engine/docs/how-to/build-multi-arch-for-arm

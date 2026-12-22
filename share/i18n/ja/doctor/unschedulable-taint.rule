@@ -1,0 +1,5 @@
+title=Unschedulable: このPodが許容しないTaintがノードに付いている
+summary=ノードはTaintで予約されており、Podには一致するTolerationがありません。コントロールプレーンのノードは常にここに数えられるため、まずスケジューラーのメッセージにある他の理由を読んでください。
+cause=専用ノードプール (Spot、GPU、チーム用のTaint) に対するTolerationがPodにない
+cause=ノードがcordonされている、またはNotReady (node.kubernetes.io/unschedulable、not-ready、unreachable)
+cause=Taintのないノードが満杯で、Taint付きのノードしか残っていない

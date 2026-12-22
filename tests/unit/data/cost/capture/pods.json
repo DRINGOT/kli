@@ -1,0 +1,35 @@
+{"kind":"List","items":[
+ {"metadata":{"namespace":"shop","name":"api-7d9f8c6b5-aaaaa","labels":{"pod-template-hash":"7d9f8c6b5"},
+   "ownerReferences":[{"kind":"ReplicaSet","apiVersion":"apps/v1","name":"api-7d9f8c6b5","controller":true}]},
+  "spec":{"nodeName":"gke-e2-a","containers":[
+    {"name":"app","env":[{"name":"PASSWORD","value":"must-never-reach-disk"}],"resources":{"requests":{"cpu":"500m","memory":"512Mi"},"limits":{"cpu":"1","memory":"1Gi"}}},
+    {"name":"sidecar","resources":{"requests":{"cpu":"0.1","memory":"64Mi"}}}]},
+  "status":{"phase":"Running"}},
+ {"metadata":{"namespace":"shop","name":"api-7d9f8c6b5-bbbbb","labels":{"pod-template-hash":"7d9f8c6b5"},
+   "ownerReferences":[{"kind":"ReplicaSet","apiVersion":"apps/v1","name":"api-7d9f8c6b5","controller":true}]},
+  "spec":{"nodeName":"gke-n2-spot","containers":[
+    {"name":"app","resources":{"requests":{"cpu":"500m","memory":"512Mi"},"limits":{"cpu":"1","memory":"1Gi"}}},
+    {"name":"sidecar","resources":{"requests":{"cpu":"0.1","memory":"64Mi"}}}]},
+  "status":{"phase":"Running"}},
+ {"metadata":{"namespace":"shop","name":"db-0",
+   "ownerReferences":[{"kind":"StatefulSet","apiVersion":"apps/v1","name":"db","controller":true}]},
+  "spec":{"nodeName":"gke-e2-a","containers":[
+    {"name":"db","resources":{"requests":{"cpu":"250m","memory":"1Gi"}}}]},
+  "status":{"phase":"Running"}},
+ {"metadata":{"namespace":"shop","name":"stuck"},
+  "spec":{"containers":[{"name":"app","resources":{"requests":{"cpu":"8","memory":"64Gi"}}}]},
+  "status":{"phase":"Pending"}},
+ {"metadata":{"namespace":"kube-system","name":"coredns-5d78c9869d-xxxxx","labels":{"pod-template-hash":"5d78c9869d"},
+   "ownerReferences":[{"kind":"ReplicaSet","apiVersion":"apps/v1","name":"coredns-5d78c9869d","controller":true}]},
+  "spec":{"nodeName":"gke-e2-a","containers":[
+    {"name":"coredns","resources":{"requests":{"cpu":"4","memory":"8Gi"}}}]},
+  "status":{"phase":"Running"}},
+ {"metadata":{"namespace":"batch","name":"solo"},
+  "spec":{"nodeName":"bare-node","containers":[{"name":"main","resources":{}}]},
+  "status":{"phase":"Running"}},
+ {"metadata":{"namespace":"tools","name":"nodata-6c5f7d8b9-zzzzz","labels":{"pod-template-hash":"6c5f7d8b9"},
+   "ownerReferences":[{"kind":"ReplicaSet","apiVersion":"apps/v1","name":"nodata-6c5f7d8b9","controller":true}]},
+  "spec":{"nodeName":"bare-node","containers":[
+    {"name":"app","resources":{"requests":{"cpu":"200m","memory":"256Mi"}}}]},
+  "status":{"phase":"Running"}}
+]}

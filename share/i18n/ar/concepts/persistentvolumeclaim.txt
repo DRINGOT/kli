@@ -1,0 +1,8 @@
+PersistentVolumeClaim (pvc) · v1 (طلب تخزين دائم)
+
+طلب تخزين من عبء عمل: الحجم، وضع الوصول و
+StorageClass. تربطه الكتلة بـ PersistentVolume، يجهز غالبا
+عند الطلب. تركب الـ Pods الطلب (claim)، لا وحدة التخزين نفسها.
+
+راقب: STATUS بين Bound و Pending؛ الطلب في حالة Pending يوقف الـ Pods الخاصة به.
+Docs: https://kubernetes.io/docs/concepts/storage/persistent-volumes/

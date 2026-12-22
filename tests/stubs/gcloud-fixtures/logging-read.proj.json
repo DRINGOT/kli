@@ -1,0 +1,26 @@
+[
+  {
+    "insertId": "c3",
+    "timestamp": "2026-01-01T10:00:03.000000000Z",
+    "severity": "ERROR",
+    "logName": "projects/proj/logs/stderr",
+    "resource": {"type": "k8s_container", "labels": {"project_id": "proj", "location": "europe-west4", "cluster_name": "cl", "namespace_name": "shop", "pod_name": "checkout-7d9f8c6b5d-x7k2q", "container_name": "app"}},
+    "textPayload": "panic: upstream timeout\n"
+  },
+  {
+    "insertId": "b2",
+    "timestamp": "2026-01-01T10:00:02.000000000Z",
+    "severity": "INFO",
+    "logName": "projects/proj/logs/stdout",
+    "resource": {"type": "k8s_container", "labels": {"project_id": "proj", "location": "europe-west4", "cluster_name": "cl", "namespace_name": "shop", "pod_name": "checkout-7d9f8c6b5d-x7k2q", "container_name": "app"}},
+    "jsonPayload": {"message": "request served", "status": 200}
+  },
+  {
+    "insertId": "a1",
+    "timestamp": "2026-01-01T10:00:01.000000000Z",
+    "severity": "WARNING",
+    "logName": "projects/proj/logs/stdout",
+    "resource": {"type": "k8s_container", "labels": {"project_id": "proj", "location": "europe-west4", "cluster_name": "cl", "namespace_name": "shop", "pod_name": "checkout-7d9f8c6b5d-x7k2q", "container_name": "sidecar"}},
+    "jsonPayload": {"level": "warn", "event": "retry", "attempt": 2}
+  }
+]

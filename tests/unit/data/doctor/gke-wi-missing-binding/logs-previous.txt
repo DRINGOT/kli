@@ -1,0 +1,2 @@
+2026-12-16T10:00:01Z starting uploader
+2026-12-16T10:00:02Z fatal: storage: googleapi: Error 403: Permission 'iam.serviceAccounts.getAccessToken' denied on resource (or it may not exist)., forbidden

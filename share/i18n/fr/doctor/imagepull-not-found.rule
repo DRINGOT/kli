@@ -1,0 +1,5 @@
+title=ImagePullBackOff : l'image ou le tag n'existe pas dans le registre
+summary=Le registre a répondu, mais il n'a ni ce dépôt ni ce tag pour {image}.
+cause=Faute de frappe dans le nom ou le tag de l'image
+cause=Le tag n'a jamais été poussé (build CI échoué) ou a été supprimé par une politique de nettoyage
+cause=Mauvais registre ou mauvais projet dans le chemin de l'image

@@ -1,0 +1,5 @@
+title=CreateContainerConfigError: falta un ConfigMap referenciado (o una de sus claves)
+summary=El contenedor {container} lee su entorno de un ConfigMap que no existe en el namespace {ns}, o de una clave que no contiene.
+cause=El ConfigMap nunca se creó en el namespace {ns} (aún no desplegado, namespace incorrecto, errata en el nombre)
+cause=El ConfigMap existe pero falta la clave referenciada por configMapKeyRef
+cause=El ConfigMap se renombró o se eliminó mientras la carga de trabajo todavía lo referencia

@@ -1,0 +1,5 @@
+title=PVC Pending : la StorageClass {storageclass} n'existe pas
+summary=Le PersistentVolumeClaim {pvc} demande la StorageClass {storageclass}, qui n'est pas définie dans ce cluster : rien ne provisionne le volume.
+cause=Faute de frappe dans spec.storageClassName, ou nom de classe copié d'un autre cluster / cloud
+cause=La StorageClass a été supprimée ou son driver CSI n'est pas installé
+cause=storageClassName ne peut pas être modifié sur un claim existant : il faut recréer le PVC avec une classe valide

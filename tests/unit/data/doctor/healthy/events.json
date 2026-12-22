@@ -1,0 +1,370 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:53Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": "duo",
+        "namespace": "multi-container",
+        "resourceVersion": "1091",
+        "uid": "d5579e95-6143-4b43-bb8f-38618bf9ff9f"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:53Z",
+      "message": "Successfully assigned multi-container/duo to kli-test-worker",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:53Z",
+        "name": "duo.18f1c791765f5e85",
+        "namespace": "multi-container",
+        "resourceVersion": "1098",
+        "uid": "03c61d39-60fc-4d21-998d-099d471a2c83"
+      },
+      "reason": "Scheduled",
+      "reportingComponent": "default-scheduler",
+      "reportingInstance": "",
+      "source": {
+        "component": "default-scheduler"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:54Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.initContainers{setup}",
+        "kind": "Pod",
+        "name": "duo",
+        "namespace": "multi-container",
+        "resourceVersion": "1097",
+        "uid": "d5579e95-6143-4b43-bb8f-38618bf9ff9f"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:54Z",
+      "message": "Pulling image \"busybox:1.36\"",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:54Z",
+        "name": "duo.18f1c791a3e371ad",
+        "namespace": "multi-container",
+        "resourceVersion": "1223",
+        "uid": "322213c8-421a-44c1-b7c1-a8f847328719"
+      },
+      "reason": "Pulling",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:00Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.initContainers{setup}",
+        "kind": "Pod",
+        "name": "duo",
+        "namespace": "multi-container",
+        "resourceVersion": "1097",
+        "uid": "d5579e95-6143-4b43-bb8f-38618bf9ff9f"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:06:00Z",
+      "message": "Successfully pulled image \"busybox:1.36\" in 960ms (6.059s including waiting). Image size: 1906887 bytes.",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:00Z",
+        "name": "duo.18f1c7930d0d6ff1",
+        "namespace": "multi-container",
+        "resourceVersion": "1359",
+        "uid": "1dcd2460-8081-460a-92a4-800f18116267"
+      },
+      "reason": "Pulled",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:00Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.initContainers{setup}",
+        "kind": "Pod",
+        "name": "duo",
+        "namespace": "multi-container",
+        "resourceVersion": "1097",
+        "uid": "d5579e95-6143-4b43-bb8f-38618bf9ff9f"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:06:00Z",
+      "message": "Container created",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:00Z",
+        "name": "duo.18f1c7931e0d4b24",
+        "namespace": "multi-container",
+        "resourceVersion": "1365",
+        "uid": "3a30e5dc-3c74-473d-a3be-2272a0110887"
+      },
+      "reason": "Created",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:01Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.initContainers{setup}",
+        "kind": "Pod",
+        "name": "duo",
+        "namespace": "multi-container",
+        "resourceVersion": "1097",
+        "uid": "d5579e95-6143-4b43-bb8f-38618bf9ff9f"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:06:01Z",
+      "message": "Container started",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:01Z",
+        "name": "duo.18f1c793284a84d5",
+        "namespace": "multi-container",
+        "resourceVersion": "1372",
+        "uid": "e4569f00-72b2-4af9-bf6b-ec016c45af58"
+      },
+      "reason": "Started",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:01Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "duo",
+        "namespace": "multi-container",
+        "resourceVersion": "1097",
+        "uid": "d5579e95-6143-4b43-bb8f-38618bf9ff9f"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:06:01Z",
+      "message": "Container image \"busybox:1.36\" already present on machine and can be accessed by the pod",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:01Z",
+        "name": "duo.18f1c7932d572dbb",
+        "namespace": "multi-container",
+        "resourceVersion": "1376",
+        "uid": "f51df2d9-86a9-4d54-95c3-18fa38631fc3"
+      },
+      "reason": "Pulled",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:01Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "duo",
+        "namespace": "multi-container",
+        "resourceVersion": "1097",
+        "uid": "d5579e95-6143-4b43-bb8f-38618bf9ff9f"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:06:01Z",
+      "message": "Container created",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:01Z",
+        "name": "duo.18f1c7932fe1f67a",
+        "namespace": "multi-container",
+        "resourceVersion": "1380",
+        "uid": "8787b4e4-8076-4630-bd53-854a916f9365"
+      },
+      "reason": "Created",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:01Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "duo",
+        "namespace": "multi-container",
+        "resourceVersion": "1097",
+        "uid": "d5579e95-6143-4b43-bb8f-38618bf9ff9f"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:06:01Z",
+      "message": "Container started",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:01Z",
+        "name": "duo.18f1c79334438c21",
+        "namespace": "multi-container",
+        "resourceVersion": "1383",
+        "uid": "fe1d29a6-1e83-4c73-8b4a-ea6818993933"
+      },
+      "reason": "Started",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:01Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{sidecar}",
+        "kind": "Pod",
+        "name": "duo",
+        "namespace": "multi-container",
+        "resourceVersion": "1097",
+        "uid": "d5579e95-6143-4b43-bb8f-38618bf9ff9f"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:06:01Z",
+      "message": "Container image \"busybox:1.36\" already present on machine and can be accessed by the pod",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:01Z",
+        "name": "duo.18f1c793344d3764",
+        "namespace": "multi-container",
+        "resourceVersion": "1384",
+        "uid": "68abfe8a-2637-49ef-84a8-7ab9a7e1f2ed"
+      },
+      "reason": "Pulled",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:01Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{sidecar}",
+        "kind": "Pod",
+        "name": "duo",
+        "namespace": "multi-container",
+        "resourceVersion": "1097",
+        "uid": "d5579e95-6143-4b43-bb8f-38618bf9ff9f"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:06:01Z",
+      "message": "Container created",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:01Z",
+        "name": "duo.18f1c79335bc886e",
+        "namespace": "multi-container",
+        "resourceVersion": "1387",
+        "uid": "716252c2-9a8c-4ea0-8b7c-83d985c81fcd"
+      },
+      "reason": "Created",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:01Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{sidecar}",
+        "kind": "Pod",
+        "name": "duo",
+        "namespace": "multi-container",
+        "resourceVersion": "1097",
+        "uid": "d5579e95-6143-4b43-bb8f-38618bf9ff9f"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:06:01Z",
+      "message": "Container started",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:01Z",
+        "name": "duo.18f1c79339e83e40",
+        "namespace": "multi-container",
+        "resourceVersion": "1393",
+        "uid": "ec6ec5c8-e31a-43c0-8c05-c2499369a784"
+      },
+      "reason": "Started",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Normal"
+    }
+  ],
+  "kind": "List",
+  "metadata": {
+    "resourceVersion": ""
+  }
+}

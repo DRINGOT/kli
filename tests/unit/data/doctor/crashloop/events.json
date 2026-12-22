@@ -1,0 +1,238 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:53Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": "crasher-77989d98f6-fdjdw",
+        "namespace": "crashloop",
+        "resourceVersion": "988",
+        "uid": "5fa4bf93-4f59-4dd1-8fa8-5d053685a80b"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:53Z",
+      "message": "Successfully assigned crashloop/crasher-77989d98f6-fdjdw to kli-test-worker",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:53Z",
+        "name": "crasher-77989d98f6-fdjdw.18f1c79153e99b97",
+        "namespace": "crashloop",
+        "resourceVersion": "1003",
+        "uid": "716c894e-2a87-4b02-b1de-e6ba2fef2216"
+      },
+      "reason": "Scheduled",
+      "reportingComponent": "default-scheduler",
+      "reportingInstance": "",
+      "source": {
+        "component": "default-scheduler"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:54Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "crasher-77989d98f6-fdjdw",
+        "namespace": "crashloop",
+        "resourceVersion": "994",
+        "uid": "5fa4bf93-4f59-4dd1-8fa8-5d053685a80b"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:54Z",
+      "message": "Pulling image \"busybox:1.36\"",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:54Z",
+        "name": "crasher-77989d98f6-fdjdw.18f1c791a1f08d34",
+        "namespace": "crashloop",
+        "resourceVersion": "1217",
+        "uid": "977b5ead-8ae7-4565-91d8-5e19da12f950"
+      },
+      "reason": "Pulling",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:59Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "crasher-77989d98f6-fdjdw",
+        "namespace": "crashloop",
+        "resourceVersion": "994",
+        "uid": "5fa4bf93-4f59-4dd1-8fa8-5d053685a80b"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:59Z",
+      "message": "Successfully pulled image \"busybox:1.36\" in 714ms (5.131s including waiting). Image size: 1906887 bytes.",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:59Z",
+        "name": "crasher-77989d98f6-fdjdw.18f1c792d3c9cb4a",
+        "namespace": "crashloop",
+        "resourceVersion": "1338",
+        "uid": "80db23c8-2e70-440b-bc82-e9229a662b3b"
+      },
+      "reason": "Pulled",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 8,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:59Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "crasher-77989d98f6-fdjdw",
+        "namespace": "crashloop",
+        "resourceVersion": "994",
+        "uid": "5fa4bf93-4f59-4dd1-8fa8-5d053685a80b"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:17:04Z",
+      "message": "Container created",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:59Z",
+        "name": "crasher-77989d98f6-fdjdw.18f1c792d5965373",
+        "namespace": "crashloop",
+        "resourceVersion": "2939",
+        "uid": "6b9bf33c-4754-493b-867f-031f6bcf1c9e"
+      },
+      "reason": "Created",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 8,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:59Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "crasher-77989d98f6-fdjdw",
+        "namespace": "crashloop",
+        "resourceVersion": "994",
+        "uid": "5fa4bf93-4f59-4dd1-8fa8-5d053685a80b"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:17:04Z",
+      "message": "Container started",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:59Z",
+        "name": "crasher-77989d98f6-fdjdw.18f1c792e0f4ae8e",
+        "namespace": "crashloop",
+        "resourceVersion": "2940",
+        "uid": "f260dcd7-e2cb-41e8-9e88-982b116b6f99"
+      },
+      "reason": "Started",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 7,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:00Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "crasher-77989d98f6-fdjdw",
+        "namespace": "crashloop",
+        "resourceVersion": "994",
+        "uid": "5fa4bf93-4f59-4dd1-8fa8-5d053685a80b"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:17:04Z",
+      "message": "Container image \"busybox:1.36\" already present on machine and can be accessed by the pod",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:00Z",
+        "name": "crasher-77989d98f6-fdjdw.18f1c792f625230a",
+        "namespace": "crashloop",
+        "resourceVersion": "2938",
+        "uid": "19eb1fbe-0080-4af8-a22c-52bd516e2bec"
+      },
+      "reason": "Pulled",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 14,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:01Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "crasher-77989d98f6-fdjdw",
+        "namespace": "crashloop",
+        "resourceVersion": "994",
+        "uid": "5fa4bf93-4f59-4dd1-8fa8-5d053685a80b"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:18:31Z",
+      "message": "Back-off restarting failed container app in pod crasher-77989d98f6-fdjdw_crashloop(5fa4bf93-4f59-4dd1-8fa8-5d053685a80b)",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:01Z",
+        "name": "crasher-77989d98f6-fdjdw.18f1c7932d1a640b",
+        "namespace": "crashloop",
+        "resourceVersion": "3095",
+        "uid": "40b2ab74-4ceb-4312-915f-55f6d10a75f4"
+      },
+      "reason": "BackOff",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Warning"
+    }
+  ],
+  "kind": "List",
+  "metadata": {
+    "resourceVersion": ""
+  }
+}

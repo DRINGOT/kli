@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# kli-pf - Port-forward manager: start (foreground/background), list, stop
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.0")
+
+# One "<pid>.pf" record (key=value lines) per forward, plus "<pid>.log" for
+# background ones. The PID doubles as the forward ID.
+pf_dir() {
+    local d
+    d="$(kli_state_dir)/pf"
+    [[ -d "$d" ]] || mkdir -p "$d" 2>/dev/null
+    printf '%s' "$d"
+}
+
+pf_field() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1; }
+
+# A recorded PID can be recycled by an unrelated process after a reboot:
+# only trust it when the command line still looks like ours.
+pf_alive() {
+    local pid="$1" cmd
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    cmd=$(ps -p "$pid" -o command= 2>/dev/null)
+    [[ "$cmd" == *port-forward* || "$cmd" == *kli-pf* ]]
+}
+
+pf_prune() {
+    local f
+    for f in "$(pf_dir)"/*.pf; do
+        [[ -e "$f" ]] || continue
+        if ! pf_alive "$(pf_field "$f" pid)"; then
+            rm -f "$f" "${f%.pf}.log"
+        fi
+    done
+}
+
+# TSV, no header: ID NAMESPACE TARGET PORTS MODE STARTED CONTEXT
+pf_rows() {
+    local f
+    pf_prune
+    for f in "$(pf_dir)"/*.pf; do
+        [[ -e "$f" ]] || continue
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$(pf_field "$f" pid)" "$(pf_field "$f" ns)" "$(pf_field "$f" target)" \
+            "$(pf_field "$f" ports)" "$(pf_field "$f" mode)" "$(pf_field "$f" started)" \
+            "$(pf_field "$f" context)"
+    done | sort -n
+}
+
+pf_record() {
+    local pid="$1" mode="$2"
+    printf 'pid=%s\nns=%s\ntarget=%s\nports=%s\nmode=%s\nstarted=%s\ncontext=%s\n' \
+        "$pid" "$NS" "$TARGET" "$PORTS" "$mode" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(kli_context)" \
+        > "$(pf_dir)/$pid.pf"
+}
+
+pf_port_free() {
+    ! (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
+}
+
+# Same port locally when it is unprivileged and free, else a random free one.
+pf_suggest_local() {
+    local remote="$1"
+    if [[ "$remote" =~ ^[0-9]+$ ]] && (( remote > 1024 )) && pf_port_free "$remote"; then
+        printf '%s' "$remote"
+    else
+        kli_free_port
+    fi
+}
+
+# LOCAL:REMOTE, or a single port (kubectl then uses it on both sides).
+pf_valid_ports() {
+    [[ "$1" =~ ^[0-9]{1,5}(:[0-9]{1,5})?$ ]]
+}
+
+# First declared port of the target, empty when none is declared.
+pf_remote_port() {
+    local kind="${TARGET%%/*}" name="${TARGET#*/}" path
+    case "$kind" in
+        svc|service|services) path='{.spec.ports[0].port}' ;;
+        pod|pods|po)          path='{.spec.containers[*].ports[0].containerPort}' ;;
+        *)                    path='{.spec.template.spec.containers[*].ports[0].containerPort}' ;;
+    esac
+    kubectl get "$kind" "$name" -n "$NS" -o jsonpath="$path" 2>/dev/null | awk '{print $1}'
+}
+
+pf_stop_one() {
+    local id="$1" f pid ns target ports
+    f="$(pf_dir)/$id.pf"
+    if [[ ! -f "$f" ]]; then
+        echo -e "${Y}${ICON_WARN}${NC} No tracked port-forward with ID $id." >&2
+        return 1
+    fi
+    # Read everything first: a foreground wrapper deletes its own record on exit.
+    pid=$(pf_field "$f" pid); ns=$(pf_field "$f" ns)
+    target=$(pf_field "$f" target); ports=$(pf_field "$f" ports)
+    if pf_alive "$pid"; then
+        # Foreground records point at the kli-pf wrapper: take kubectl down first.
+        pkill -TERM -P "$pid" 2>/dev/null
+        kill "$pid" 2>/dev/null
+    fi
+    echo -e "${G}${ICON_OK}${NC} Stopped $target ${D}(ns: $ns, ports: $ports, pid: $pid)${NC}"
+    kli_audit 0 "kill $pid # port-forward $target -n $ns $ports"
+    rm -f "$f" "${f%.pf}.log"
+}
+
+PF_FMT='  %-8s %-22s %-40s %-13s %-11s %-21s %s\n'
+pf_format() {
+    awk -F'\t' -v fmt="$PF_FMT" '{ printf fmt, $1, $2, $3, $4, $5, $6, $7 }'
+}
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+NS=""; PORTS=""; BACKGROUND=0; PLAIN=0; POS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -n|--namespace) NS="${2:-}"; shift 2 ;;
+        --ports)        PORTS="${2:-}"; shift 2 ;;
+        --background)   BACKGROUND=1; shift ;;
+        --plain)        PLAIN=1; shift ;;
+        --yes|-y)       shift ;;
+        *) POS+=("$1"); shift ;;
+    esac
+done
+MODE="${POS[0]:-}"
+
+case "$MODE" in
+    start)
+        TARGET="${POS[1]:-}"
+        kli_guard_mutation port-forward || exit 3
+        if [[ "$TARGET" != */* || -z "${TARGET#*/}" ]]; then
+            echo "usage: kli-pf start RESOURCE/NAME -n NS [--ports LOCAL:REMOTE] [--background]" >&2
+            exit 2
+        fi
+        if [[ -z "$NS" ]]; then
+            NS=$(kubectl config view --minify -o 'jsonpath={..namespace}' 2>/dev/null)
+            NS="${NS:-default}"
+        fi
+        if [[ -z "$PORTS" ]]; then
+            REMOTE=$(pf_remote_port)
+            SUGGEST=""
+            [[ -n "$REMOTE" ]] && SUGGEST="$(pf_suggest_local "$REMOTE"):$REMOTE"
+            if [[ -t 0 ]]; then
+                echo -e "\n  ${B}$TARGET${NC} ${D}(ns: $NS)${NC}"
+                if [[ -n "$SUGGEST" ]]; then
+                    echo -n "  Ports LOCAL:REMOTE [$SUGGEST]: "
+                else
+                    echo -e "  ${D}No declared port found on the target.${NC}"
+                    echo -n "  Ports LOCAL:REMOTE (e.g. $(kli_free_port):80): "
+                fi
+                read -r PORTS
+                PORTS="${PORTS:-$SUGGEST}"
+                if [[ $BACKGROUND -eq 0 ]]; then
+                    echo -n "  Run in background? (y/N): "
+                    read -r answer
+                    [[ "$answer" =~ ^[yY]$ ]] && BACKGROUND=1
+                fi
+            else
+                PORTS="$SUGGEST"
+            fi
+        fi
+        if ! pf_valid_ports "$PORTS"; then
+            echo "kli-pf: invalid or missing ports '${PORTS}' (expected LOCAL:REMOTE, e.g. 8080:80)" >&2
+            exit 2
+        fi
+        LOCAL="${PORTS%%:*}"
+        if ! pf_port_free "$LOCAL"; then
+            echo -e "${R}${ICON_ERR}${NC} Local port $LOCAL is already in use. Pick another one (see: kli pf list)." >&2
+            exit 1
+        fi
+        # A tunnel into prod is worth the typed-name friction; elsewhere the
+        # port prompt already was the confirmation.
+        if kli_is_prod; then
+            kli_confirm "$TARGET" "Open a port-forward to $TARGET on PROD?" || exit 1
+            echo
+        fi
+        CMD=(kubectl port-forward "$TARGET" "$PORTS" -n "$NS")
+
+        if [[ $BACKGROUND -eq 1 ]]; then
+            LOG_TMP="$(pf_dir)/start.$$.log"
+            echo -e "${G}${ICON_ARROW}${NC} Executing: ${B}$(kli_cmdline "${CMD[@]}")${NC} ${D}(background)${NC}\n"
+            nohup "${CMD[@]}" > "$LOG_TMP" 2>&1 < /dev/null &
+            PID=$!
+            disown "$PID" 2>/dev/null
+            # kubectl prints "Forwarding from" once the listener is bound; an
+            # early exit means a bad target, port or permission.
+            for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+                grep -q 'Forwarding from' "$LOG_TMP" 2>/dev/null && break
+                kill -0 "$PID" 2>/dev/null || break
+                sleep 0.2
+            done
+            if ! kill -0 "$PID" 2>/dev/null; then
+                echo -e "${R}${ICON_ERR}${NC} Port-forward failed to start:" >&2
+                sed 's/^/   /' "$LOG_TMP" | tail -n 3 >&2
+                rm -f "$LOG_TMP"
+                kli_audit 1 "$(kli_cmdline "${CMD[@]}")"
+                exit 1
+            fi
+            mv -f "$LOG_TMP" "$(pf_dir)/$PID.log"
+            pf_record "$PID" background
+            kli_audit 0 "$(kli_cmdline "${CMD[@]}")"
+            echo -e "${G}${ICON_OK}${NC} Forwarding ${B}localhost:$LOCAL${NC} → $TARGET ${D}(ns: $NS, id: $PID)${NC}"
+            echo -e "  ${D}List: kli pf list   Stop: kli pf stop $PID   Log: $(pf_dir)/$PID.log${NC}"
+            exit 0
+        fi
+
+        pf_record "$$" foreground
+        trap 'rm -f "$(pf_dir)/$$.pf"' EXIT
+        # kli_run only audits when the command returns; an interrupted forward
+        # (the normal way to end one) must still leave a trace.
+        trap 'kli_audit 130 "$(kli_cmdline "${CMD[@]}")"; exit 130' INT TERM HUP
+        echo -e "  ${D}Ctrl+C to stop. Listed in 'kli pf list' while it runs.${NC}\n"
+        kli_run "${CMD[@]}"
+        exit $?
+        ;;
+
+    list)
+        if [[ $PLAIN -eq 1 || ! -t 1 ]]; then
+            printf 'ID\tNAMESPACE\tTARGET\tPORTS\tMODE\tSTARTED\tCONTEXT\n'
+            pf_rows
+        else
+            ROWS=$(pf_rows)
+            if [[ -z "$ROWS" ]]; then
+                echo -e "${D}No active port-forwards tracked by kli.${NC}"
+            else
+                # shellcheck disable=SC2059
+                printf "${B}$PF_FMT${NC}" ID NAMESPACE TARGET PORTS MODE STARTED CONTEXT
+                printf '%s\n' "$ROWS" | pf_format
+            fi
+        fi
+        exit 0
+        ;;
+
+    --list)
+        pf_rows | pf_format
+        exit 0
+        ;;
+
+    --preview)
+        ID="${POS[1]:-}"
+        F="$(pf_dir)/$ID.pf"
+        [[ -f "$F" ]] || exit 0
+        printf '%s%s%s  %sns: %s · ports: %s · since %s%s\n\n' "$B" "$(pf_field "$F" target)" "$NC" \
+            "$D" "$(pf_field "$F" ns)" "$(pf_field "$F" ports)" "$(pf_field "$F" started)" "$NC"
+        if [[ -f "${F%.pf}.log" ]]; then
+            tail -n 8 "${F%.pf}.log" | sed 's/^/   /'
+        else
+            printf '   %sForeground forward: output is in its own terminal.%s\n' "$D" "$NC"
+        fi
+        exit 0
+        ;;
+
+    stop)
+        ID="${POS[1]:-}"
+        pf_prune
+        if [[ "$ID" == "all" ]]; then
+            N=0
+            for f in "$(pf_dir)"/*.pf; do
+                [[ -e "$f" ]] || continue
+                id="${f##*/}"; pf_stop_one "${id%.pf}" && N=$((N + 1))
+            done
+            [[ $N -eq 0 ]] && echo -e "${D}No active port-forwards tracked by kli.${NC}"
+            exit 0
+        elif [[ -n "$ID" ]]; then
+            pf_stop_one "$ID"
+            exit $?
+        elif [[ ! -t 0 || ! -t 1 ]]; then
+            echo "usage: kli-pf stop ID|all" >&2
+            exit 2
+        fi
+        ;;
+
+    "") ;;
+    *)
+        echo "kli-pf: unknown command '$MODE'" >&2
+        echo "usage: kli-pf [list [--plain] | stop ID|all | start RESOURCE/NAME -n NS [--ports L:R] [--background]]" >&2
+        exit 2
+        ;;
+esac
+
+# --- INTERACTIVE: list with stop action ---
+if [[ ! -t 1 ]]; then
+    printf 'ID\tNAMESPACE\tTARGET\tPORTS\tMODE\tSTARTED\tCONTEXT\n'
+    pf_rows
+    exit 0
+fi
+
+LIST=$(pf_rows | pf_format)
+if [[ -z "$LIST" ]]; then
+    kli_clear; draw_logo "$VERSION"; draw_status_bar "port-forwards"
+    echo -e "\n  ${ICON_INFO} No active port-forwards tracked by kli."
+    echo -e "  ${D}Start one from the explorer (action: port-forward) or:${NC}"
+    echo -e "  ${D}kli pf start svc/NAME -n NS --ports 8080:80 --background${NC}"
+    [[ -t 0 ]] && kli_pause
+    exit 0
+fi
+# shellcheck disable=SC2059
+HEADER=$(printf "$PF_FMT" ID NAMESPACE TARGET PORTS MODE STARTED CONTEXT)
+# shellcheck disable=SC2086
+fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+    --header-label=" PORT-FORWARDS " \
+    --input-label=" Search " \
+    --header="$HEADER" \
+    --border-label=" esc: return • enter/ctrl+x: stop • ctrl+a: stop all • ctrl+r: refresh " \
+    --preview-window=down:11:border-top:wrap \
+    --preview "bash $SCRIPT_DIR/kli-pf --preview {1}" \
+    --bind "enter:execute-silent(bash $SCRIPT_DIR/kli-pf stop {1})+reload(bash $SCRIPT_DIR/kli-pf --list)" \
+    --bind "ctrl-x:execute-silent(bash $SCRIPT_DIR/kli-pf stop {1})+reload(bash $SCRIPT_DIR/kli-pf --list)" \
+    --bind "ctrl-a:execute-silent(bash $SCRIPT_DIR/kli-pf stop all)+reload(bash $SCRIPT_DIR/kli-pf --list)" \
+    --bind "ctrl-r:reload(bash $SCRIPT_DIR/kli-pf --list)" <<< "$LIST" >/dev/null
+exit 0

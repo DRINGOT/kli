@@ -1,0 +1,5 @@
+title=Job 失败：BackoffLimitExceeded（每次重试都失败了）
+summary=Job {job} 被标记为 Failed：其 Pod 失败的次数超过了 spec.backoffLimit 允许的次数。原因在失败 Pod 的日志中。
+cause=Job 的命令以非零退出码退出（应用错误、参数错误、缺少输入）：查看 Pod 日志
+cause=Job 运行期间某个依赖（数据库、API、存储桶）不可达
+cause=对于会出现瞬时故障的任务，backoffLimit 设置得太低

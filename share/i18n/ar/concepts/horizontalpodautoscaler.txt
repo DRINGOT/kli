@@ -1,0 +1,8 @@
+HorizontalPodAutoscaler (hpa) · autoscaling/v2 (توسيع أفقي تلقائي)
+
+يغير عدد النسخ المتماثلة لعبء عمل تلقائيا ليبقي
+مقياسا (CPU، الذاكرة، مخصص) قريبا من هدف، بين حد أدنى
+وحد أقصى. يتجاوز أي kubectl scale يدوي.
+
+راقب: TARGETS الحالي/الهدف؛ <unknown> يعني عدم وجود مقاييس.
+Docs: https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/

@@ -1,0 +1,5 @@
+title=Readiness Probeが失敗: Podは動作しているがトラフィックを受け取らない
+summary=コンテナ {container} は動作していますが、Readiness Probeが失敗するため、PodはServiceのエンドポイントから外されています。
+cause=アプリケーションがProbe対象のポートまたはパスで待ち受けていない (ポートの誤り、パスの誤り、localhostにバインド)
+cause=アプリケーションがまだ起動中、または停止している何かに依存している
+cause=実際の応答時間に対して、Probeのtimeoutまたはperiodが厳しすぎる

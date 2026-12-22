@@ -1,0 +1,13 @@
+[
+  {
+    "name": "staging-auto",
+    "location": "europe-west1",
+    "locations": ["europe-west1-b", "europe-west1-c", "europe-west1-d"],
+    "status": "RECONCILING",
+    "currentMasterVersion": "1.32.1-gke.1200000",
+    "currentNodeCount": 3,
+    "releaseChannel": {"channel": "RAPID"},
+    "autopilot": {"enabled": true},
+    "endpoint": "203.0.113.22"
+  }
+]

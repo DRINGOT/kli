@@ -1,0 +1,238 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:53Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": "init-fails",
+        "namespace": "multi-container",
+        "resourceVersion": "1099",
+        "uid": "f31c040c-4b40-44f8-886e-5491ab9c63ca"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:53Z",
+      "message": "Successfully assigned multi-container/init-fails to kli-test-worker2",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:53Z",
+        "name": "init-fails.18f1c7917a36dcef",
+        "namespace": "multi-container",
+        "resourceVersion": "1102",
+        "uid": "f8f0e4b9-1fc1-4bc6-bffc-53817a84a171"
+      },
+      "reason": "Scheduled",
+      "reportingComponent": "default-scheduler",
+      "reportingInstance": "",
+      "source": {
+        "component": "default-scheduler"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:55Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.initContainers{migrate}",
+        "kind": "Pod",
+        "name": "init-fails",
+        "namespace": "multi-container",
+        "resourceVersion": "1100",
+        "uid": "f31c040c-4b40-44f8-886e-5491ab9c63ca"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:55Z",
+      "message": "Pulling image \"busybox:1.36\"",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:55Z",
+        "name": "init-fails.18f1c791b9f8d00c",
+        "namespace": "multi-container",
+        "resourceVersion": "1250",
+        "uid": "b700cdb0-ccc8-4221-9c35-82583cd68b47"
+      },
+      "reason": "Pulling",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:03Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.initContainers{migrate}",
+        "kind": "Pod",
+        "name": "init-fails",
+        "namespace": "multi-container",
+        "resourceVersion": "1100",
+        "uid": "f31c040c-4b40-44f8-886e-5491ab9c63ca"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:06:03Z",
+      "message": "Successfully pulled image \"busybox:1.36\" in 746ms (8.564s including waiting). Image size: 1906887 bytes.",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:03Z",
+        "name": "init-fails.18f1c793b81284ec",
+        "namespace": "multi-container",
+        "resourceVersion": "1462",
+        "uid": "76ddf3b7-3a4a-43ae-abf4-3d5949a04f03"
+      },
+      "reason": "Pulled",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 8,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:03Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.initContainers{migrate}",
+        "kind": "Pod",
+        "name": "init-fails",
+        "namespace": "multi-container",
+        "resourceVersion": "1100",
+        "uid": "f31c040c-4b40-44f8-886e-5491ab9c63ca"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:16:53Z",
+      "message": "Container created",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:03Z",
+        "name": "init-fails.18f1c793b8c8f9bf",
+        "namespace": "multi-container",
+        "resourceVersion": "2914",
+        "uid": "235c8677-a920-4bd4-bd5f-fab790a52ca1"
+      },
+      "reason": "Created",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 8,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:03Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.initContainers{migrate}",
+        "kind": "Pod",
+        "name": "init-fails",
+        "namespace": "multi-container",
+        "resourceVersion": "1100",
+        "uid": "f31c040c-4b40-44f8-886e-5491ab9c63ca"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:16:53Z",
+      "message": "Container started",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:03Z",
+        "name": "init-fails.18f1c793bc999cca",
+        "namespace": "multi-container",
+        "resourceVersion": "2915",
+        "uid": "9c106108-6645-4d86-9a3f-ea864072a226"
+      },
+      "reason": "Started",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 7,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:04Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.initContainers{migrate}",
+        "kind": "Pod",
+        "name": "init-fails",
+        "namespace": "multi-container",
+        "resourceVersion": "1100",
+        "uid": "f31c040c-4b40-44f8-886e-5491ab9c63ca"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:16:53Z",
+      "message": "Container image \"busybox:1.36\" already present on machine and can be accessed by the pod",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:04Z",
+        "name": "init-fails.18f1c793da85b0c5",
+        "namespace": "multi-container",
+        "resourceVersion": "2913",
+        "uid": "3e42109c-6365-4860-8303-7887a267652e"
+      },
+      "reason": "Pulled",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 15,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:05Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.initContainers{migrate}",
+        "kind": "Pod",
+        "name": "init-fails",
+        "namespace": "multi-container",
+        "resourceVersion": "1100",
+        "uid": "f31c040c-4b40-44f8-886e-5491ab9c63ca"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:19:06Z",
+      "message": "Back-off restarting failed container migrate in pod init-fails_multi-container(f31c040c-4b40-44f8-886e-5491ab9c63ca)",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:05Z",
+        "name": "init-fails.18f1c79417a6e7d4",
+        "namespace": "multi-container",
+        "resourceVersion": "3149",
+        "uid": "615077d0-5717-49c6-9b06-4b2da42fc34a"
+      },
+      "reason": "BackOff",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Warning"
+    }
+  ],
+  "kind": "List",
+  "metadata": {
+    "resourceVersion": ""
+  }
+}

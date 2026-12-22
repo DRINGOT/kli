@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# kli-hpa - HorizontalPodAutoscalers: current vs target metrics, replicas, scaling events
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.0")
+
+# autoscaling/v2. Each metric is flattened to "type|name|utilization|averageValue|value;"
+# Only one of the per-type sub-objects exists, so concatenating them is safe.
+HPA_JSONPATH='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.spec.scaleTargetRef.kind}/{.spec.scaleTargetRef.name}{"\t"}{.spec.minReplicas}{"\t"}{.spec.maxReplicas}{"\t"}{.status.currentReplicas}{"\t"}{.status.desiredReplicas}{"\t"}{.status.lastScaleTime}{"\t"}{range .spec.metrics[*]}{.type}|{.resource.name}{.containerResource.name}{"@"}{.containerResource.container}{.pods.metric.name}{.object.metric.name}{.external.metric.name}|{.resource.target.averageUtilization}{.containerResource.target.averageUtilization}|{.resource.target.averageValue}{.containerResource.target.averageValue}{.pods.target.averageValue}{.object.target.averageValue}{.external.target.averageValue}|{.object.target.value}{.external.target.value};{end}{"\t"}{range .status.currentMetrics[*]}{.type}|{.resource.name}{.containerResource.name}{"@"}{.containerResource.container}{.pods.metric.name}{.object.metric.name}{.external.metric.name}|{.resource.current.averageUtilization}{.containerResource.current.averageUtilization}|{.resource.current.averageValue}{.containerResource.current.averageValue}{.pods.current.averageValue}{.object.current.averageValue}{.external.current.averageValue}|{.object.current.value}{.external.current.value};{end}{"\t"}{range .status.conditions[*]}{.type}={.status}={.reason},{end}{"\n"}{end}'
+HPA_EVENT_JSONPATH='{range .items[*]}{.involvedObject.namespace}{"\t"}{.involvedObject.name}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
+
+# hpa_render HPA_FILE EVENT_FILE -> TSV, no header:
+# NAMESPACE NAME REFERENCE METRICS MIN MAX CURRENT DESIRED LAST_SCALE STATE LAST_EVENT
+# METRICS is "name: current/target" per metric; current is <unknown> until the
+# metrics pipeline has reported a value (no metrics-server, pods not ready).
+hpa_render() {
+    awk -F'\t' -v OFS='\t' '
+    FILENAME == ARGV[1] {
+        if (NF >= 3) { msg = $4; gsub(/[\t\r\n]+/, " ", msg); ev[$1 SUBSEP $2] = $3 ": " msg }
+        next
+    }
+    NF >= 3 {
+        split("", cur)
+        n = split($10, c, ";")
+        for (i = 1; i <= n; i++) {
+            if (c[i] == "") continue
+            split(c[i], p, "|")
+            cur[p[1] "|" p[2], "util"] = p[3]; cur[p[1] "|" p[2], "avg"] = p[4]; cur[p[1] "|" p[2], "val"] = p[5]
+        }
+        metrics = ""
+        n = split($9, m, ";")
+        for (i = 1; i <= n; i++) {
+            if (m[i] == "") continue
+            split(m[i], p, "|")
+            k = p[1] "|" p[2]
+            if (p[3] != "")      { tgt = p[3] "%"; now = cur[k, "util"]; if (now != "") now = now "%" }
+            else if (p[4] != "") { tgt = p[4]; now = cur[k, "avg"] }
+            else                 { tgt = (p[5] != "" ? p[5] : "?"); now = cur[k, "val"] }
+            if (now == "") now = "<unknown>"
+            # ContainerResource metrics read "cpu@<container>"; others end with a bare "@".
+            label = p[2]; sub(/@$/, "", label)
+            metrics = metrics (metrics != "" ? ", " : "") (label != "" ? label : p[1]) ": " now "/" tgt
+        }
+        if (metrics == "") metrics = "-"
+        state = ""
+        n = split($11, cd, ",")
+        for (i = 1; i <= n; i++) {
+            if (cd[i] == "") continue
+            split(cd[i], p, "=")
+            if (p[1] == "AbleToScale" && p[2] != "True")   state = state (state != "" ? "," : "") "UnableToScale(" p[3] ")"
+            if (p[1] == "ScalingActive" && p[2] != "True") state = state (state != "" ? "," : "") "Inactive(" p[3] ")"
+            if (p[1] == "ScalingLimited" && p[2] == "True") state = state (state != "" ? "," : "") "Limited(" p[3] ")"
+        }
+        if (state == "") state = ($11 == "" ? "Unknown" : "OK")
+        k = $1 SUBSEP $2
+        print $1, $2, $3, metrics, ($4 != "" ? $4 : 1), $5, ($6 != "" ? $6 : 0), ($7 != "" ? $7 : 0), \
+            ($8 != "" ? $8 : "-"), state, ((k in ev) ? ev[k] : "-")
+    }' "$2" "$1" | sort -t "$(printf '\t')" -k1,1 -k2,2
+}
+
+# 2 kubectl calls: HPAs, then their events (skipped when there is no HPA).
+hpa_data() {
+    local tmp
+    tmp=$(mktemp -d) || return 1
+    kubectl get hpa -A -o jsonpath="$HPA_JSONPATH" > "$tmp/hpa" 2>/dev/null
+    : > "$tmp/events"
+    if [[ -s "$tmp/hpa" ]]; then
+        kubectl get events -A --field-selector involvedObject.kind=HorizontalPodAutoscaler \
+            --sort-by=.lastTimestamp -o jsonpath="$HPA_EVENT_JSONPATH" > "$tmp/events" 2>/dev/null
+    fi
+    hpa_render "$tmp/hpa" "$tmp/events"
+    rm -rf "$tmp"
+}
+
+HPA_FMT='  %-20s %-30s %-28s %-28s %-9s %-7s %s\n'
+hpa_format() {
+    awk -F'\t' -v fmt="$HPA_FMT" -v r="$R" -v y="$Y" -v nc="$NC" '{
+        name = length($2) > 28 ? substr($2, 1, 28) ".." : $2
+        ref = length($3) > 26 ? substr($3, 1, 26) ".." : $3
+        line = sprintf(fmt, $1, name, ref, $4, $5 "/" $6, $7 "→" $8, $10); sub(/\n$/, "", line)
+        if ($10 ~ /UnableToScale|Inactive/ || $4 ~ /<unknown>/) line = y line nc
+        else if ($7 + 0 >= $6 + 0) line = r line nc
+        print line
+    }'
+}
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+PLAIN=0; MODE=""; POS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --plain) PLAIN=1; shift ;;
+        --list|--preview) MODE="$1"; shift ;;
+        -n|--namespace) shift 2 ;;
+        *) POS+=("$1"); shift ;;
+    esac
+done
+
+if [[ "$MODE" == "--list" ]]; then
+    hpa_data | hpa_format
+    exit 0
+fi
+
+if [[ "$MODE" == "--preview" ]]; then
+    NS="${POS[0]:-}"; NAME="${POS[1]:-}"; NAME="${NAME%..}"
+    kubectl describe hpa "$NAME" -n "$NS" 2>/dev/null | \
+        sed -n '/^Reference:/,$p' | cut -c1-220 | smart_color
+    exit 0
+fi
+
+if [[ $PLAIN -eq 1 || ! -t 1 ]]; then
+    printf 'NAMESPACE\tNAME\tREFERENCE\tMETRICS\tMIN\tMAX\tCURRENT\tDESIRED\tLAST_SCALE\tSTATE\tLAST_EVENT\n'
+    hpa_data
+    exit 0
+fi
+
+LIST=$(hpa_data | hpa_format)
+if [[ -z "$LIST" ]]; then
+    kli_clear; draw_logo "$VERSION"; draw_status_bar "hpa"
+    echo -e "\n  ${Y}${ICON_WARN}${NC} No HorizontalPodAutoscalers found (or access denied)."
+    [[ -t 0 ]] && kli_pause
+    exit 0
+fi
+# shellcheck disable=SC2059
+HEADER=$(printf "$HPA_FMT" NAMESPACE NAME REFERENCE "METRICS (current/target)" MIN/MAX "REPL." STATE)
+HPA_PORT=$(kli_free_port)
+HPA_BASE="$(kli_prod_tag) esc: return • enter: actions • ^d describe • ^y yaml • red: at max replicas"
+kli_refresh_loop "$HPA_PORT" "$HPA_BASE" "bash $SCRIPT_DIR/kli-hpa --list" &
+BG_PID=$!
+trap 'kill "$BG_PID" 2>/dev/null' EXIT
+trap 'exit 130' INT TERM HUP
+
+# shellcheck disable=SC2086
+SEL=$(printf '%s\n' "$LIST" | fzf \
+    "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+    --listen "$HPA_PORT" \
+    --expect="ctrl-d,ctrl-y" \
+    --header-label=" HPA — CURRENT VS TARGET " \
+    --input-label=" Search " \
+    --header="$HEADER" \
+    --border-label="$HPA_BASE " \
+    --preview-window=down:16:border-top:wrap \
+    --preview "bash $SCRIPT_DIR/kli-hpa --preview {1} {2}")
+STATUS=$?
+kill "$BG_PID" 2>/dev/null
+[[ $STATUS -ne 0 || -z "$SEL" ]] && exit 0
+# --expect: line 1 is the key (empty for enter), line 2 the row.
+KEY=$(printf '%s\n' "$SEL" | sed -n '1p')
+SEL=$(printf '%s\n' "$SEL" | sed -n '2p')
+[[ -z "$SEL" ]] && exit 0
+
+NS=$(printf '%s' "$SEL" | awk '{print $1}')
+NAME=$(printf '%s' "$SEL" | awk '{print $2}')
+if [[ "$NAME" == *.. ]]; then
+    FULL=$(kubectl get hpa -n "$NS" -o name 2>/dev/null | sed 's|.*/||' | \
+        awk -v p="${NAME%..}" 'index($0, p)==1 { print; exit }')
+    NAME="${FULL:-${NAME%..}}"
+fi
+if kli_obj_key_run "$KEY" "$NS" horizontalpodautoscalers "$NAME"; then
+    exec "$SCRIPT_DIR/kli-hpa"
+fi
+exec "$SCRIPT_DIR/kli" -n "$NS" --resource horizontalpodautoscalers --instance "$NAME" --back "kli-hpa"

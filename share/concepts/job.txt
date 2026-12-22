@@ -1,0 +1,8 @@
+Job · batch/v1
+
+Runs pods until a given number of them complete successfully, then
+stops. Failed pods are retried up to backoffLimit. For one-off or
+batch work, not for long-running services.
+
+Look at: COMPLETIONS; finished Jobs stay until deleted or their TTL expires.
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/job/

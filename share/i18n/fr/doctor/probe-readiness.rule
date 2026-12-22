@@ -1,0 +1,5 @@
+title=Readiness probe en échec : le pod tourne mais ne reçoit aucun trafic
+summary=Le conteneur {container} tourne mais sa readiness probe échoue, donc le pod est retiré des endpoints du Service.
+cause=L'application n'écoute pas sur le port ou le chemin testé (mauvais port, mauvais chemin, liée à localhost)
+cause=L'application démarre encore, ou dépend de quelque chose qui est en panne
+cause=Timeout ou période de la probe trop stricts pour le temps de réponse réel

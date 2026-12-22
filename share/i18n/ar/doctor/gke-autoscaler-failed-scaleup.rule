@@ -1,0 +1,5 @@
+title=GKE autoscaler: جرت محاولة توسيع (scale-up) وفشلت
+summary=اختار cluster autoscaler مجموعة عقد لهذا الـ Pod لكن تعذر إنشاء العقدة الجديدة.
+cause=لا توجد سعة في Compute Engine لنوع الجهاز هذا في المنطقة (stockout، متكرر مع Spot و GPUs)
+cause=تم تجاوز الحصة، أو لا يوجد نطاق IP حر للعقدة الجديدة
+cause=أنشئت العقدة لكنها لم تسجل في الكتلة في الوقت المحدد

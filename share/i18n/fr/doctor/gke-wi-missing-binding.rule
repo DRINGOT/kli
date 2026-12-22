@@ -1,0 +1,5 @@
+title=GKE Workload Identity : le KSA ne peut pas emprunter l'identité du compte de service Google
+summary=Le ServiceAccount {sa} est annoté avec un compte de service Google, mais IAM refuse l'emprunt d'identité.
+cause=Il manque la liaison roles/iam.workloadIdentityUser pour serviceAccount:{project}.svc.id.goog[{ns}/{sa}] sur le compte de service Google
+cause=La liaison nomme un autre namespace ou un autre KSA (la correspondance [namespace/ksa] est exacte)
+cause=L'annotation iam.gke.io/gcp-service-account pointe vers un compte de service qui n'existe pas

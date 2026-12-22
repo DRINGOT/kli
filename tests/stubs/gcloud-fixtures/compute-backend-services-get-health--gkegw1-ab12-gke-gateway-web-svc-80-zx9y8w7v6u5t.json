@@ -1,0 +1,15 @@
+[
+  {
+    "backend": "https://www.googleapis.com/compute/v1/projects/proj/zones/europe-west4-a/networkEndpointGroups/k8s1-1a2b3c4d-gke-gateway-web-svc-80-5e6f7a8b",
+    "status": {
+      "kind": "compute#backendServiceGroupHealth",
+      "healthStatus": [
+        {"healthState": "HEALTHY", "ipAddress": "10.8.1.7", "port": 8080}
+      ]
+    }
+  },
+  {
+    "backend": "https://www.googleapis.com/compute/v1/projects/proj/zones/europe-west4-b/networkEndpointGroups/k8s1-1a2b3c4d-gke-gateway-web-svc-80-5e6f7a8b",
+    "status": {"kind": "compute#backendServiceGroupHealth"}
+  }
+]

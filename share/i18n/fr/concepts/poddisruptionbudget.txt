@@ -1,0 +1,8 @@
+PodDisruptionBudget (pdb) · policy/v1
+
+Limite le nombre de pods d'une application qui peuvent être arrêtés en
+même temps lors de perturbations volontaires, comme un drain de nœud ou
+une mise à jour. Il ne protège pas des crashs ni des pannes de nœud.
+
+À regarder : ALLOWED DISRUPTIONS ; 0 bloque kubectl drain.
+Docs: https://kubernetes.io/docs/concepts/workloads/pods/disruptions/

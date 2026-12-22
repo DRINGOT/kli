@@ -1,0 +1,40 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "count": 42,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:54Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "name": "orphan",
+        "namespace": "pvc-pending",
+        "resourceVersion": "1196",
+        "uid": "123b4a9c-da9c-4c66-94a2-d056d4636c51"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:16:08Z",
+      "message": "storageclass.storage.k8s.io \"does-not-exist\" not found",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:54Z",
+        "name": "orphan.18f1c7919b3aaa65",
+        "namespace": "pvc-pending",
+        "resourceVersion": "2831",
+        "uid": "ec0401ec-3503-475e-af6f-2c7311610eb3"
+      },
+      "reason": "ProvisioningFailed",
+      "reportingComponent": "persistentvolume-controller",
+      "reportingInstance": "",
+      "source": {
+        "component": "persistentvolume-controller"
+      },
+      "type": "Warning"
+    }
+  ],
+  "kind": "List",
+  "metadata": {
+    "resourceVersion": ""
+  }
+}

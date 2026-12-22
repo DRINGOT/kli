@@ -1,0 +1,205 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:53Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": "badimage",
+        "namespace": "imagepull",
+        "resourceVersion": "1062",
+        "uid": "b432c1f0-0bb4-4a4c-b459-a50ecf872d30"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:53Z",
+      "message": "Successfully assigned imagepull/badimage to kli-test-worker",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:53Z",
+        "name": "badimage.18f1c79168871284",
+        "namespace": "imagepull",
+        "resourceVersion": "1064",
+        "uid": "db8d654a-8335-4d12-a566-45d218068041"
+      },
+      "reason": "Scheduled",
+      "reportingComponent": "default-scheduler",
+      "reportingInstance": "",
+      "source": {
+        "component": "default-scheduler"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 5,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:54Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "badimage",
+        "namespace": "imagepull",
+        "resourceVersion": "1063",
+        "uid": "b432c1f0-0bb4-4a4c-b459-a50ecf872d30"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:09:03Z",
+      "message": "Pulling image \"registry.invalid/kli/does-not-exist:v0\"",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:54Z",
+        "name": "badimage.18f1c791a563e1da",
+        "namespace": "imagepull",
+        "resourceVersion": "2024",
+        "uid": "dc82717c-4d38-4813-98fd-61227dea8055"
+      },
+      "reason": "Pulling",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 5,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:01Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "badimage",
+        "namespace": "imagepull",
+        "resourceVersion": "1063",
+        "uid": "b432c1f0-0bb4-4a4c-b459-a50ecf872d30"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:09:03Z",
+      "message": "Failed to pull image \"registry.invalid/kli/does-not-exist:v0\": failed to pull and unpack image \"registry.invalid/kli/does-not-exist:v0\": failed to resolve reference \"registry.invalid/kli/does-not-exist:v0\": failed to do request: Head \"https://registry.invalid/v2/kli/does-not-exist/manifests/v0\": dial tcp: lookup registry.invalid on 192.168.65.254:53: no such host",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:01Z",
+        "name": "badimage.18f1c79345b19825",
+        "namespace": "imagepull",
+        "resourceVersion": "2025",
+        "uid": "d593b2f8-bcfc-4354-a9e3-268031880f34"
+      },
+      "reason": "Failed",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Warning"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 5,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:01Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "badimage",
+        "namespace": "imagepull",
+        "resourceVersion": "1063",
+        "uid": "b432c1f0-0bb4-4a4c-b459-a50ecf872d30"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:09:03Z",
+      "message": "Error: ErrImagePull",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:01Z",
+        "name": "badimage.18f1c79345b4041a",
+        "namespace": "imagepull",
+        "resourceVersion": "2028",
+        "uid": "1187a1a9-ca96-4ee8-ae0f-12eb2e849c3b"
+      },
+      "reason": "Failed",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Warning"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 41,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:02Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "badimage",
+        "namespace": "imagepull",
+        "resourceVersion": "1063",
+        "uid": "b432c1f0-0bb4-4a4c-b459-a50ecf872d30"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:15:54Z",
+      "message": "Back-off pulling image \"registry.invalid/kli/does-not-exist:v0\"",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:02Z",
+        "name": "badimage.18f1c7936982d899",
+        "namespace": "imagepull",
+        "resourceVersion": "2799",
+        "uid": "15414c83-b7be-4baf-8265-a819dfb0f385"
+      },
+      "reason": "BackOff",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 42,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:06:02Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "badimage",
+        "namespace": "imagepull",
+        "resourceVersion": "1063",
+        "uid": "b432c1f0-0bb4-4a4c-b459-a50ecf872d30"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:16:07Z",
+      "message": "Error: ImagePullBackOff",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:06:02Z",
+        "name": "badimage.18f1c79369880384",
+        "namespace": "imagepull",
+        "resourceVersion": "2826",
+        "uid": "92dc0c2a-0540-4d0b-ad5d-710cd2d01a96"
+      },
+      "reason": "Failed",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker"
+      },
+      "type": "Warning"
+    }
+  ],
+  "kind": "List",
+  "metadata": {
+    "resourceVersion": ""
+  }
+}

@@ -1,0 +1,5 @@
+title=ImagePullBackOff: no se puede descargar la imagen
+summary=El kubelet no puede descargar {image}. El error exacto del registro está en el evento "Failed" del pod.
+cause=Errata en el nombre de la imagen o en el tag, o el tag no existe
+cause=Registro privado sin imagePullSecret (o con uno incorrecto)
+cause=El nodo no puede llegar al registro (DNS, firewall, proxy, límite de peticiones)

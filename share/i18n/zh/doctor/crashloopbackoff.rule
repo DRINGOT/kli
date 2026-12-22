@@ -1,0 +1,6 @@
+title=CrashLoopBackOff：容器启动、退出，然后以逐渐增加的延迟被重启
+summary=容器 {container} 不断退出。Kubernetes 以最长 5 分钟的回退延迟重启它；原因在上一次运行的日志中。
+cause=应用在启动时退出（配置错误、缺少环境变量、依赖不可达）：查看上一次运行的日志
+cause=Pod spec 中的 command 或 args 错误，导致进程立即结束
+cause=存活探针杀死了启动过慢的容器（检查 "Killing" 事件）
+cause=进程因内存超限被杀死（退出码 137）：参见 OOMKilled 规则

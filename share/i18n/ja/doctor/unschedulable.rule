@@ -1,0 +1,5 @@
+title=Unschedulable: このPodを実行できるノードがない
+summary=スケジューラーは、このPodの条件を満たすノードを見つけられませんでした。そのメッセージには、理由ごとに除外されたノードの数が表示されます。
+cause=どのノードにも空きのCPUまたはメモリが足りない
+cause=nodeSelector、Node Affinity、またはTaintがすべてのノードを除外している
+cause=ボリューム、ポート、またはトポロジーの制約を満たせない

@@ -1,0 +1,5 @@
+title=Non planifiable : aucun nœud ne peut faire tourner ce pod
+summary=Le scheduler n'a trouvé aucun nœud qui convienne au pod. Son message indique, par raison, combien de nœuds ont été écartés.
+cause=Pas assez de CPU ou de mémoire libre sur aucun nœud
+cause=nodeSelector, node affinity ou taints excluent tous les nœuds
+cause=Une contrainte de volume, de port ou de topologie ne peut pas être satisfaite

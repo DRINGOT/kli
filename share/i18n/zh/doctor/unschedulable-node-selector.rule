@@ -1,0 +1,5 @@
+title=Unschedulable：没有节点匹配 Pod 的 nodeSelector / 节点亲和性
+summary=Pod 要求的节点标签（nodeSelector 或亲和性）没有任何可调度节点具备。
+cause=nodeSelector / 亲和性的标签键或值拼写错误
+cause=目标节点池不存在、已缩容到零，或其节点缺少该标签
+cause=在当前已有的 Pod 下，必需的 Pod（反）亲和性无法满足

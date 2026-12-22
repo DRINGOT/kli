@@ -1,0 +1,5 @@
+title=GKE 自动扩缩器：扩容失败，超出 Compute Engine 配额
+summary=集群自动扩缩器尝试为此 Pod 添加节点，但项目达到了 Compute Engine 配额上限。
+cause=区域 CPU、使用中的 IP 地址或永久性磁盘配额已用尽
+cause=特定机器系列（GPU、C3、N2D...）的配额太低
+cause=同一项目中的其他集群或团队占用了配额

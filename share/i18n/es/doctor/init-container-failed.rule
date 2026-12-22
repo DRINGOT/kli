@@ -1,0 +1,5 @@
+title=Init container con fallos: el pod nunca llega a sus contenedores principales
+summary=El init container {container} termina con un error. Los contenedores principales siguen en PodInitializing hasta que todos los init containers terminan con éxito.
+cause=La propia tarea de inicialización falla (migración, espera de una dependencia, descarga): lee sus logs
+cause=Comando o args incorrectos para el init container
+cause=Una dependencia que espera el init container no está accesible

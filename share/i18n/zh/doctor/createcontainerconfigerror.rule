@@ -1,0 +1,5 @@
+title=CreateContainerConfigError：无法构建容器配置
+summary=kubelet 无法组装容器 {container} 的配置；等待消息会指出哪个引用有问题。
+cause=env / envFrom 引用的 ConfigMap 或 Secret 在命名空间 {ns} 中不存在
+cause=ConfigMap 或 Secret 中缺少被引用的键
+cause=此容器的 securityContext 或卷 subPath 无效

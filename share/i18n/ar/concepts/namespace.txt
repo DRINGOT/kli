@@ -1,0 +1,8 @@
+Namespace (ns) · v1 (مساحة أسماء)
+
+نطاق مسمى داخل كتلة واحدة: الأسماء فريدة لكل namespace،
+وتطبق RBAC والحصص وسياسات الشبكة عادة لكل
+namespace. الـ Nodes والـ PersistentVolumes لا تنتمي إلى أي namespace.
+
+راقب: kubectl -n <namespace>؛ حذفه يحذف كل ما بداخله.
+Docs: https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/

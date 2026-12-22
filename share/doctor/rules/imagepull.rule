@@ -1,0 +1,13 @@
+id=imagepull
+title=ImagePullBackOff: the image cannot be pulled
+priority=50
+match_kind=pod
+match_status=^(Init:)?(ImagePullBackOff|ErrImagePull|ErrImageNeverPull|InvalidImageName)$
+summary=The kubelet cannot pull {image}. The exact registry error is in the "Failed" event of the pod.
+cause=Typo in the image name or tag, or the tag does not exist
+cause=Private registry without (or with a wrong) imagePullSecret
+cause=The node cannot reach the registry (DNS, firewall, proxy, rate limit)
+command=kubectl describe pod {pod} -n {ns}
+command=kubectl get events -n {ns} --field-selector involvedObject.name={pod}
+command=kubectl get pod {pod} -n {ns} -o jsonpath='{.spec.containers[*].image}{"\n"}{.spec.imagePullSecrets}'
+learn_more=https://kubernetes.io/docs/concepts/containers/images/

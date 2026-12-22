@@ -1,0 +1,6 @@
+[
+  {
+    "backend": "https://www.googleapis.com/compute/v1/projects/proj/zones/europe-west4-a/networkEndpointGroups/k8s1-1a2b3c4d-gke-gateway-dead-svc-80-9c8d7e6f",
+    "status": {"kind": "compute#backendServiceGroupHealth"}
+  }
+]

@@ -1,0 +1,936 @@
+#!/usr/bin/env bash
+# kli-doctor - Rule-based diagnosis of a failing pod, workload, Job or PVC
+#
+# Pipeline (identical for the live and the offline path):
+#   evidence -> records (@tag TSV) -> facts (tag TSV) -> rule matching -> report
+# Live evidence is read with kubectl jsonpath (no jq needed). Offline evidence
+# (--from-dir) is captured JSON converted to the same records with jq.
+# Rule format: doctor/README.md.
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+
+DOC_LOG_TAIL=200
+DOC_MAX_COMMANDS=10
+DOC_KINDS="pods deployments statefulsets daemonsets replicasets rollouts jobs persistentvolumeclaims"
+DOC_FALLBACK_URL="https://kubernetes.io/docs/tasks/debug/debug-application/"
+kli_tv DOC_RERUN doctor.rerun "run the diagnosis again"; DOC_RERUN="↻ $DOC_RERUN"
+
+# --- RECORDS: live extraction (kubectl jsonpath) ---
+# The message is always the last field: it is the only one that may contain
+# tabs or newlines, and doc_facts folds continuation lines back into it.
+DOC_JP_CST='{.name}{"\t"}{.image}{"\t"}{.ready}{"\t"}{.restartCount}{"\t"}{.state.waiting.reason}{"\t"}{.state.terminated.reason}{"\t"}{.state.terminated.exitCode}{"\t"}{.lastState.terminated.reason}{"\t"}{.lastState.terminated.exitCode}{"\t"}{.state.running.startedAt}{"\t"}{.state.waiting.message}{"\n"}'
+DOC_JP_COND='{range .status.conditions[*]}{"@cond\t"}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'
+DOC_JP_POD='{"@pod\t"}{.metadata.name}{"\t"}{.metadata.namespace}{"\t"}{.status.phase}{"\t"}{.status.reason}{"\t"}{.spec.nodeName}{"\t"}{.spec.serviceAccountName}{"\t"}{.metadata.labels.pod-template-hash}{"\t"}{.status.message}{"\n"}{range .metadata.ownerReferences[*]}{"@owner\t"}{.kind}{"\t"}{.name}{"\n"}{end}'"$DOC_JP_COND"'{range .status.initContainerStatuses[*]}{"@ics\t"}'"$DOC_JP_CST"'{end}{range .status.containerStatuses[*]}{"@cs\t"}'"$DOC_JP_CST"'{end}{range .spec.containers[*]}{"@spec\t"}{.name}{"\t"}{.image}{"\n"}{end}{range .spec.volumes[*]}{"@vol\t"}{.persistentVolumeClaim.claimName}{"\n"}{end}'
+DOC_JP_EVENTS='{range .items[*]}{"@ev\t"}{.type}{"\t"}{.reason}{"\t"}{.count}{"\t"}{.message}{"\n"}{end}'
+DOC_JP_PVC='{"@pvc\t"}{.metadata.name}{"\t"}{.metadata.namespace}{"\t"}{.status.phase}{"\t"}{.spec.storageClassName}{"\t"}{.spec.volumeName}{"\n"}'
+DOC_JP_NSPVC='{range .items[*]}{"@nspvc\t"}{.metadata.name}{"\t"}{.status.phase}{"\n"}{end}'
+DOC_JP_JOB='{"@job\t"}{.metadata.name}{"\t"}{.metadata.namespace}{"\t"}{.status.failed}{"\t"}{.status.succeeded}{"\t"}{.status.active}{"\n"}'"$DOC_JP_COND"
+
+# --- RECORDS: offline extraction (jq on captured JSON) ---
+# Must emit exactly what the jsonpath templates above emit.
+# shellcheck disable=SC2016
+DOC_JQ='
+def s: if . == null then "" else (tostring | gsub("[\t\r\n]+"; " ")) end;
+def rec(f): f | map(s) | join("\t");
+def conds: .status.conditions[]? | rec(["@cond", .type, .status, .reason, .message]);
+def cst(t): rec([t, .name, .image, .ready, .restartCount, .state.waiting.reason,
+    .state.terminated.reason, .state.terminated.exitCode, .lastState.terminated.reason,
+    .lastState.terminated.exitCode, .state.running.startedAt, .state.waiting.message]);
+if $mode == "pod" then
+    rec(["@pod", .metadata.name, .metadata.namespace, .status.phase, .status.reason, .spec.nodeName,
+        .spec.serviceAccountName, (.metadata.labels // {})["pod-template-hash"], .status.message]),
+    (.metadata.ownerReferences[]? | rec(["@owner", .kind, .name])),
+    conds,
+    (.status.initContainerStatuses[]? | cst("@ics")),
+    (.status.containerStatuses[]? | cst("@cs")),
+    (.spec.containers[]? | rec(["@spec", .name, .image])),
+    (.spec.volumes[]? | rec(["@vol", .persistentVolumeClaim.claimName]))
+elif $mode == "events" then
+    .items[]? | rec(["@ev", .type, .reason, .count, .message])
+elif $mode == "pvc" then
+    rec(["@pvc", .metadata.name, .metadata.namespace, .status.phase, .spec.storageClassName, .spec.volumeName])
+elif $mode == "nspvc" then
+    .items[]? | rec(["@nspvc", .metadata.name, .status.phase])
+elif $mode == "job" then
+    rec(["@job", .metadata.name, .metadata.namespace, .status.failed, .status.succeeded, .status.active]), conds
+else empty end'
+
+# --- FACTS ---
+# stdin: records. stdout: "tag<TAB>value" facts, the only thing rules see.
+doc_facts() {
+    awk '
+    BEGIN { FS = "\t" }
+    function emit(tag, val) { if (val != "") print tag "\t" val }
+    function rest(f, n, from,   i, out) {
+        out = f[from]
+        for (i = from + 1; i <= n; i++) out = out " " f[i]
+        return out
+    }
+    function container(f, n, pre,   score, ec) {
+        emit("status", (f[6] != "") ? pre f[6] : "")
+        # A finished init container is the normal case, not a symptom.
+        if (!(pre != "" && f[7] == "Completed")) emit("status", (f[7] != "") ? pre f[7] : "")
+        if (!(pre != "" && f[9] == "Completed")) emit("status", (f[9] != "") ? pre f[9] : "")
+        emit("message", rest(f, n, 12))
+        # Synthetic status: between two back-offs a crash-looping container is
+        # briefly "terminated" or "running, not ready" instead of CrashLoopBackOff.
+        if (f[5] + 0 > 0 && ((f[7] != "" && f[8] + 0 != 0) || (f[11] != "" && f[4] == "false" && f[10] + 0 != 0)))
+            emit("status", pre "CrashLooping")
+        score = 0; ec = ""
+        if (f[6] != "" && f[6] != "PodInitializing" && f[6] != "ContainerCreating") score = 3
+        if (f[7] != "" && f[8] + 0 != 0) { score = 3; ec = f[8] }
+        if (score < 2 && f[9] != "" && f[10] + 0 != 0) score = 2
+        if (ec == "" && f[10] + 0 != 0) ec = f[10]
+        if (score == 0 && pre == "" && f[4] == "false" && f[7] != "Completed") score = 1
+        if (score > best) {
+            best = score; cul = f[2]; crest = f[5]; cec = ec
+            cstarted = (f[11] != "" || f[7] != "" || f[9] != "" || f[5] + 0 > 0) ? "1" : ""
+        }
+        if (first == "" && pre == "") {
+            first = f[2]; frest = f[5]
+            fstarted = (f[11] != "" || f[7] != "" || f[5] + 0 > 0) ? "1" : ""
+        }
+    }
+    function handle(line,   f, n, t) {
+        n = split(line, f, "\t"); t = f[1]
+        if (t == "@job") {
+            if (kind == "") { kind = "job"; name = f[2]; ns = f[3] }
+            job = f[2]
+        } else if (t == "@pvc") {
+            if (kind == "") { kind = "pvc"; name = f[2]; ns = f[3] }
+            pvc = f[2]; emit("status", f[4]); emit("storageclass", f[5])
+        } else if (t == "@pod") {
+            if (kind == "") { kind = "pod"; name = f[2]; ns = f[3] }
+            pod = f[2]; phase = f[4]; node = f[6]; sa = f[7]; hash = f[8]
+            emit("status", f[4]); emit("status", f[5]); emit("message", rest(f, n, 9))
+        } else if (t == "@owner") {
+            if (f[2] == "ReplicaSet" && hash != "" && f[3] ~ ("-" hash "$"))
+                workload = "deployment/" substr(f[3], 1, length(f[3]) - length(hash) - 1)
+            else if (f[2] != "Node")
+                workload = tolower(f[2]) "/" f[3]
+        } else if (t == "@cond") {
+            emit("condition", f[2] "=" f[3] ":" f[4]); emit("message", rest(f, n, 5))
+        } else if (t == "@ics") {
+            container(f, n, "Init:")
+        } else if (t == "@cs") {
+            container(f, n, "")
+        } else if (t == "@spec") {
+            if (spec1 == "") spec1 = f[2]
+            image[f[2]] = f[3]
+        } else if (t == "@vol") {
+            if (f[2] != "") claims[++nclaims] = f[2]
+        } else if (t == "@nspvc") {
+            haspvcs = 1; pvcphase[f[2]] = f[3]
+        } else if (t == "@ev") {
+            if (f[3] != "") print "event\t" f[3] "\t" ((n >= 5 && f[5] != "") ? rest(f, n, 5) : "-")
+        }
+    }
+    /^@(pod|owner|cond|ics|cs|spec|vol|ev|pvc|nspvc|job)\t/ { if (buf != "") handle(buf); buf = $0; next }
+    { if (buf != "") buf = buf " " $0 }
+    END {
+        if (buf != "") handle(buf)
+        emit("kind", kind); emit("name", name); emit("ns", ns)
+        emit("pod", pod); emit("node", node); emit("sa", sa); emit("job", job)
+        emit("workload", workload)
+        if (cul == "") { cul = first; crest = frest; cstarted = fstarted }
+        if (cul == "") cul = spec1
+        emit("container", cul); emit("image", image[cul])
+        emit("restarts", crest); emit("exitcode", cec); emit("started", cstarted)
+        if (kind == "pod") emit("claims", (nclaims > 0 && phase == "Pending" && node == "") ? "1" : "")
+        # The claim a pending pod waits for: the first one that is not Bound.
+        for (i = 1; i <= nclaims && pvc == ""; i++) {
+            if (!haspvcs) { pvc = claims[i] }
+            else if (!(claims[i] in pvcphase)) { pvc = claims[i]; emit("pvcphase", "NotFound") }
+            else if (pvcphase[claims[i]] != "Bound") { pvc = claims[i]; emit("pvcphase", pvcphase[claims[i]]) }
+        }
+        if (pvc == "" && nclaims > 0) pvc = claims[1]
+        emit("pvc", pvc)
+    }'
+}
+
+# Loads a facts file into F_* variables.
+# shellcheck disable=SC2034  # scalars are read indirectly by doc_fill (${!v})
+doc_load_facts() {
+    local tag a b
+    F_kind=""; F_name=""; F_ns=""; F_pod=""; F_node=""; F_sa=""; F_job=""; F_workload=""
+    F_container=""; F_image=""; F_restarts=""; F_exitcode=""; F_started=""; F_claims=""
+    F_pvc=""; F_pvcphase=""; F_storageclass=""
+    F_status=(); F_cond=(); F_message=(); F_evr=(); F_evm=()
+    while IFS=$'\t' read -r tag a b; do
+        case "$tag" in
+            status)    F_status+=("$a") ;;
+            condition) F_cond+=("$a") ;;
+            message)   F_message+=("$a${b:+ $b}") ;;
+            event)     F_evr+=("$a"); F_evm+=("$b") ;;
+            kind|name|ns|pod|node|sa|job|workload|container|image|restarts|exitcode|started|claims|pvc|pvcphase|storageclass)
+                printf -v "F_$tag" '%s' "$a" ;;
+        esac
+    done < "$1"
+}
+
+# --- RULES ---
+# Rule files are data: parsed line by line, never sourced or eval'd.
+doc_rule_load() {
+    local line key val
+    R_id=""; R_title=""; R_priority=0; R_summary=""; R_learn=""
+    R_causes=(); R_cmds=()
+    M_kind=""; M_status=""; M_cond=""; M_message=""; M_event=""; M_evmsg=""; M_log=""; M_text=""
+    [[ -r "$1" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        [[ "$line" == *=* ]] || continue
+        key="${line%%=*}"; val="${line#*=}"
+        key="${key#"${key%%[![:space:]]*}"}"; key="${key%"${key##*[![:space:]]}"}"
+        val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
+        case "$key" in
+            id)          R_id="$val" ;;
+            title)       R_title="$val" ;;
+            summary)     R_summary="$val" ;;
+            learn_more)  R_learn="$val" ;;
+            priority)    [[ "$val" =~ ^[0-9]+$ ]] && R_priority="$val" ;;
+            cause)       R_causes+=("$val") ;;
+            command)     R_cmds+=("$val") ;;
+            match_kind)          M_kind="$val" ;;
+            match_status)        M_status="$val" ;;
+            match_condition)     M_cond="$val" ;;
+            match_message)       M_message="$val" ;;
+            match_event)         M_event="$val" ;;
+            match_event_message) M_evmsg="$val" ;;
+            match_log)           M_log="$val" ;;
+            match_text)          M_text="$val" ;;
+        esac
+    done < "$1"
+    [[ -n "$R_id" ]] || return 1
+    doc_rule_l10n
+    return 0
+}
+
+# Title, summary and causes in the interface language, from
+# share/i18n/<lang>/doctor/<id>.rule (same keys). Matching and commands stay
+# in the English rule: they are about kubectl output, not about the reader.
+doc_rule_l10n() {
+    local f line key val causes=()
+    [[ "${KLI_LANG_ACTIVE:-en}" == "en" ]] && return 0
+    f="$KLI_DATA_DIR/i18n/$KLI_LANG_ACTIVE/doctor/$R_id.rule"
+    [[ -r "$f" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+        [[ "$line" == *=* ]] || continue
+        key="${line%%=*}"; val="${line#*=}"
+        case "$key" in
+            title)   R_title="$val" ;;
+            summary) R_summary="$val" ;;
+            cause)   causes+=("$val") ;;
+        esac
+    done < "$f"
+    [[ ${#causes[@]} -gt 0 ]] && R_causes=("${causes[@]}")
+    return 0
+}
+
+# doc_any REGEX VALUE...: first value matching the ERE goes to DOC_HIT.
+doc_any() {
+    local re="$1" v
+    shift
+    for v in "$@"; do
+        if [[ "$v" =~ $re ]]; then DOC_HIT="$v"; return 0; fi
+    done
+    return 1
+}
+
+doc_grep_logs() {
+    local re="$1" f
+    shift
+    for f in "$@"; do
+        [[ -s "$f" ]] || continue
+        DOC_HIT=$(grep -E -m 1 -e "$re" "$f" 2>/dev/null) && [[ -n "$DOC_HIT" ]] && return 0
+    done
+    return 1
+}
+
+# Evaluates the loaded rule against the loaded facts. All match_* keys of a
+# rule are ANDed. DOC_EVIDENCE receives one line per satisfied key.
+doc_rule_matches() {
+    local i hit=0 n
+    DOC_EVIDENCE=()
+    if [[ -n "$M_kind" ]]; then
+        [[ "$F_kind" =~ ^($M_kind)$ ]] || return 1
+    fi
+    if [[ -n "$M_status" ]]; then
+        doc_any "$M_status" "${F_status[@]}" || return 1
+        DOC_EVIDENCE+=("status: $DOC_HIT")
+    fi
+    if [[ -n "$M_cond" ]]; then
+        doc_any "$M_cond" "${F_cond[@]}" || return 1
+        DOC_EVIDENCE+=("condition: $DOC_HIT")
+    fi
+    if [[ -n "$M_message" ]]; then
+        doc_any "$M_message" "${F_message[@]}" || return 1
+        DOC_EVIDENCE+=("message: $DOC_HIT")
+    fi
+    # Reason and message regexes must hit the SAME event.
+    if [[ -n "$M_event$M_evmsg" ]]; then
+        n=${#F_evr[@]}
+        for (( i = 0; i < n; i++ )); do
+            if [[ -n "$M_event" ]]; then [[ "${F_evr[$i]}" =~ $M_event ]] || continue; fi
+            if [[ -n "$M_evmsg" ]]; then [[ "${F_evm[$i]}" =~ $M_evmsg ]] || continue; fi
+            hit=1
+            DOC_EVIDENCE+=("event ${F_evr[$i]}: ${F_evm[$i]}")
+            break
+        done
+        [[ $hit -eq 1 ]] || return 1
+    fi
+    if [[ -n "$M_log" ]]; then
+        doc_grep_logs "$M_log" "$DOC_EVID/logs-previous.txt" "$DOC_EVID/logs.txt" || return 1
+        DOC_EVIDENCE+=("log: $DOC_HIT")
+    fi
+    if [[ -n "$M_text" ]]; then
+        if doc_any "$M_text" "${F_message[@]}"; then DOC_EVIDENCE+=("message: $DOC_HIT")
+        elif doc_any "$M_text" "${F_evm[@]}"; then DOC_EVIDENCE+=("event: $DOC_HIT")
+        elif doc_grep_logs "$M_text" "$DOC_EVID/logs-previous.txt" "$DOC_EVID/logs.txt"; then DOC_EVIDENCE+=("log: $DOC_HIT")
+        elif doc_grep_logs "$M_text" "$DOC_EVID/describe.txt"; then DOC_EVIDENCE+=("describe: ${DOC_HIT#"${DOC_HIT%%[![:space:]]*}"}")
+        else return 1
+        fi
+    fi
+    # A rule with no match_* key (or only match_kind) never fires.
+    [[ ${#DOC_EVIDENCE[@]} -gt 0 ]]
+}
+
+doc_gke_rules_on() {
+    case "${KLI_DOCTOR_GKE:-}" in
+        1) return 0 ;;
+        0) return 1 ;;
+    esac
+    # Offline mode must not reach a cluster.
+    [[ -n "${DOC_FROM_DIR:-}" ]] && return 1
+    kli_cluster_is_gke
+}
+
+# Rule files in load order. User rules ($KLI_CONFIG_DIR/doctor/rules) come last.
+doc_rule_files() {
+    local f dirs=("$KLI_DATA_DIR/doctor/rules")
+    doc_gke_rules_on && dirs+=("$KLI_DATA_DIR/doctor/rules/gke")
+    dirs+=("$KLI_CONFIG_DIR/doctor/rules")
+    for f in "${dirs[@]}"; do
+        [[ -d "$f" ]] || continue
+        find "$f" -maxdepth 1 -type f -name '*.rule' 2>/dev/null | LC_ALL=C sort
+    done
+}
+
+# Prints the matching rule files, best first (priority desc, then load order).
+doc_rank() {
+    local f seq=0
+    while IFS= read -r f; do
+        seq=$((seq + 1))
+        doc_rule_load "$f" || continue
+        doc_rule_matches || continue
+        printf '%s\t%s\t%s\n' "$R_priority" "$seq" "$f"
+    done < <(doc_rule_files) | sort -t "$(printf '\t')" -k1,1nr -k2,2n | cut -f3
+}
+
+# --- COMMANDS ---
+# Fills {placeholders} in $1. Returns 1 when one stayed unresolved; it is then
+# rendered as <name> so the user sees what to fill in.
+doc_fill() {
+    local s="$1" k v rc=0
+    for k in pod ns container node pvc workload job sa image name kind storageclass project location cluster; do
+        [[ "$s" == *"{$k}"* ]] || continue
+        case "$k" in
+            project)  v="$KLI_GKE_PROJECT" ;;
+            location) v="$KLI_GKE_LOCATION" ;;
+            cluster)  v="$KLI_GKE_CLUSTER" ;;
+            *)        v="F_$k"; v="${!v}" ;;
+        esac
+        if [[ -z "$v" ]]; then v="<$k>"; rc=1; fi
+        s="${s//\{$k\}/$v}"
+    done
+    DOC_FILLED="$s"
+    return $rc
+}
+
+# Splits a rule command into DOC_ARGV without eval. Only quotes are honoured;
+# any shell operator makes the command non-runnable (print-only).
+doc_split_cmd() {
+    local s="$1" i c q="" cur="" has=0
+    DOC_ARGV=()
+    for (( i = 0; i < ${#s}; i++ )); do
+        c="${s:$i:1}"
+        if [[ -n "$q" ]]; then
+            if [[ "$c" == "$q" ]]; then q=""; else cur="$cur$c"; fi
+            continue
+        fi
+        case "$c" in
+            \'|\") q="$c"; has=1 ;;
+            ' ')
+                if [[ $has -eq 1 || -n "$cur" ]]; then DOC_ARGV+=("$cur"); fi
+                cur=""; has=0 ;;
+            '|'|';'|'&'|'<'|'>'|'`'|'$') return 1 ;;
+            *) cur="$cur$c" ;;
+        esac
+    done
+    [[ -n "$q" ]] && return 1
+    if [[ $has -eq 1 || -n "$cur" ]]; then DOC_ARGV+=("$cur"); fi
+    [[ ${#DOC_ARGV[@]} -gt 0 ]]
+}
+
+# Only kubectl is ever executed; gcloud and friends are shown for copy/paste.
+doc_cmd_runnable() {
+    doc_split_cmd "$1" || return 1
+    [[ "${DOC_ARGV[0]}" == "kubectl" ]]
+}
+
+doc_cmd_verb() {
+    if [[ "${DOC_ARGV[1]:-}" == "rollout" ]]; then
+        printf '%s' "rollout ${DOC_ARGV[2]:-}"
+    else
+        printf '%s' "${DOC_ARGV[1]:-}"
+    fi
+}
+
+# Runs one selected next-command through kli_run (audited).
+doc_run_cmd() {
+    local cmd="$1" verb
+    if ! doc_cmd_runnable "$cmd"; then
+        echo -e "${Y}${ICON_INFO}${NC} $(kli_t doctor.copy_paste "Not run by kli, copy/paste it yourself"):\n\n  $cmd"
+        return 0
+    fi
+    verb=$(doc_cmd_verb)
+    kli_guard_mutation "$verb" || return 3
+    if kli_is_mutating "$verb"; then
+        kli_confirm "${F_kind:-object}/${F_name:-$verb}" "Run this mutating command?" || return 1
+    fi
+    kli_run "${DOC_ARGV[@]}"
+}
+
+# --- DIAGNOSIS ---
+doc_display_kind() {
+    case "$1" in
+        pod) printf 'pods' ;;
+        pvc) printf 'persistentvolumeclaims' ;;
+        job) printf 'jobs' ;;
+        *)   printf '%s' "$1" ;;
+    esac
+}
+
+doc_add_cmd() {
+    local c
+    [[ ${#DOC_CMDS[@]} -ge $DOC_MAX_COMMANDS ]] && return 0
+    # A kubectl command that still has a hole would fail or hit the wrong object.
+    if ! doc_fill "$1"; then
+        [[ "$DOC_FILLED" == kubectl\ * ]] && return 0
+    fi
+    for c in "${DOC_CMDS[@]}"; do [[ "$c" == "$DOC_FILLED" ]] && return 0; done
+    DOC_CMDS+=("$DOC_FILLED")
+}
+
+# Builds the report from $DOC_EVID/facts. Sets DOC_CMDS, DOC_TOP_ID,
+# DOC_TOP_TITLE and writes DOC_HEAD (machine lines) and DOC_BODY (sections).
+doc_diagnose() {
+    local files=() f c i n top_summary="" top_learn="" state
+    local top_causes=() top_evidence=() others=()
+    doc_load_facts "$DOC_EVID/facts"
+    kli_gke_parse_context >/dev/null 2>&1
+    DOC_CMDS=(); kli_tv DOC_TOP_TITLE doctor.no_match "No known failure pattern matched"
+    while IFS= read -r f; do [[ -n "$f" ]] && files+=("$f"); done < <(doc_rank)
+
+    DOC_HEAD="TARGET"$'\t'"$(doc_display_kind "$F_kind")/$F_name"$'\t'"$F_ns"$'\n'
+    [[ -n "${DOC_RESOLVED:-}" ]] && DOC_HEAD="${DOC_HEAD}RESOLVED"$'\t'"$DOC_RESOLVED"$'\n'
+
+    n=${#files[@]}
+    for (( i = 0; i < n; i++ )); do
+        doc_rule_load "${files[$i]}" || continue
+        doc_fill "$R_title"; R_title="$DOC_FILLED"
+        DOC_HEAD="${DOC_HEAD}RULE"$'\t'"$R_id"$'\t'"$R_title"$'\n'
+        if [[ $i -eq 0 ]]; then
+            doc_rule_matches
+            DOC_TOP_TITLE="$R_title"
+            doc_fill "$R_summary"; top_summary="$DOC_FILLED"; top_learn="$R_learn"
+            top_causes=("${R_causes[@]}"); top_evidence=("${DOC_EVIDENCE[@]}")
+        else
+            others+=("$R_title ($R_id)")
+        fi
+        for c in "${R_cmds[@]}"; do doc_add_cmd "$c"; done
+    done
+    if [[ $n -eq 0 ]]; then
+        DOC_HEAD="${DOC_HEAD}RULE"$'\t'"none"$'\t'"$DOC_TOP_TITLE"$'\n'
+        doc_add_cmd "kubectl describe {kind} {name} -n {ns}"
+        doc_add_cmd "kubectl get events -n {ns} --field-selector involvedObject.name={name}"
+        [[ -n "$F_pod" ]] && doc_add_cmd "kubectl logs {pod} -n {ns} -c {container} --tail=100"
+        top_learn="$DOC_FALLBACK_URL"
+    fi
+
+    DOC_BODY="${B}$(kli_t doctor.diagnosis Diagnosis)${NC}"$'\n'
+    DOC_BODY="$DOC_BODY  ${B}$DOC_TOP_TITLE${NC}"$'\n'
+    [[ -n "$top_summary" ]] && DOC_BODY="$DOC_BODY  $top_summary"$'\n'
+    [[ -n "${DOC_NOTE:-}" ]] && DOC_BODY="$DOC_BODY  ${D}$DOC_NOTE${NC}"$'\n'
+    state="${F_status[*]}"
+    DOC_BODY="$DOC_BODY  ${D}$(kli_t doctor.evidence Evidence):${NC}"$'\n'
+    for c in "${top_evidence[@]}"; do
+        DOC_BODY="$DOC_BODY    ${c:0:400}"$'\n'
+    done
+    DOC_BODY="$DOC_BODY    state: ${state:-unknown}"
+    [[ -n "$F_container" && -n "$F_restarts" ]] && \
+        DOC_BODY="$DOC_BODY; container $F_container, $F_restarts restart(s)${F_exitcode:+, last exit code $F_exitcode}"
+    [[ -n "$F_pvc" && -n "$F_pvcphase" ]] && DOC_BODY="$DOC_BODY; PVC $F_pvc is $F_pvcphase"
+    DOC_BODY="$DOC_BODY"$'\n'
+    if [[ ${#others[@]} -gt 0 ]]; then
+        DOC_BODY="$DOC_BODY  ${D}$(kli_t doctor.also_matched "Also matched"):${NC}"$'\n'
+        for c in "${others[@]}"; do DOC_BODY="$DOC_BODY    - $c"$'\n'; done
+    fi
+
+    DOC_BODY="$DOC_BODY"$'\n'"${B}$(kli_t doctor.causes "Likely causes (ranked)")${NC}"$'\n'
+    if [[ ${#top_causes[@]} -eq 0 ]]; then
+        DOC_BODY="$DOC_BODY  $(kli_t doctor.no_cause "(none: no rule matched, inspect with the commands below)")"$'\n'
+    fi
+    i=0
+    for c in "${top_causes[@]}"; do
+        i=$((i + 1))
+        doc_fill "$c"
+        DOC_BODY="$DOC_BODY  $i. $DOC_FILLED"$'\n'
+    done
+
+    DOC_BODY="$DOC_BODY"$'\n'"${B}$(kli_t doctor.next "Next commands")${NC}"$'\n'
+    for c in "${DOC_CMDS[@]}"; do
+        if doc_cmd_runnable "$c"; then
+            DOC_BODY="$DOC_BODY  ${CY}$c${NC}"$'\n'
+        else
+            DOC_BODY="$DOC_BODY  $c    ${D}# $(kli_t doctor.not_run "not run by kli")${NC}"$'\n'
+        fi
+    done
+    DOC_BODY="$DOC_BODY"$'\n'"${B}$(kli_t doctor.learn_more "Learn more")${NC}"$'\n'"  ${top_learn:-$DOC_FALLBACK_URL}"$'\n'
+}
+
+# --- EVIDENCE: offline ---
+# Layout of DIR is documented in doctor/README.md.
+doc_collect_dir() {
+    local dir="$1" rec="$DOC_EVID/records" f
+    if ! has_jq; then
+        echo "kli-doctor: --from-dir requires jq" >&2
+        return 2
+    fi
+    if [[ ! -d "$dir" ]]; then
+        echo "kli-doctor: no such evidence directory: $dir" >&2
+        return 2
+    fi
+    : > "$rec"
+    # job first: the first primary record decides what TARGET is.
+    [[ -r "$dir/job.json" ]] && jq -r --arg mode job "$DOC_JQ" "$dir/job.json" >> "$rec" 2>/dev/null
+    [[ -r "$dir/pod.json" ]] && jq -r --arg mode pod "$DOC_JQ" "$dir/pod.json" >> "$rec" 2>/dev/null
+    [[ -r "$dir/pvc.json" ]] && jq -r --arg mode pvc "$DOC_JQ" "$dir/pvc.json" >> "$rec" 2>/dev/null
+    [[ -r "$dir/pvcs.json" ]] && jq -r --arg mode nspvc "$DOC_JQ" "$dir/pvcs.json" >> "$rec" 2>/dev/null
+    [[ -r "$dir/events.json" ]] && jq -r --arg mode events "$DOC_JQ" "$dir/events.json" >> "$rec" 2>/dev/null
+    if [[ ! -s "$rec" ]]; then
+        echo "kli-doctor: no usable evidence in $dir (expected pod.json, job.json or pvc.json)" >&2
+        return 2
+    fi
+    for f in logs.txt logs-previous.txt describe.txt; do
+        [[ -r "$dir/$f" ]] && cp "$dir/$f" "$DOC_EVID/$f" 2>/dev/null
+    done
+    doc_facts < "$rec" > "$DOC_EVID/facts"
+}
+
+# --- EVIDENCE: live ---
+doc_fact() { awk -F'\t' -v t="$1" '$1 == t { print $2; exit }' "$2"; }
+
+doc_events() {
+    local out
+    if ! out=$(kubectl get events -n "$2" \
+        --field-selector "involvedObject.name=$1,involvedObject.kind=$3" \
+        -o "jsonpath=$DOC_JP_EVENTS" 2>/dev/null); then
+        DOC_NOTE="Events could not be read (missing permission?): event-based rules were skipped."
+        return 0
+    fi
+    [[ -n "$out" ]] && printf '%s\n' "$out" >> "$DOC_EVID/records"
+    return 0
+}
+
+# Pod evidence: pod + events, then at most 2 more calls (current and previous
+# logs, or the namespace PVCs when the pod is stuck on a claim).
+doc_collect_pod() {
+    local pod="$1" ns="$2" out peek="$DOC_EVID/peek" container
+    out=$(kubectl get pod "$pod" -n "$ns" -o "jsonpath=$DOC_JP_POD" 2>/dev/null)
+    [[ -z "$out" ]] && return 1
+    printf '%s\n' "$out" >> "$DOC_EVID/records"
+    printf '%s\n' "$out" | doc_facts > "$peek"
+    doc_events "$pod" "$ns" Pod
+    container=$(doc_fact container "$peek")
+    if [[ -n "$container" && -n "$(doc_fact started "$peek")" ]]; then
+        kubectl logs "$pod" -n "$ns" -c "$container" --tail="$DOC_LOG_TAIL" \
+            > "$DOC_EVID/logs.txt" 2>/dev/null
+        if [[ "$(doc_fact restarts "$peek")" -gt 0 ]] 2>/dev/null; then
+            kubectl logs "$pod" -n "$ns" -c "$container" --previous --tail="$DOC_LOG_TAIL" \
+                > "$DOC_EVID/logs-previous.txt" 2>/dev/null
+        fi
+    elif [[ -n "$(doc_fact claims "$peek")" ]]; then
+        out=$(kubectl get pvc -n "$ns" -o "jsonpath=$DOC_JP_NSPVC" 2>/dev/null)
+        [[ -n "$out" ]] && printf '%s\n' "$out" >> "$DOC_EVID/records"
+    fi
+    return 0
+}
+
+# Picks the unhealthiest pod from `kubectl get pods --no-headers` (stdin).
+doc_worst_pod() {
+    awk '{
+        split($2, r, "/")
+        score = $4 + 0
+        if ($3 != "Running" && $3 != "Completed" && $3 != "Succeeded") score += 100000
+        else if ($3 == "Running" && r[1] + 0 < r[2] + 0) score += 50000
+        if (best == "" || score > max) { best = $1; max = score }
+    } END { if (best != "") print best }'
+}
+
+# doc_collect_live KIND NAME NS. Returns 1 when the target does not exist.
+doc_collect_live() {
+    local kind="$1" name="$2" ns="$3" out sel pod
+    : > "$DOC_EVID/records"
+    DOC_RESOLVED=""; DOC_NOTE=""
+    case "$kind" in
+        pods)
+            doc_collect_pod "$name" "$ns" || return 1
+            ;;
+        persistentvolumeclaims)
+            out=$(kubectl get pvc "$name" -n "$ns" -o "jsonpath=$DOC_JP_PVC" 2>/dev/null)
+            [[ -z "$out" ]] && return 1
+            printf '%s\n' "$out" >> "$DOC_EVID/records"
+            doc_events "$name" "$ns" PersistentVolumeClaim
+            ;;
+        jobs)
+            out=$(kubectl get job "$name" -n "$ns" -o "jsonpath=$DOC_JP_JOB" 2>/dev/null)
+            [[ -z "$out" ]] && return 1
+            printf '%s\n' "$out" >> "$DOC_EVID/records"
+            doc_events "$name" "$ns" Job
+            pod=$(kubectl get pods -n "$ns" -l "job-name=$name" --no-headers 2>/dev/null | doc_worst_pod)
+            if [[ -n "$pod" ]] && doc_collect_pod "$pod" "$ns"; then
+                DOC_RESOLVED="jobs/$name"$'\t'"pods/$pod"
+                DOC_NOTE="Logs and container state come from pod $pod of this Job."
+            fi
+            ;;
+        *)
+            # matchExpressions are not followed: matchLabels covers what the
+            # apps controllers generate.
+            sel=$(kubectl get "$kind" "$name" -n "$ns" \
+                -o 'go-template={{range $k, $v := .spec.selector.matchLabels}}{{$k}}={{$v}},{{end}}' 2>/dev/null) || return 1
+            sel="${sel%,}"
+            [[ -z "$sel" ]] && return 1
+            pod=$(kubectl get pods -n "$ns" -l "$sel" --no-headers 2>/dev/null | doc_worst_pod)
+            if [[ -z "$pod" ]] || ! doc_collect_pod "$pod" "$ns"; then
+                DOC_NOTE="No pod found for $kind/$name: nothing to diagnose (scaled to 0, or pods cannot be created)."
+                printf 'kind\t%s\nname\t%s\nns\t%s\nworkload\t%s\n' "$kind" "$name" "$ns" "${kind%s}/$name" > "$DOC_EVID/facts"
+                return 0
+            fi
+            DOC_RESOLVED="$kind/$name"$'\t'"pods/$pod"
+            DOC_NOTE="$kind/$name resolved to its unhealthiest pod: $pod."
+            printf '@owner\t%s\t%s\n' "${kind%s}" "$name" >> "$DOC_EVID/records"
+            ;;
+    esac
+    doc_facts < "$DOC_EVID/records" > "$DOC_EVID/facts"
+}
+
+# Saves raw evidence in the --from-dir layout (fixtures, bug reports).
+doc_capture() {
+    local kind="$1" name="$2" ns="$3" dir="$4" pod="" container sel
+    mkdir -p "$dir" || return 1
+    case "$kind" in
+        pods) pod="$name" ;;
+        persistentvolumeclaims)
+            kubectl get pvc "$name" -n "$ns" -o json > "$dir/pvc.json" 2>/dev/null || return 1
+            kubectl get events -n "$ns" --field-selector "involvedObject.name=$name" -o json > "$dir/events.json" 2>/dev/null
+            return 0 ;;
+        jobs)
+            kubectl get job "$name" -n "$ns" -o json > "$dir/job.json" 2>/dev/null || return 1
+            pod=$(kubectl get pods -n "$ns" -l "job-name=$name" --no-headers 2>/dev/null | doc_worst_pod) ;;
+        *)
+            sel=$(kubectl get "$kind" "$name" -n "$ns" \
+                -o 'go-template={{range $k, $v := .spec.selector.matchLabels}}{{$k}}={{$v}},{{end}}' 2>/dev/null) || return 1
+            pod=$(kubectl get pods -n "$ns" -l "${sel%,}" --no-headers 2>/dev/null | doc_worst_pod) ;;
+    esac
+    if [[ -n "$pod" ]]; then
+        kubectl get pod "$pod" -n "$ns" -o json > "$dir/pod.json" 2>/dev/null || return 1
+        kubectl get pvc -n "$ns" -o json > "$dir/pvcs.json" 2>/dev/null
+        kubectl describe pod "$pod" -n "$ns" > "$dir/describe.txt" 2>/dev/null
+        container=$(jq -r --arg mode pod "$DOC_JQ" "$dir/pod.json" | doc_facts | awk -F'\t' '$1 == "container" { print $2 }')
+        kubectl logs "$pod" -n "$ns" ${container:+-c "$container"} --tail="$DOC_LOG_TAIL" > "$dir/logs.txt" 2>/dev/null
+        kubectl logs "$pod" -n "$ns" ${container:+-c "$container"} --previous --tail="$DOC_LOG_TAIL" > "$dir/logs-previous.txt" 2>/dev/null
+    fi
+    # One List holding the events of the object and of its pod.
+    kubectl get events -n "$ns" -o json 2>/dev/null | jq --arg a "$name" --arg b "$pod" \
+        '.items |= map(select(.involvedObject.name == $a or .involvedObject.name == $b))' > "$dir/events.json"
+}
+
+# --- TARGET ---
+# Canonical plural for a user-supplied kind; empty when unsupported.
+doc_kind() {
+    case "$1" in
+        pod|pods|po) printf 'pods' ;;
+        deployment|deployments|deploy|deployment.apps|deployments.apps) printf 'deployments' ;;
+        statefulset|statefulsets|sts|statefulset.apps|statefulsets.apps) printf 'statefulsets' ;;
+        daemonset|daemonsets|ds|daemonset.apps|daemonsets.apps) printf 'daemonsets' ;;
+        replicaset|replicasets|rs|replicaset.apps|replicasets.apps) printf 'replicasets' ;;
+        rollout|rollouts|ro|rollout.argoproj.io|rollouts.argoproj.io) printf 'rollouts' ;;   # Argo Rollouts: same selector shape
+        job|jobs|job.batch|jobs.batch) printf 'jobs' ;;
+        pvc|persistentvolumeclaim|persistentvolumeclaims) printf 'persistentvolumeclaims' ;;
+    esac
+}
+
+# --- PICKER ---
+# Unhealthy pods, failed Jobs and unbound PVCs: 3 kubectl calls. Fails when
+# the cluster cannot be read: an empty answer must mean "nothing unhealthy".
+doc_list() {
+    local pods jobs pvcs
+    pods=$(kubectl get pods -A --no-headers 2>/dev/null) || return 1
+    jobs=$(kubectl get jobs -A --no-headers \
+        -o 'custom-columns=NS:.metadata.namespace,NAME:.metadata.name,FAILED:.status.conditions[?(@.type=="Failed")].status' 2>/dev/null) || return 1
+    pvcs=$(kubectl get pvc -A --no-headers \
+        -o 'custom-columns=NS:.metadata.namespace,NAME:.metadata.name,PHASE:.status.phase' 2>/dev/null) || return 1
+    [[ -n "$pods" ]] && printf '%s\n' "$pods" | awk '{
+        split($3, r, "/")
+        if ($4 == "Completed" || $4 == "Succeeded") next
+        if ($4 == "Running" && r[1] + 0 >= r[2] + 0) next
+        print "pods\t" $1 "\t" $2 "\t" (($4 == "Running") ? "NotReady(" $3 ")" : $4)
+    }'
+    [[ -n "$jobs" ]] && printf '%s\n' "$jobs" | awk '$3 == "True" { print "jobs\t" $1 "\t" $2 "\tFailed" }'
+    [[ -n "$pvcs" ]] && printf '%s\n' "$pvcs" | awk '$3 != "Bound" { print "persistentvolumeclaims\t" $1 "\t" $2 "\t" $3 }'
+    return 0
+}
+
+# The picker shows the diagnosis under the list, so the list has the full
+# width and a whole pod name fits.
+DOC_NAME_W=$(kli_name_width 62 24 60)
+
+doc_list_pretty() {
+    local rows
+    rows=$(doc_list) || return 1
+    [[ -z "$rows" ]] && return 0
+    printf '%s\n' "$rows" | awk -F'\t' -v w="$DOC_NAME_W" '{ printf "%-12s %-18s %-" w "s %s\n", $1, $2, $3, $4 }' | \
+        sed -E -e "s/(Pending|ContainerCreating|Terminating|Init:[0-9]+\/[0-9]+)$/${Y}\1${NC}/" \
+               -e "s/([A-Za-z:]*(Error|BackOff|Failed|OOMKilled|Evicted|Lost|Err[A-Za-z]*)[A-Za-z]*)$/${R}\1${NC}/"
+}
+
+# --- LINT ---
+# Static check of every shipped rule (GKE included): used by the unit tests.
+doc_lint() {
+    local f rc=0 ids=" " key
+    KLI_DOCTOR_GKE=1
+    while IFS= read -r f; do
+        if ! doc_rule_load "$f"; then echo "$f: missing id"; rc=1; continue; fi
+        [[ "$ids" == *" $R_id "* ]] && { echo "$f: duplicate id $R_id"; rc=1; }
+        ids="$ids$R_id "
+        [[ -z "$R_title" ]] && { echo "$f: missing title"; rc=1; }
+        [[ "$R_priority" -gt 0 ]] || { echo "$f: missing priority"; rc=1; }
+        [[ ${#R_causes[@]} -gt 0 ]] || { echo "$f: no cause"; rc=1; }
+        [[ ${#R_cmds[@]} -gt 0 ]] || { echo "$f: no command"; rc=1; }
+        [[ "$R_learn" =~ ^https://(kubernetes\.io|cloud\.google\.com)/ ]] || { echo "$f: learn_more must be an official doc URL"; rc=1; }
+        [[ -n "$M_status$M_cond$M_message$M_event$M_evmsg$M_log$M_text" ]] || { echo "$f: no match_* key"; rc=1; }
+        for key in "$M_kind" "$M_status" "$M_cond" "$M_message" "$M_event" "$M_evmsg" "$M_log" "$M_text"; do
+            [[ -z "$key" ]] && continue
+            [[ "x" =~ $key ]]
+            [[ $? -eq 2 ]] && { echo "$f: invalid regex: $key"; rc=1; }
+        done
+        for key in "${R_cmds[@]}"; do
+            [[ "$key" == kubectl\ * ]] || continue
+            doc_split_cmd "$key" || { echo "$f: kubectl command is not plain argv: $key"; rc=1; }
+        done
+    done < <(doc_rule_files)
+    return $rc
+}
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+# --- ARGS ---
+TARGET=""; NS=""; PLAIN=0; DOC_FROM_DIR=""; CAPTURE_DIR=""; MODE="diagnose"; RUN_CMD=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -n|--namespace) NS="$2"; shift 2 ;;
+        --plain)        PLAIN=1; shift ;;
+        --from-dir)     DOC_FROM_DIR="$2"; shift 2 ;;
+        --capture)      CAPTURE_DIR="$2"; shift 2 ;;
+        --list)         MODE="list"; shift ;;
+        --lint)         MODE="lint"; shift ;;
+        --preview)      MODE="preview"; shift ;;
+        --run)          MODE="run"; RUN_CMD="$2"; shift 2 ;;
+        -h|--help)
+            echo "Usage: kli-doctor [<kind>/<name>] [-n ns] [--plain] [--from-dir DIR] [--capture DIR]"
+            echo "  kinds: $DOC_KINDS (a bare name is a pod)"
+            exit 0 ;;
+        -*) shift ;;
+        *)
+            # "kind name" is accepted as well as "kind/name".
+            if [[ -z "$TARGET" ]]; then TARGET="$1"; else TARGET="$TARGET/$1"; fi
+            shift ;;
+    esac
+done
+[[ -t 1 ]] || PLAIN=1
+
+case "$MODE" in
+    lint) doc_lint; exit $? ;;
+    list) doc_list_pretty; exit 0 ;;
+    run)
+        [[ -z "$RUN_CMD" ]] && exit 2
+        doc_run_cmd "$RUN_CMD"; exit $? ;;
+esac
+
+DOC_EVID=$(mktemp -d "${TMPDIR:-/tmp}/kli-doctor.XXXXXX") || exit 1
+trap 'rm -rf "$DOC_EVID"' EXIT
+trap 'exit 130' INT TERM HUP
+
+doc_plain_colors() { B=""; D=""; G=""; R=""; Y=""; CY=""; NC=""; }
+
+# doc_report KIND NAME NS: collects, diagnoses, leaves DOC_HEAD/DOC_BODY set.
+doc_report() {
+    local kind="$1" name="$2" ns="$3"
+    rm -f "$DOC_EVID"/logs*.txt "$DOC_EVID/describe.txt" "$DOC_EVID/facts"
+    if [[ -n "$DOC_FROM_DIR" ]]; then
+        doc_collect_dir "$DOC_FROM_DIR" || return 2
+    else
+        if ! doc_collect_live "$kind" "$name" "$ns"; then
+            echo "kli-doctor: $kind/$name not found in namespace $ns (or not readable)" >&2
+            return 1
+        fi
+    fi
+    doc_diagnose
+}
+
+doc_split_target() {
+    local t="$1" k
+    if [[ "$t" == */* ]]; then
+        k=$(doc_kind "${t%%/*}")
+        if [[ -z "$k" ]]; then
+            echo "kli-doctor: unsupported kind '${t%%/*}' (supported: $DOC_KINDS)" >&2
+            return 2
+        fi
+        T_KIND="$k"; T_NAME="${t#*/}"
+    else
+        T_KIND="pods"; T_NAME="$t"
+    fi
+}
+
+doc_default_ns() {
+    local ns
+    ns=$(kubectl config view --minify -o 'jsonpath={..namespace}' 2>/dev/null)
+    printf '%s' "${ns:-default}"
+}
+
+if [[ "$MODE" == "preview" ]]; then
+    # --preview KIND/NS/NAME arrive as three positionals joined by "/".
+    T_KIND="${TARGET%%/*}"; rest="${TARGET#*/}"; NS="${rest%%/*}"; T_NAME="${rest#*/}"
+    doc_report "$T_KIND" "$T_NAME" "$NS" 2>/dev/null || { echo "  No diagnosis available."; exit 0; }
+    printf '%s\n' "$DOC_BODY"
+    exit 0
+fi
+
+# --- PLAIN ---
+if [[ $PLAIN -eq 1 ]]; then
+    # Scripts read this output: always English.
+    KLI_LANG_ACTIVE=en
+    doc_plain_colors
+    if [[ -z "$TARGET" && -z "$DOC_FROM_DIR" ]]; then
+        printf 'KIND\tNAMESPACE\tNAME\tSTATUS\n'
+        doc_list
+        exit 0
+    fi
+    T_KIND=""; T_NAME=""
+    if [[ -z "$DOC_FROM_DIR" ]]; then
+        doc_split_target "$TARGET" || exit 2
+        [[ -z "$NS" ]] && NS=$(doc_default_ns)
+        if [[ -n "$CAPTURE_DIR" ]]; then
+            if ! has_jq; then echo "kli-doctor: --capture requires jq" >&2; exit 2; fi
+            if ! doc_capture "$T_KIND" "$T_NAME" "$NS" "$CAPTURE_DIR"; then
+                echo "kli-doctor: $T_KIND/$T_NAME not found in namespace $NS (or not readable)" >&2
+                exit 1
+            fi
+            DOC_FROM_DIR="$CAPTURE_DIR"
+        fi
+    fi
+    doc_report "$T_KIND" "$T_NAME" "$NS" || exit $?
+    printf '%s\n%s' "$DOC_HEAD" "$DOC_BODY"
+    exit 0
+fi
+
+# --- INTERACTIVE ---
+kli_check_fzf || exit 1
+
+# Report screen: next commands on the left, the diagnosis in the preview.
+doc_screen() {
+    local kind="$1" name="$2" ns="$3" sel rc header
+    while true; do
+        kli_clear
+        echo -e "${D}${ICON_PREFIX} $(kli_t doctor.collecting "collecting status, events and logs for") ${NC}${B}$kind/$name${NC}${D} (ns: $ns)...${NC}"
+        if ! doc_report "$kind" "$name" "$ns"; then
+            kli_pause
+            return 1
+        fi
+        printf '%s\n' "$DOC_BODY" > "$DOC_EVID/report.txt"
+        # Two lines: the title is long and the header is only as wide as the list.
+        header="$(doc_display_kind "$F_kind")/$F_name  ${ICON_PREFIX} ns: $F_ns"$'\n'"$DOC_TOP_TITLE"
+        while true; do
+            sel=$( { printf '%s\n' "${DOC_CMDS[@]}"; printf '%s\n' "$DOC_RERUN"; } | fzf \
+                "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+                --header-label=" DOCTOR " \
+                --input-label=" $(kli_t doctor.next_one "Next command") " \
+                --header="$header" \
+                --border-label=" $(kli_t doctor.enter_run "enter: run command") • $_f_esc • $_f_quit " \
+                --preview-window=right:62%:border-left:wrap \
+                --preview "cat '$DOC_EVID/report.txt'")
+            rc=$?
+            [[ -z "$sel" ]] && return $rc
+            [[ "$sel" == "$DOC_RERUN" ]] && break
+            kli_clear
+            draw_status_bar "doctor ${ICON_PREFIX} $kind/$name"
+            echo
+            KLI_VIEWED=0
+            KLI_RUN_PAGER=1 doc_run_cmd "$sel"
+            # The output frame was already left with a key: no second stop.
+            [[ "${KLI_VIEWED:-0}" == "1" ]] || kli_pause
+        done
+    done
+}
+
+if [[ -n "$TARGET" || -n "$DOC_FROM_DIR" ]]; then
+    T_KIND=""; T_NAME=""
+    if [[ -z "$DOC_FROM_DIR" ]]; then
+        doc_split_target "$TARGET" || exit 2
+        [[ -z "$NS" ]] && NS=$(doc_default_ns)
+    fi
+    doc_screen "$T_KIND" "$T_NAME" "$NS"
+    rc=$?
+    [[ $rc -eq 130 ]] && exit 130
+    exit 0
+fi
+
+while true; do
+    kli_clear
+    SINCE=$(date +%s)
+    # Piped, not preloaded: the screen is up while the cluster answers.
+    SEL=$(kli_feed doctor 20 doc_list_pretty | fzf \
+        --expect="$(kli_obj_keys)" \
+        --bind "$KLI_FEED_EMPTY_BIND" \
+        "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+        --header-label=" DOCTOR — UNHEALTHY OBJECTS " \
+        --input-label=" Search " \
+        --header="$(printf "%-12s %-18s %-${DOC_NAME_W}s %s" KIND NAMESPACE NAME STATUS)" \
+        --border-label=" enter: diagnose • $(kli_obj_keys_hint) • ctrl+r: reload • esc: return " \
+        --bind "ctrl-r:reload(bash $SCRIPT_DIR/kli-doctor --list)" \
+        --preview-window=down:60%:border-top:wrap \
+        --preview "bash $SCRIPT_DIR/kli-doctor --preview {1} {2} {3}")
+    rc=$?
+    # --expect: line 1 is the key (empty for enter), line 2 the row.
+    KEY=$(printf '%s\n' "$SEL" | sed -n '1p')
+    SEL=$(printf '%s\n' "$SEL" | sed -n '2p')
+    if [[ -z "$SEL" ]]; then
+        if kli_feed_failed doctor "$SINCE"; then
+            kli_notice "DOCTOR — $(kli_context)" \
+                "${R}${ICON_ERR}${NC} $(kli_t doctor.unreadable "Could not list pods, Jobs and PVCs: cluster unreachable or access denied.")" "" \
+                "${D}kubectl get pods -A${NC}"
+        elif kli_feed_empty doctor "$SINCE"; then
+            kli_notice "DOCTOR — $(kli_context)" \
+                "${G}${ICON_OK}${NC} $(kli_t doctor.nothing "Nothing unhealthy: no failing pod, failed Job or unbound PVC.")" "" \
+                "${D}$(kli_t doctor.specific "Diagnose a specific object with:") kli doctor <kind>/<name> -n <ns>${NC}"
+        fi
+        exit 0
+    fi
+    # shellcheck disable=SC2086
+    set -- $SEL
+    kli_obj_key_run "$KEY" "$2" "$1" "$3" && continue
+    doc_screen "$1" "$3" "$2"
+    [[ $? -eq 130 ]] && exit 130
+done

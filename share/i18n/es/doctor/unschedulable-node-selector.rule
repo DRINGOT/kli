@@ -1,0 +1,5 @@
+title=Unschedulable: ningún nodo coincide con el nodeSelector / node affinity del pod
+summary=El pod pide etiquetas de nodo (nodeSelector o affinity) que ningún nodo programable tiene.
+cause=Errata en la clave o el valor de la etiqueta del nodeSelector / affinity
+cause=El node pool objetivo no existe, está escalado a cero, o a sus nodos les falta la etiqueta
+cause=La (anti-)affinity de pods obligatoria no se puede cumplir con los pods actuales

@@ -1,0 +1,5 @@
+title=GKE Workload Identity: このPodのIDに対してGoogle APIが403を返した
+summary=Google Cloud APIが、PodがServiceAccount {sa} を通じて取得した認証情報を拒否しました。
+cause=ServiceAccount {sa} にiam.gke.io/gcp-service-accountアノテーションがないため、Podは権限を付与したIDになっていない
+cause=Googleサービスアカウント (またはKSAプリンシパル) に、呼び出し先リソースに対するIAMロールがない
+cause=ノードプールでWorkload Identityが有効になっていない (GKE_METADATA) ため、Podはノードのサービスアカウントを使っている

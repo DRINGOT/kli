@@ -1,0 +1,5 @@
+title=GKE Workload Identity: la KSA no puede suplantar a la cuenta de servicio de Google
+summary=El ServiceAccount {sa} está anotado con una cuenta de servicio de Google, pero IAM rechaza la suplantación.
+cause=Falta el binding roles/iam.workloadIdentityUser para serviceAccount:{project}.svc.id.goog[{ns}/{sa}] en la cuenta de servicio de Google
+cause=El binding nombra otro namespace u otra KSA (debe coincidir exactamente con [namespace/ksa])
+cause=La anotación iam.gke.io/gcp-service-account apunta a una cuenta de servicio que no existe

@@ -1,0 +1,8 @@
+Job · batch/v1
+
+运行 Pod，直到指定数量的 Pod 成功完成，然后停止。
+失败的 Pod 会被重试，最多 backoffLimit 次。适用于一次性
+或批处理工作，不适用于长期运行的服务。
+
+关注：COMPLETIONS；已完成的 Job 会一直保留，直到被删除或其 TTL 到期。
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/job/

@@ -1,0 +1,9 @@
+DaemonSet (ds) · apps/v1
+
+Fait tourner une copie d'un pod sur chaque nœud (ou chaque nœud qui
+correspond à un sélecteur). Sert aux agents de nœud : collecteurs de
+logs, monitoring, plugins réseau. Les nouveaux nœuds reçoivent le pod
+automatiquement.
+
+À regarder : DESIRED vs READY ; kubectl drain demande --ignore-daemonsets.
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/

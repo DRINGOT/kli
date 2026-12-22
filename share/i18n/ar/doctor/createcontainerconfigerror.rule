@@ -1,0 +1,5 @@
+title=CreateContainerConfigError: تعذر بناء إعدادات الحاوية
+summary=لا يستطيع kubelet تجميع إعدادات الحاوية {container}؛ رسالة الانتظار (waiting) تحدد المرجع المعطوب.
+cause=ConfigMap أو Secret مشار إليه في env / envFrom غير موجود في namespace {ns}
+cause=المفتاح المشار إليه مفقود من الـ ConfigMap أو الـ Secret
+cause=قيمة securityContext أو subPath لوحدة تخزين غير صالحة لهذه الحاوية

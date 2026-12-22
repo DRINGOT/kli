@@ -1,0 +1,5 @@
+title=La liveness probe falla: el kubelet reinicia el contenedor una y otra vez
+summary=El contenedor {container} se mata y se reinicia porque su liveness (o startup) probe falla.
+cause=La aplicación tarda demasiado en arrancar y no tiene startupProbe / initialDelaySeconds es demasiado corto
+cause=La probe apunta al puerto o a la ruta equivocados
+cause=La aplicación se cuelga de verdad o se bloquea bajo carga (la probe hace su trabajo)

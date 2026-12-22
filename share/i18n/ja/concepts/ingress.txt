@@ -1,0 +1,8 @@
+Ingress (ing) · networking.k8s.io/v1
+
+クラスター外部からServiceへのHTTP(S)ルーティングルール: ホスト、
+パス、TLS。単体では何もしません。Ingressコントローラーがクラスター内で動作し、
+自分のクラスのIngressオブジェクトを監視している必要があります。
+
+確認: CLASS、HOSTS、ADDRESS (空ならどのコントローラーも処理していない)。
+Docs: https://kubernetes.io/docs/concepts/services-networking/ingress/

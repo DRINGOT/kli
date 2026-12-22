@@ -1,0 +1,5 @@
+title=ImagePullBackOff: レジストリが認証情報を拒否した
+summary=レジストリが {image} のpullを拒否しました: 認証情報がないか、誤っています。
+cause=PodにもそのServiceAccount {sa} にもimagePullSecretsがない (存在しないリポジトリにもレジストリは "access denied" と応答するため、イメージのパスも確認)
+cause=pull用のSecretは存在するが、認証情報が期限切れか誤っている、または別のレジストリホスト向けになっている
+cause=pull用のSecretが別のnamespaceにある (Secretはnamespaceに属するリソース)

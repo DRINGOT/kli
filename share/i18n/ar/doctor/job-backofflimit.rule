@@ -1,0 +1,5 @@
+title=فشل الـ Job: BackoffLimitExceeded (فشلت كل المحاولات)
+summary=الـ Job {job} في حالة Failed: فشلت الـ Pods الخاصة به أكثر مما يسمح به spec.backoffLimit. السبب موجود في سجلات الـ Pod الفاشل.
+cause=يخرج أمر الـ Job برمز غير صفري (خطأ في التطبيق، وسائط خاطئة، مدخلات ناقصة): اقرأ سجلات الـ Pod
+cause=تعذر الوصول إلى تبعية (قاعدة بيانات، API، bucket) أثناء تشغيل الـ Job
+cause=قيمة backoffLimit منخفضة جدا لمهمة ذات أعطال عابرة

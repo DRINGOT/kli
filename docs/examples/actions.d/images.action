@@ -1,0 +1,7 @@
+# Custom action: copy to ~/.config/kli/actions.d/
+# Shows up in the action menu of matching resources as "+images".
+name=images
+description=List the container images of this workload
+resource=deployments
+command=kubectl get deployment {name} -n {ns} -o jsonpath={.spec.template.spec.containers[*].image}
+mutating=false

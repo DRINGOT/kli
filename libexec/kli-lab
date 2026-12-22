@@ -1,0 +1,511 @@
+#!/usr/bin/env bash
+# kli-lab - Break/fix scenarios on a dedicated local kind cluster
+#
+# Usage: kli-lab list [--plain]
+#        kli-lab start <id> | check | hint | solution [--script] | reset | status [--plain]
+#        kli-lab shell | down
+#        kli-lab install <path|git-url> | uninstall <pack>
+#
+# Safety model: scenarios are scripts that break things on purpose. They only
+# ever run with a dedicated kubeconfig whose current context is kind-kli-lab
+# and whose API server is local. The user's own kubeconfig is never read for
+# cluster access and never written.
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=kli-ui
+source "$SCRIPT_DIR/kli-ui" || exit 1
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.0")
+
+LAB_CLUSTER="kli-lab"
+LAB_CONTEXT="kind-kli-lab"
+LAB_FILES="setup.sh check.sh README.md hints.md solution.md"
+
+lab_dir() { printf '%s/lab' "$(kli_state_dir)"; }
+lab_kubeconfig() { printf '%s' "${KLI_LAB_KUBECONFIG:-$(lab_dir)/kubeconfig}"; }
+
+# Pack and scenario names become path components and part of a namespace
+# name: DNS-label characters only, which also rules out "..", "/" and "~".
+lab_valid_name() { [[ "$1" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$ && ${#1} -le 40 ]]; }
+
+# Scenario id: "<scenario>" (built-in) or "<pack>/<scenario>".
+lab_valid_id() {
+    case "$1" in
+        */*/*) return 1 ;;
+        */*)   lab_valid_name "${1%%/*}" && lab_valid_name "${1#*/}" ;;
+        *)     lab_valid_name "$1" ;;
+    esac
+}
+
+lab_scenario_dir() {
+    lab_valid_id "$1" || return 1
+    local dir
+    case "$1" in
+        */*) dir="$(lab_dir)/packs/${1%%/*}/${1#*/}" ;;
+        *)   dir="$KLI_DATA_DIR/labs/$1" ;;
+    esac
+    [[ -f "$dir/setup.sh" && -f "$dir/check.sh" ]] || return 1
+    printf '%s' "$dir"
+}
+
+lab_ns() { printf 'lab-%s' "${1//\//-}"; }
+
+# lab_validate_scenario DIR: lists what is missing, returns 1 if anything is.
+lab_validate_scenario() {
+    local dir="$1" f missing=""
+    for f in $LAB_FILES; do
+        [[ -f "$dir/$f" ]] || missing="$missing $f"
+    done
+    if [[ -n "$missing" ]]; then
+        echo "scenario ${dir##*/}: missing$missing"
+        return 1
+    fi
+}
+
+# Scenario names of a pack: explicit `scenarios=` list, else every
+# sub-directory that holds a setup.sh.
+lab_pack_scenarios() {
+    local dir="$1" list d
+    list=$(kli_action_field "$dir/pack.conf" scenarios | tr ',' ' ')
+    if [[ -n "$list" ]]; then
+        # shellcheck disable=SC2086
+        printf '%s\n' $list
+        return 0
+    fi
+    for d in "$dir"/*/; do
+        [[ -f "${d}setup.sh" ]] && basename "$d"
+    done
+}
+
+# lab_validate_pack DIR: prints the reasons and returns 1 when the pack must
+# be refused.
+lab_validate_pack() {
+    local dir="$1" s n=0 bad=0 LAB_PACK_NAME
+    if [[ ! -f "$dir/pack.conf" ]]; then
+        echo "not a scenario pack: $dir/pack.conf not found"; return 1
+    fi
+    LAB_PACK_NAME=$(kli_action_field "$dir/pack.conf" name)
+    if ! lab_valid_name "$LAB_PACK_NAME"; then
+        echo "pack.conf: name must be lowercase letters, digits and '-' (got '${LAB_PACK_NAME}')"; return 1
+    fi
+    # A link could point outside the pack once copied into the state dir.
+    if [[ -n "$(find "$dir" -type l 2>/dev/null | head -n 1)" ]]; then
+        echo "symbolic links are not allowed in a pack"; return 1
+    fi
+    while IFS= read -r s; do
+        [[ -z "$s" ]] && continue
+        n=$((n + 1))
+        if ! lab_valid_name "$s"; then
+            echo "invalid scenario name '$s' (lowercase letters, digits and '-')"; bad=1; continue
+        fi
+        lab_validate_scenario "$dir/$s" || bad=1
+    done < <(lab_pack_scenarios "$dir")
+    if (( n == 0 )); then
+        echo "the pack contains no scenario"; return 1
+    fi
+    return "$bad"
+}
+
+_lab_row() {
+    local id="$1" dir="$2" conf="$2/scenario.conf"
+    printf '%s\t%s\t%s\t%s\n' "$id" \
+        "$(kli_action_field "$conf" domain | grep . || echo -)" \
+        "$(kli_action_field "$conf" difficulty | grep . || echo -)" \
+        "$(kli_action_field "$conf" title | grep . || echo "$id")"
+}
+
+# Easy first: rank, then domain, then id. Unknown difficulties go last.
+_lab_by_difficulty() {
+    awk -F'\t' '{ r = ($3 == "easy") ? 1 : ($3 == "medium") ? 2 : ($3 == "hard") ? 3 : 4
+                  printf "%d\t%s\n", r, $0 }' | LC_ALL=C sort -t "$(printf '\t')" -k1,1n -k3,3 -k2,2 | cut -f2-
+}
+
+# ID <TAB> DOMAIN <TAB> DIFFICULTY <TAB> TITLE: built-in first, then packs,
+# each sorted by difficulty.
+lab_list() {
+    local d p s
+    for d in "$KLI_DATA_DIR"/labs/*/; do
+        [[ -f "${d}setup.sh" ]] || continue
+        s=$(basename "$d")
+        _lab_row "$s" "${d%/}"
+    done | _lab_by_difficulty
+    for p in "$(lab_dir)"/packs/*/; do
+        [[ -f "${p}pack.conf" ]] || continue
+        while IFS= read -r s; do
+            [[ -f "$p$s/setup.sh" ]] && _lab_row "$(basename "$p")/$s" "$p$s"
+        done < <(lab_pack_scenarios "${p%/}") | _lab_by_difficulty
+    done
+}
+
+# The one gate in front of every scenario script and kubectl call: the lab
+# kubeconfig must point at the local kind lab cluster, by name and by address.
+lab_assert_context() {
+    local kc ctx server
+    kc=$(lab_kubeconfig)
+    if [[ ! -r "$kc" ]]; then
+        echo -e "${R}${ICON_ERR}${NC} No lab cluster yet ${D}($kc not found)${NC}. Run: kli lab start <id>" >&2
+        return 1
+    fi
+    ctx=$(KUBECONFIG="$kc" kubectl config current-context 2>/dev/null)
+    if [[ "$ctx" != "$LAB_CONTEXT" ]]; then
+        echo -e "${R}${ICON_ERR}${NC} Refused: labs only run on ${B}$LAB_CONTEXT${NC}, but $kc points to '${ctx:-<none>}'." >&2
+        return 1
+    fi
+    server=$(KUBECONFIG="$kc" kubectl config view --minify -o 'jsonpath={.clusters[0].cluster.server}' 2>/dev/null)
+    if [[ ! "$server" =~ ^https://(127\.0\.0\.1|localhost|\[::1\]|0\.0\.0\.0)(:[0-9]+)?/?$ ]]; then
+        echo -e "${R}${ICON_ERR}${NC} Refused: context $LAB_CONTEXT in $kc targets '${server:-<none>}', not a local kind cluster." >&2
+        return 1
+    fi
+}
+
+lab_k() { KUBECONFIG="$(lab_kubeconfig)" kubectl --context "$LAB_CONTEXT" "$@"; }
+
+# lab_run_script ID SCRIPT: runs a scenario script against the lab cluster.
+lab_run_script() {
+    local id="$1" script="$2" dir
+    dir=$(lab_scenario_dir "$id") || return 1
+    [[ -f "$dir/$script" ]] || return 0
+    lab_assert_context || return 3
+    KUBECONFIG="$(lab_kubeconfig)" LAB_ID="$id" LAB_NS="$(lab_ns "$id")" LAB_CONTEXT="$LAB_CONTEXT" \
+        bash "$dir/$script"
+}
+
+lab_current() { cat "$(lab_dir)/current" 2>/dev/null; }
+
+# lab_hint FILE N: the Nth hint (1-based); hints are separated by a --- line.
+lab_hint() {
+    awk -v n="$2" '
+        /^---[[:space:]]*$/ { i++; next }
+        i + 1 == n { buf = buf $0 "\n" }
+        END { gsub(/^\n+|\n+$/, "", buf); if (buf != "") print buf }' "$1" 2>/dev/null
+}
+
+lab_hint_count() {
+    awk '/^---[[:space:]]*$/ { n++ } END { print n + 1 }' "$1" 2>/dev/null
+}
+
+# The ```bash blocks of a solution, as a runnable script.
+lab_solution_script() {
+    awk '/^```(bash|sh)[[:space:]]*$/ { f = 1; next } /^```/ { f = 0; next } f' "$1" 2>/dev/null
+}
+
+lab_looks_like_git() {
+    case "$1" in
+        *://*|git@*:*|*.git) return 0 ;;
+    esac
+    return 1
+}
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+lab_need_tools() {
+    local bin
+    for bin in docker kind kubectl; do
+        if ! command -v "$bin" >/dev/null 2>&1; then
+            echo -e "${Y}${ICON_WARN}${NC} kli lab needs ${B}$bin${NC} (labs run on a local kind cluster in docker)." >&2
+            return 1
+        fi
+    done
+    if ! docker info >/dev/null 2>&1; then
+        echo -e "${Y}${ICON_WARN}${NC} kli lab needs a running docker daemon." >&2
+        return 1
+    fi
+}
+
+lab_cluster_exists() { kind get clusters 2>/dev/null | grep -qx "$LAB_CLUSTER"; }
+
+lab_ensure_cluster() {
+    local kc
+    kc=$(lab_kubeconfig)
+    # An existing file is checked before anything else, and before anything
+    # writes to it: pointing KLI_LAB_KUBECONFIG at a real kubeconfig must end
+    # here, untouched.
+    if [[ -e "$kc" ]]; then
+        lab_assert_context || return 3
+    fi
+    lab_need_tools || return 1
+    mkdir -p "$(dirname "$kc")" || return 1
+    if ! lab_cluster_exists; then
+        echo -e "${ICON_INFO} Creating the local kind cluster ${B}$LAB_CLUSTER${NC} (docker, about a minute)."
+        echo -e "  ${D}Its kubeconfig is kept apart in $kc; your own kubeconfig is not touched.${NC}"
+        if ! kind create cluster --name "$LAB_CLUSTER" --kubeconfig "$kc" --wait 120s >"$(lab_dir)/kind.log" 2>&1; then
+            echo -e "${R}${ICON_ERR}${NC} kind could not create the cluster ${D}(log: $(lab_dir)/kind.log)${NC}" >&2
+            return 1
+        fi
+    else
+        # Keeps the endpoint current when the cluster was recreated elsewhere.
+        kind export kubeconfig --name "$LAB_CLUSTER" --kubeconfig "$kc" >/dev/null 2>&1
+    fi
+    lab_assert_context || return 1
+    if ! lab_k get ns default --request-timeout=15s >/dev/null 2>&1; then
+        echo -e "${R}${ICON_ERR}${NC} The lab cluster does not answer. Recreate it: kli lab down, then kli lab start <id>" >&2
+        return 1
+    fi
+}
+
+lab_reset() {
+    local id="$1" ns
+    ns=$(lab_ns "$id")
+    lab_assert_context || return 1
+    lab_run_script "$id" cleanup.sh >/dev/null 2>&1
+    lab_k delete namespace "$ns" --ignore-not-found --wait=true --timeout=90s >/dev/null 2>&1
+    rm -f "$(lab_dir)/current" "$(lab_dir)/hint"
+}
+
+cmd_list() {
+    local plain="$1" rows
+    rows=$(lab_list)
+    if (( plain )); then
+        [[ -n "$rows" ]] && printf '%s\n' "$rows"
+        return 0
+    fi
+    if [[ -z "$rows" ]]; then
+        echo -e "${ICON_INFO} No scenario found ${D}(looked in $KLI_DATA_DIR/labs)${NC}"
+        return 0
+    fi
+    printf "\n  ${B}%-34s %-26s %-12s %s${NC}\n" "ID" "DOMAIN" "DIFFICULTY" "TITLE"
+    printf '%s\n' "$rows" | awk -F'\t' -v cur="$(lab_current)" -v g="$G" -v nc="$NC" '
+        { printf "  %s%-34s%s %-26s %-12s %s%s\n", ($1 == cur ? g : ""), $1, ($1 == cur ? nc : ""), $2, $3, $4, ($1 == cur ? "  (current)" : "") }'
+    echo -e "\n  ${D}Start one: kli lab start <id>${NC}"
+}
+
+cmd_start() {
+    local id="$1" dir ns cur kc
+    if [[ -z "$id" ]]; then
+        echo "Usage: kli lab start <id>   (kli lab list shows the ids)" >&2; return 2
+    fi
+    if ! dir=$(lab_scenario_dir "$id"); then
+        echo -e "${R}${ICON_ERR}${NC} Unknown scenario '$id'. See: kli lab list" >&2; return 2
+    fi
+    lab_ensure_cluster || return 1
+    cur=$(lab_current)
+    if [[ -n "$cur" ]]; then
+        echo -e "${ICON_INFO} Resetting the previous scenario ${D}($cur)${NC}"
+        lab_reset "$cur"
+    fi
+    ns=$(lab_ns "$id")
+    lab_k delete namespace "$ns" --ignore-not-found --wait=true --timeout=90s >/dev/null 2>&1
+    if ! lab_k create namespace "$ns" >/dev/null 2>&1; then
+        echo -e "${R}${ICON_ERR}${NC} Cannot create namespace $ns on the lab cluster." >&2; return 1
+    fi
+    if ! lab_run_script "$id" setup.sh > "$(lab_dir)/setup.log" 2>&1; then
+        echo -e "${R}${ICON_ERR}${NC} The scenario setup failed ${D}(log: $(lab_dir)/setup.log)${NC}" >&2; return 1
+    fi
+    printf '%s\n' "$id" > "$(lab_dir)/current"
+    echo 0 > "$(lab_dir)/hint"
+    kc=$(lab_kubeconfig)
+    echo -e "\n${G}${ICON_OK}${NC} Scenario ${B}$id${NC} is running in namespace ${CY}$ns${NC}.\n"
+    sed 's/^/  /' "$dir/README.md"
+    echo -e "\n${D}Work on the lab cluster from your shell:${NC}"
+    echo -e "  ${CY}export KUBECONFIG=$kc${NC}"
+    echo -e "  ${CY}kubectl config set-context --current --namespace=$ns${NC}   ${D}# optional${NC}"
+    echo -e "${D}Then:${NC} kli lab check ${D}•${NC} kli lab hint ${D}•${NC} kli lab reset"
+}
+
+cmd_check() {
+    local id rc
+    id=$(lab_current)
+    if [[ -z "$id" ]]; then
+        echo -e "${ICON_INFO} No scenario in progress. Start one: kli lab start <id>"; return 1
+    fi
+    lab_assert_context || return 3
+    lab_run_script "$id" check.sh > "$(lab_dir)/check.log" 2>&1
+    rc=$?
+    if [[ $rc -eq 0 ]]; then
+        echo -e "${G}${ICON_OK}${NC} ${B}Solved!${NC} Scenario $id passes its check."
+        echo -e "  ${D}Compare with the reference fix: kli lab solution • clean up: kli lab reset${NC}"
+        return 0
+    fi
+    echo -e "${R}${ICON_ERR}${NC} Not solved yet ${D}($id)${NC}"
+    # check.sh may explain what it looked at; never dump raw kubectl errors.
+    grep -v '^error:\|^Error from server' "$(lab_dir)/check.log" 2>/dev/null | head -n 5 | sed 's/^/  /'
+    echo -e "  ${D}Need a nudge? kli lab hint${NC}"
+    return 1
+}
+
+cmd_hint() {
+    local id dir n total text
+    id=$(lab_current)
+    if [[ -z "$id" ]] || ! dir=$(lab_scenario_dir "$id"); then
+        echo -e "${ICON_INFO} No scenario in progress. Start one: kli lab start <id>"; return 1
+    fi
+    n=$(cat "$(lab_dir)/hint" 2>/dev/null); [[ "$n" =~ ^[0-9]+$ ]] || n=0
+    total=$(lab_hint_count "$dir/hints.md")
+    if (( n >= total )); then
+        echo -e "${ICON_INFO} No more hints ($total/$total). The reference fix: kli lab solution"
+        return 0
+    fi
+    n=$((n + 1))
+    text=$(lab_hint "$dir/hints.md" "$n")
+    echo "$n" > "$(lab_dir)/hint"
+    echo -e "${Y}${ICON_PREFIX}${NC} ${B}Hint $n/$total${NC}"
+    printf '%s\n' "$text" | sed 's/^/  /'
+}
+
+cmd_solution() {
+    local id dir
+    id=$(lab_current)
+    if [[ -z "$id" ]] || ! dir=$(lab_scenario_dir "$id"); then
+        echo -e "${ICON_INFO} No scenario in progress. Start one: kli lab start <id>"; return 1
+    fi
+    if [[ "${1:-}" == "--script" ]]; then
+        lab_solution_script "$dir/solution.md"
+    else
+        cat "$dir/solution.md"
+    fi
+}
+
+cmd_status() {
+    local plain="$1" id kc cluster="unknown"
+    id=$(lab_current); kc=$(lab_kubeconfig)
+    if command -v kind >/dev/null 2>&1; then
+        if lab_cluster_exists; then cluster="running"; else cluster="absent"; fi
+    fi
+    if (( plain )); then
+        printf 'cluster=%s\nkubeconfig=%s\nscenario=%s\nnamespace=%s\nhints=%s\n' \
+            "$cluster" "$kc" "${id:--}" "$([[ -n "$id" ]] && lab_ns "$id" || echo -)" \
+            "$(cat "$(lab_dir)/hint" 2>/dev/null || echo 0)"
+        return 0
+    fi
+    echo -e "  ${D}cluster:${NC}    $LAB_CLUSTER ($cluster)"
+    echo -e "  ${D}kubeconfig:${NC} $kc"
+    if [[ -n "$id" ]]; then
+        echo -e "  ${D}scenario:${NC}   ${B}$id${NC} in namespace $(lab_ns "$id")"
+    else
+        echo -e "  ${D}scenario:${NC}   none (kli lab start <id>)"
+    fi
+}
+
+cmd_install() {
+    local src="$1" stage dir reasons dest LAB_PACK_NAME
+    if [[ -z "$src" ]]; then
+        echo "Usage: kli lab install <path|git-url>" >&2; return 2
+    fi
+    stage=$(mktemp -d) || return 1
+    # shellcheck disable=SC2064
+    trap "rm -rf '$stage'" EXIT
+    if lab_looks_like_git "$src" && [[ ! -d "$src" ]]; then
+        if ! command -v git >/dev/null 2>&1; then
+            echo -e "${Y}${ICON_WARN}${NC} Installing from a repository needs ${B}git${NC}." >&2; return 1
+        fi
+        echo -e "${ICON_INFO} Cloning $src"
+        if ! git clone --quiet --depth 1 -- "$src" "$stage/pack" 2>/dev/null; then
+            echo -e "${R}${ICON_ERR}${NC} git clone failed (wrong URL or no access)." >&2; return 1
+        fi
+        rm -rf "$stage/pack/.git"
+        dir="$stage/pack"
+    elif [[ -d "$src" ]]; then
+        dir="${src%/}"
+    else
+        echo -e "${R}${ICON_ERR}${NC} $src is neither a directory nor a git URL." >&2; return 1
+    fi
+
+    if ! reasons=$(lab_validate_pack "$dir"); then
+        echo -e "${R}${ICON_ERR}${NC} Pack refused:" >&2
+        printf '%s\n' "$reasons" | sed 's/^/  - /' >&2
+        return 1
+    fi
+    # Validation ran in a subshell: read the name again here, and never build
+    # the destination path from an unchecked value.
+    LAB_PACK_NAME=$(kli_action_field "$dir/pack.conf" name)
+    lab_valid_name "$LAB_PACK_NAME" || return 1
+    echo -e "\n  ${B}$LAB_PACK_NAME${NC} $(kli_action_field "$dir/pack.conf" version)  ${D}$(kli_action_field "$dir/pack.conf" description)${NC}"
+    lab_pack_scenarios "$dir" | sed 's/^/    - /'
+    echo -e "\n  ${Y}${ICON_WARN} A pack is code.${NC} Its setup and check scripts run on this machine with your"
+    echo -e "  user account, against the lab cluster. Only install packs from a source you trust.\n"
+    kli_confirm "pack/$LAB_PACK_NAME" "Install pack $LAB_PACK_NAME?" || return 1
+
+    dest="$(lab_dir)/packs/$LAB_PACK_NAME"
+    mkdir -p "$(lab_dir)/packs" || return 1
+    rm -rf "$(lab_dir)/packs/${LAB_PACK_NAME:?}"
+    if ! cp -R "$dir" "$dest"; then
+        echo -e "${R}${ICON_ERR}${NC} Cannot copy the pack to $dest" >&2; return 1
+    fi
+    echo -e "\n${G}${ICON_OK}${NC} Installed ${B}$LAB_PACK_NAME${NC}. Its scenarios are listed by: kli lab list"
+}
+
+cmd_uninstall() {
+    local name="$1"
+    if ! lab_valid_name "$name" || [[ ! -d "$(lab_dir)/packs/$name" ]]; then
+        echo -e "${R}${ICON_ERR}${NC} No installed pack named '$name'." >&2; return 1
+    fi
+    rm -rf "$(lab_dir)/packs/${name:?}"
+    echo -e "${G}${ICON_OK}${NC} Removed pack $name."
+}
+
+cmd_down() {
+    command -v kind >/dev/null 2>&1 || { echo -e "${Y}${ICON_WARN}${NC} kind is not installed: nothing to delete."; return 0; }
+    if ! lab_cluster_exists; then
+        echo -e "${ICON_INFO} No lab cluster to delete."
+    else
+        # Only ever the kli-lab cluster, by name: never the current context.
+        kind delete cluster --name "$LAB_CLUSTER" --kubeconfig "$(lab_kubeconfig)" >/dev/null 2>&1
+        echo -e "${G}${ICON_OK}${NC} Lab cluster deleted."
+    fi
+    rm -f "$(lab_dir)/current" "$(lab_dir)/hint"
+}
+
+cmd_shell() {
+    lab_assert_context || return 1
+    echo -e "${ICON_INFO} Sub-shell on the lab cluster ${D}(KUBECONFIG=$(lab_kubeconfig))${NC}. Type exit to leave."
+    KUBECONFIG="$(lab_kubeconfig)" "${KLI_CFG_shell:-${SHELL:-bash}}"
+}
+
+mkdir -p "$(lab_dir)" 2>/dev/null
+PLAIN=0; ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --plain) PLAIN=1; shift ;;
+        -n|--namespace) shift; [[ $# -gt 0 ]] && shift ;;
+        -h|--help) sed -n '4,7p' "$SCRIPT_DIR/kli-lab" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) ARGS+=("$1"); shift ;;
+    esac
+done
+[[ -t 1 ]] || PLAIN=1
+SUB="${ARGS[0]:-}"
+
+case "$SUB" in
+    "")
+        if (( PLAIN )); then cmd_list 1; exit 0; fi
+        kli_check_fzf || exit 1
+        ROWS=$(lab_list)
+        [[ -z "$ROWS" ]] && { cmd_list 0; exit 0; }
+        kli_clear; draw_logo "$VERSION"; draw_status_bar "lab"
+        SEL=$(printf '%s\n' "$ROWS" | awk -F'\t' '{ printf "%-34s %-26s %-12s %s\n", $1, $2, $3, $4 }' | \
+            fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+                --header="$(printf '%-34s %-26s %-12s %s' ID DOMAIN DIFFICULTY TITLE)" \
+                --header-label=" LAB — BREAK/FIX SCENARIOS (local kind cluster) " --input-label=" Scenario " \
+                --border-label=" esc: return • enter: start the scenario " \
+                --preview-window=right:50%:border-left:wrap \
+                --preview "bash $SCRIPT_DIR/kli-lab readme {1}")
+        [[ -z "$SEL" ]] && exit 0
+        kli_clear
+        cmd_start "$(printf '%s' "$SEL" | awk '{print $1}')"
+        RC=$?
+        kli_pause
+        exit "$RC" ;;
+    list)      cmd_list "$PLAIN" ;;
+    readme)
+        if DIR=$(lab_scenario_dir "${ARGS[1]:-}"); then cat "$DIR/README.md"; fi ;;
+    start)     cmd_start "${ARGS[1]:-}" ;;
+    check)     cmd_check ;;
+    hint)      cmd_hint ;;
+    solution)  cmd_solution "${ARGS[1]:-}" ;;
+    status)    cmd_status "$PLAIN" ;;
+    reset)
+        ID="${ARGS[1]:-$(lab_current)}"
+        if [[ -z "$ID" ]]; then
+            echo -e "${ICON_INFO} No scenario in progress: nothing to reset."; exit 0
+        fi
+        if ! lab_scenario_dir "$ID" >/dev/null; then
+            echo -e "${R}${ICON_ERR}${NC} Unknown scenario '$ID'." >&2; exit 2
+        fi
+        lab_reset "$ID" || exit 1
+        echo -e "${G}${ICON_OK}${NC} Scenario $ID reset ${D}(namespace $(lab_ns "$ID") deleted)${NC}" ;;
+    install)   cmd_install "${ARGS[1]:-}" ;;
+    uninstall) cmd_uninstall "${ARGS[1]:-}" ;;
+    shell)     cmd_shell ;;
+    down)      cmd_down ;;
+    *)
+        echo "kli lab: unknown command '$SUB' (list, start, check, hint, solution, reset, status, shell, install, uninstall, down)" >&2
+        exit 2 ;;
+esac
