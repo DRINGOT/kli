@@ -30,7 +30,7 @@ jobs:
     outputs:
       code: ${{ steps.diff.outputs.code }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - id: diff
@@ -51,7 +51,7 @@ jobs:
     needs: changes
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: needs.changes.outputs.code == 'true'
       - name: shellcheck
         if: needs.changes.outputs.code == 'true'
@@ -67,7 +67,7 @@ jobs:
     env:
       RUN: ${{ needs.changes.outputs.code }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: env.RUN == 'true'
       - name: Install tools (ubuntu)
         if: env.RUN == 'true' && runner.os == 'Linux'
@@ -113,7 +113,7 @@ jobs:
       SUITE_FILES: ${{ matrix.files }}
       RUN: ${{ needs.changes.outputs.code }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: env.RUN == 'true'
       - name: Install tools
         if: env.RUN == 'true'
@@ -153,7 +153,7 @@ jobs:
   integration-files:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Each file in one suite
         run: |
           grep -E '^ +- \{suite:' .github/workflows/ci.yml | grep -oE 'files: "[^"]*"' | cut -d'"' -f2 | tr ' ' '\n' | sort -u > listed
