@@ -28,7 +28,8 @@ job_failed() {
 }
 
 rc=0
-until_true "crashloop restarts"   180 waiting_reason crashloop CrashLoopBackOff || rc=1
+# The first wait also covers a cold cluster pulling its images (slow on CI).
+until_true "crashloop restarts"   300 waiting_reason crashloop CrashLoopBackOff || rc=1
 until_true "oom kill"             180 waiting_reason oom OOMKilled || rc=1
 until_true "image pull back-off"  180 waiting_reason imagepull 'ImagePullBackOff\|ErrImagePull' || rc=1
 until_true "config error"         120 waiting_reason configerror CreateContainerConfigError || rc=1
