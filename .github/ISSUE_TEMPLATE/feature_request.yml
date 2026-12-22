@@ -1,0 +1,11 @@
+name: Feature request
+description: A view, an action or a diagnosis kli should have
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you want to do
+      description: The task, and the kubectl commands you run for it today.
+    validations:
+      required: true
