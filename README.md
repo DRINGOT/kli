@@ -1,16 +1,9 @@
 # kli
 
-```
-  _  ___      _____
- | |/ / |    |_   _|
- | ' /| |      | |
- | . \| |___  _| |_
- |_|\_\_____||_____|
-```
-
-**The Kubernetes terminal UI that teaches you kubectl, and operates GKE without breaking prod.**
+<p align="center"><img src="docs/banner.png" alt="kli: the Kubernetes TUI that teaches you kubectl and guards your prod. Search, doctor, prod guard, 102 labs, GKE." width="100%"></p>
 
 [![CI](https://github.com/DRINGOT/kli/actions/workflows/ci.yml/badge.svg)](https://github.com/DRINGOT/kli/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/DRINGOT/kli)](https://github.com/DRINGOT/kli/releases/latest)
 ![License: GPL v3](https://img.shields.io/badge/license-GPLv3-green.svg)
 ![bash 3.2+](https://img.shields.io/badge/bash-3.2%2B-orange.svg)
 
@@ -29,10 +22,10 @@ act on it, see the exact `kubectl` command it ran, and get a diagnosis when some
 ## Install
 
 ```bash
-# Homebrew
+# Homebrew (macOS, Linux)
 brew install DRINGOT/tap/kli
 
-# kubectl plugin (krew)
+# kubectl plugin (krew), then run it as `kubectl kli`
 kubectl krew install --manifest-url https://raw.githubusercontent.com/DRINGOT/kli/main/packaging/krew/kli.yaml
 
 # From source
@@ -40,6 +33,12 @@ git clone https://github.com/DRINGOT/kli.git && cd kli
 ./install.sh                    # /usr/local/libexec/kli, linked as /usr/local/bin/kli
 ./install.sh --prefix ~/.local  # without sudo
 ```
+
+Recent Homebrew versions ask once whether to trust the `DRINGOT/tap` tap: answer `y`.
+
+To upgrade: `brew upgrade DRINGOT/tap/kli`, or `git pull && ./install.sh` from source. krew does not
+upgrade a plugin installed from a manifest: run `kubectl krew uninstall kli`, then the install line
+again. What changed in each release: [CHANGELOG.md](CHANGELOG.md).
 
 Shell completion (bash or zsh), after Homebrew or `install.sh`:
 
@@ -223,7 +222,7 @@ share/          read-only data: doctor rules, concept cards, labs, scenario pack
 completions/    bash and zsh completion
 packaging/      Homebrew formula and krew manifest
 tests/          shellcheck, bats unit tests, integration tests against kind
-docs/           annotated configuration examples, demo GIFs
+docs/           annotated configuration examples, demo GIFs, social preview
 ```
 
 ## Development
@@ -243,6 +242,9 @@ The test cluster has its own kubeconfig: your `~/.kube/config` is never touched.
 are tested against a fake `gcloud` (`tests/stubs/gcloud`) serving recorded JSON. Code must stay
 bash 3.2 compatible and pass `shellcheck -S warning`.
 
+Issues and pull requests are welcome: [CONTRIBUTING.md](CONTRIBUTING.md) has the rules and how to add
+a lab. Report a security issue privately, as [SECURITY.md](SECURITY.md) explains.
+
 ## Troubleshooting
 
 | Symptom | Fix |
@@ -253,6 +255,8 @@ bash 3.2 compatible and pass `shellcheck -S warning`.
 | No GKE entry in the home menu | `gcloud auth list` must show an active account, and the cluster must be GKE |
 | A mutating action is missing | The context is read-only (`--readonly` or `readonly_contexts`) |
 | `kli cost` shows `n/a` | No price for the region yet: `kli cost --update-prices` |
+| `brew` ignores the tap or asks to trust it | Answer `y`, or run `brew trust DRINGOT/tap` |
+| Something else | `kli --version` and `fzf --version` in a [bug report](https://github.com/DRINGOT/kli/issues/new/choose) |
 
 ## License
 
