@@ -1,0 +1,5 @@
+title=GKE: ノードのシャットダウンでPodが終了した (Spot / プリエンプティブルVMのプリエンプション)
+summary=ノード {node} がシャットダウンされ、kubeletがこのPodを終了しました。SpotおよびプリエンプティブルのノードプールではCompute Engineが約30秒前の通知でいつでもVMを回収できます。
+cause=Compute EngineがプリエンプトしたSpot / プリエンプティブルノード上でPodが動いていた
+cause=アップグレード、修復、またはスケールダウンによってノードが削除された
+cause=すべてのレプリカがSpot容量に載っていた: PodDisruptionBudgetもオンデマンドのフォールバックプールもない

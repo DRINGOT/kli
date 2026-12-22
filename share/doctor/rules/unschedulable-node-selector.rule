@@ -1,0 +1,14 @@
+id=unschedulable-node-selector
+title=Unschedulable: no node matches the pod's nodeSelector / node affinity
+priority=60
+match_kind=pod
+match_condition=^PodScheduled=False:Unschedulable
+match_message=didn't match Pod's node affinity/selector|didn't match node selector|didn't match pod affinity|didn't match pod anti-affinity
+summary=The pod asks for node labels (nodeSelector or affinity) that no schedulable node carries.
+cause=Typo in the nodeSelector / affinity label key or value
+cause=The targeted node pool does not exist, is scaled to zero, or its nodes lack the label
+cause=Required pod (anti-)affinity cannot be satisfied with the current pods
+command=kubectl get pod {pod} -n {ns} -o jsonpath='{.spec.nodeSelector}{"\n"}{.spec.affinity}'
+command=kubectl get nodes --show-labels
+command=kubectl describe pod {pod} -n {ns}
+learn_more=https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/

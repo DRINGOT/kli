@@ -1,0 +1,14 @@
+id=pvc-pending
+title=PVC Pending: the claim is not bound to a volume
+priority=30
+match_kind=pvc
+match_status=^Pending$
+summary=PersistentVolumeClaim {pvc} has no volume yet. Pods that mount it stay Pending.
+cause=No StorageClass (or no default StorageClass) can provision the volume
+cause=The provisioner fails: quota, zone, unsupported size or access mode
+cause=No pre-provisioned PersistentVolume matches the claim
+command=kubectl describe pvc {pvc} -n {ns}
+command=kubectl get storageclass
+command=kubectl get events -n {ns} --field-selector involvedObject.name={pvc}
+command=kubectl get pv
+learn_more=https://kubernetes.io/docs/concepts/storage/persistent-volumes/

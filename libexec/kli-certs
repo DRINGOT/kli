@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# kli-certs - TLS certificate expiry (kubernetes.io/tls secrets, cert-manager Certificates)
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+
+CERTS_CRITICAL_DAYS=14
+CERTS_WARN_DAYS=30
+
+# Only tls.crt is ever extracted: the private key never leaves kubectl's memory.
+CERTS_SECRET_JSONPATH='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.data.tls\.crt}{"\n"}{end}'
+# ASSUMPTION (cert-manager.io/v1, not installed on the test cluster):
+# .status.notAfter is an RFC 3339 timestamp.
+CERTS_CM_JSONPATH='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.status.notAfter}{"\n"}{end}'
+
+# shellcheck disable=SC2016
+CERTS_AWK_LIB='
+function days_from_civil(y, m, d,    era, yoe, doy, doe) {
+    y -= (m <= 2)
+    era = int((y >= 0 ? y : y - 399) / 400)
+    yoe = y - era * 400
+    doy = int((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5) + d - 1
+    doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+    return era * 146097 + doe - 719468
+}
+function iso_epoch(s,    a) {
+    if (split(s, a, /[-T:Z]/) < 6 || a[1] + 0 < 1970) return ""
+    return days_from_civil(a[1] + 0, a[2] + 0, a[3] + 0) * 86400 + a[4] * 3600 + a[5] * 60 + a[6]
+}
+'
+
+certs_now() { printf '%s' "${KLI_NOW:-$(date +%s)}"; }
+
+# certs_enddate_epoch "notAfter=Dec 21 16:05:54 2026 GMT" -> epoch, empty if
+# unparseable. Done arithmetically: `date -d` (GNU) and `date -j -f` (BSD)
+# share no syntax, and the openssl format is identical on OpenSSL and LibreSSL.
+certs_enddate_epoch() {
+    printf '%s\n' "${1#notAfter=}" | awk "$CERTS_AWK_LIB"'
+    {
+        m = (index("JanFebMarAprMayJunJulAugSepOctNovDec", $1) + 2) / 3
+        if (NF < 4 || m != int(m) || m < 1 || split($3, t, ":") != 3 || $4 + 0 < 1970) exit
+        printf "%d\n", days_from_civil($4 + 0, m, $2 + 0) * 86400 + t[1] * 3600 + t[2] * 60 + t[3]
+    }'
+}
+
+# stdin: "ns<TAB>name<TAB>base64 PEM" -> "Secret<TAB>ns<TAB>name<TAB>epoch"
+# (epoch empty when the payload is not a certificate). `openssl base64` avoids
+# the `base64 -d` (GNU) vs `base64 -D` (old macOS) split. A chain decodes to
+# several PEM blocks; x509 reads the first one, the leaf.
+certs_scan_secrets() {
+    local ns name crt end
+    while IFS="$(printf '\t')" read -r ns name crt; do
+        [[ -z "$name" ]] && continue
+        end=""
+        if [[ -n "$crt" ]]; then
+            end=$(printf '%s' "$crt" | openssl base64 -d -A 2>/dev/null | openssl x509 -noout -enddate 2>/dev/null)
+        fi
+        printf 'Secret\t%s\t%s\t%s\n' "$ns" "$name" "$(certs_enddate_epoch "$end")"
+    done
+}
+
+# stdin: "ns<TAB>name<TAB>RFC3339" -> "Certificate<TAB>ns<TAB>name<TAB>epoch"
+certs_scan_cm() {
+    awk -F'\t' -v OFS='\t' "$CERTS_AWK_LIB"'NF >= 2 { print "Certificate", $1, $2, iso_epoch($3) }'
+}
+
+# stdin: "KIND ns name epoch" -> TSV sorted by days left, soonest first:
+# DAYS STATUS NAMESPACE NAME KIND NOT_AFTER
+certs_rows() {
+    awk -F'\t' -v OFS='\t' -v now="$(certs_now)" -v crit="$CERTS_CRITICAL_DAYS" -v warn="$CERTS_WARN_DAYS" '
+    function floor(x,    i) { i = int(x); return (x < i) ? i - 1 : i }
+    function iso(e,    z, era, doe, yoe, doy, mp, d, m, y, s) {
+        z = floor(e / 86400) + 719468; s = e - floor(e / 86400) * 86400
+        era = int(z / 146097); doe = z - era * 146097
+        yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
+        doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100)); mp = int((5 * doy + 2) / 153)
+        d = doy - int((153 * mp + 2) / 5) + 1; m = mp < 10 ? mp + 3 : mp - 9; y = yoe + era * 400 + (m <= 2)
+        return sprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", y, m, d, int(s / 3600), int(s % 3600 / 60), s % 60)
+    }
+    NF >= 3 {
+        if ($4 == "") { print 999999, "-", "INVALID", $2, $3, $1, "-"; next }
+        days = floor(($4 - now) / 86400)
+        st = "OK"
+        if (days < 0) st = "EXPIRED"; else if (days < crit) st = "CRITICAL"; else if (days < warn) st = "WARN"
+        print days, days, st, $2, $3, $1, iso($4)
+    }' | sort -t "$(printf '\t')" -k1,1n -k4,4 -k5,5 | cut -f2-
+}
+
+# kubectl calls: tls secrets (1), CRD probe (1, cached), Certificates (1, only
+# when cert-manager is installed).
+certs_data() {
+    {
+        if command -v openssl >/dev/null 2>&1; then
+            kubectl get secrets -A --field-selector type=kubernetes.io/tls \
+                -o jsonpath="$CERTS_SECRET_JSONPATH" 2>/dev/null | certs_scan_secrets
+        fi
+        if kli_has_crd certificates.cert-manager.io; then
+            kubectl get certificates.cert-manager.io -A -o jsonpath="$CERTS_CM_JSONPATH" 2>/dev/null | certs_scan_cm
+        fi
+    } | certs_rows
+}
+
+certs_openssl_hint() {
+    command -v openssl >/dev/null 2>&1 && return 0
+    echo "kli-certs: openssl not found: TLS secrets cannot be inspected (install openssl to enable)." >&2
+}
+
+CERTS_FMT='  %6s  %-9s %-24s %-44s %-12s %s\n'
+certs_format() {
+    awk -F'\t' -v fmt="$CERTS_FMT" -v r="$R" -v g="$G" -v y="$Y" -v nc="$NC" '{
+        name = length($4) > 42 ? substr($4, 1, 42) ".." : $4
+        line = sprintf(fmt, $1, $2, $3, name, $5, $6); sub(/\n$/, "", line)
+        if ($2 == "OK") c = ""; else if ($2 == "WARN") c = y; else c = r
+        print c line (c != "" ? nc : "")
+    }'
+}
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+PLAIN=0; MODE=""; POS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --plain) PLAIN=1; shift ;;
+        --list|--preview) MODE="$1"; shift ;;
+        -n|--namespace) shift 2 ;;
+        *) POS+=("$1"); shift ;;
+    esac
+done
+
+if [[ "$MODE" == "--list" ]]; then
+    certs_data | certs_format
+    exit 0
+fi
+
+if [[ "$MODE" == "--preview" ]]; then
+    NS="${POS[0]:-}"; NAME="${POS[1]:-}"; KIND="${POS[2]:-Secret}"; NAME="${NAME%..}"
+    printf '%s%s%s  %sns: %s · %s%s\n\n' "$B" "$NAME" "$NC" "$D" "$NS" "$KIND" "$NC"
+    if [[ "$KIND" == "Certificate" ]]; then
+        kubectl describe certificates.cert-manager.io "$NAME" -n "$NS" 2>/dev/null | \
+            sed -n '/^Spec:/,$p' | cut -c1-200 | smart_color
+    else
+        kubectl get secret "$NAME" -n "$NS" -o jsonpath='{.data.tls\.crt}' 2>/dev/null | \
+            openssl base64 -d -A 2>/dev/null | \
+            openssl x509 -noout -subject -issuer -serial -dates 2>/dev/null | sed 's/^/   /'
+    fi
+    exit 0
+fi
+
+if [[ $PLAIN -eq 1 || ! -t 1 ]]; then
+    certs_openssl_hint
+    printf 'DAYS\tSTATUS\tNAMESPACE\tNAME\tKIND\tNOT_AFTER\n'
+    certs_data
+    exit 0
+fi
+
+kli_clear
+certs_openssl_hint
+certs_feed() { certs_data | certs_format; }
+# shellcheck disable=SC2059
+HEADER=$(printf "$CERTS_FMT" DAYS STATUS NAMESPACE NAME KIND "NOT AFTER (UTC)")
+# shellcheck disable=SC2086
+# Piped, not preloaded: the screen is up while the secrets are scanned.
+SINCE=$(date +%s)
+SEL=$(kli_feed certs 60 certs_feed | fzf \
+    --expect="$(kli_obj_keys)" \
+    --bind "$KLI_FEED_EMPTY_BIND" \
+    "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+    --header-label=" CERTIFICATES — SORTED BY DAYS LEFT (red < ${CERTS_CRITICAL_DAYS}d) " \
+    --input-label=" Search " \
+    --header="$HEADER" \
+    --border-label=" esc: return • enter: actions • $(kli_obj_keys_hint) • ctrl+r: rescan " \
+    --preview-window=down:9:border-top:wrap \
+    --preview "bash $SCRIPT_DIR/kli-certs --preview {3} {4} {5}" \
+    --bind "ctrl-r:reload(bash $SCRIPT_DIR/kli-certs --list)")
+# --expect: line 1 is the key (empty for enter), line 2 the row.
+KEY=$(printf '%s\n' "$SEL" | sed -n '1p')
+SEL=$(printf '%s\n' "$SEL" | sed -n '2p')
+if [[ -z "$SEL" ]]; then
+    if kli_feed_empty certs "$SINCE"; then
+        kli_notice "CERTIFICATES" "${Y}${ICON_WARN}${NC} No TLS certificates found (or access to secrets denied)."
+    fi
+    exit 0
+fi
+
+NS=$(printf '%s' "$SEL" | awk '{print $3}')
+NAME=$(printf '%s' "$SEL" | awk '{print $4}')
+KIND=$(printf '%s' "$SEL" | awk '{print $5}')
+RES="secrets"; [[ "$KIND" == "Certificate" ]] && RES="certificates.cert-manager.io"
+if [[ "$NAME" == *.. ]]; then
+    FULL=$(kubectl get "$RES" -n "$NS" -o name 2>/dev/null | sed 's|.*/||' | \
+        awk -v p="${NAME%..}" 'index($0, p)==1 { print; exit }')
+    NAME="${FULL:-${NAME%..}}"
+fi
+if kli_obj_key_run "$KEY" "$NS" "$RES" "$NAME"; then
+    exec "$SCRIPT_DIR/kli-certs"
+fi
+exec "$SCRIPT_DIR/kli" -n "$NS" --resource "$RES" --instance "$NAME" --back "kli-certs"

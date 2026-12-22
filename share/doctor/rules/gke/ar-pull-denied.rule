@@ -1,0 +1,19 @@
+# ASSUMPTION: message text from memory of GKE image pull troubleshooting
+# (containerd "403 Forbidden" on the token endpoint, or the AR permission name).
+id=gke-ar-pull-denied
+title=GKE: Artifact Registry / GCR pull denied (node service account lacks artifactregistry.reader)
+priority=85
+match_kind=pod
+match_status=^(Init:)?(ImagePullBackOff|ErrImagePull)$
+match_text=(pkg\.dev|gcr\.io).*(403 Forbidden|denied|[Uu]nauthorized)|artifactregistry\.repositories\.downloadArtifacts
+summary=Artifact Registry refused the pull of {image}. On GKE the kubelet pulls with the node pool's service account, not with the pod's identity.
+cause=The node service account lacks roles/artifactregistry.reader on the repository (or on its project)
+cause=The image lives in another project and no cross-project IAM binding exists
+cause=Node pool created with restricted access scopes (no devstorage.read_only / cloud-platform)
+cause=The repository or image path is wrong, which Artifact Registry also reports as a permission error
+command=kubectl describe pod {pod} -n {ns}
+command=kubectl get node {node} -o jsonpath='{.metadata.labels.cloud\.google\.com/gke-nodepool}'
+command=gcloud container node-pools describe <node-pool> --cluster {cluster} --location {location} --project {project} --format='value(config.serviceAccount,config.oauthScopes)'
+command=gcloud artifacts repositories get-iam-policy <repository> --location <repository-location> --project <repository-project>
+command=gcloud artifacts repositories add-iam-policy-binding <repository> --location <repository-location> --project <repository-project> --member serviceAccount:<node-service-account> --role roles/artifactregistry.reader
+learn_more=https://cloud.google.com/kubernetes-engine/docs/troubleshooting/image-pulls

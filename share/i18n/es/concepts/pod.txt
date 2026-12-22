@@ -1,0 +1,9 @@
+Pod (po) · v1
+
+La unidad más pequeña que ejecuta Kubernetes: uno o más contenedores que
+comparten una dirección de red y volúmenes, programados juntos en un nodo.
+Los pods son desechables. Un controlador (Deployment, StatefulSet, Job...)
+suele crearlos y reemplazarlos; rara vez creas uno a mano.
+
+Fíjate en: STATUS, RESTARTS, y luego describe + logs cuando no está Running.
+Docs: https://kubernetes.io/docs/concepts/workloads/pods/

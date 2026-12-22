@@ -1,0 +1,87 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-01-01T09:30:00Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": "checkout-7d9f8c6b5d-x7k2q",
+        "namespace": "gke-spot"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-01-01T09:30:00Z",
+      "message": "Successfully assigned gke-spot/checkout-7d9f8c6b5d-x7k2q to gke-cl-pool-b-1a2b3c4d-x7k9",
+      "metadata": {
+        "annotations": {},
+        "name": "spot-pod-checkout",
+        "namespace": "gke-spot"
+      },
+      "reason": "Scheduled",
+      "reportingComponent": "",
+      "reportingInstance": "",
+      "source": {
+        "component": "default-scheduler"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-01-01T10:03:00Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": "checkout-7d9f8c6b5d-m4v8z",
+        "namespace": "gke-spot"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-01-01T10:03:00Z",
+      "message": "Successfully assigned gke-spot/checkout-7d9f8c6b5d-m4v8z to gke-cl-pool-b-1a2b3c4d-q2w3",
+      "metadata": {
+        "annotations": {},
+        "name": "spot-pod-checkout-rescheduled",
+        "namespace": "gke-spot"
+      },
+      "reason": "Scheduled",
+      "reportingComponent": "",
+      "reportingInstance": "",
+      "source": {
+        "component": "default-scheduler"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-01-01T09:31:00Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": "queue-0",
+        "namespace": "gke-spot"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-01-01T09:31:00Z",
+      "message": "Successfully assigned gke-spot/queue-0 to gke-cl-pool-b-1a2b3c4d-x7k9",
+      "metadata": {
+        "annotations": {},
+        "name": "spot-pod-queue",
+        "namespace": "gke-spot"
+      },
+      "reason": "Scheduled",
+      "reportingComponent": "",
+      "reportingInstance": "",
+      "source": {
+        "component": "default-scheduler"
+      },
+      "type": "Normal"
+    }
+  ],
+  "kind": "List"
+}

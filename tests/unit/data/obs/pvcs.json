@@ -1,0 +1,77 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "kind": "PersistentVolumeClaim",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:54Z",
+        "finalizers": [
+          "kubernetes.io/pvc-protection"
+        ],
+        "name": "data",
+        "namespace": "pvc-pending"
+      },
+      "spec": {
+        "accessModes": [
+          "ReadWriteOnce"
+        ],
+        "resources": {
+          "requests": {
+            "storage": "64Mi"
+          }
+        },
+        "storageClassName": "standard",
+        "volumeMode": "Filesystem",
+        "volumeName": "pvc-157b0fe6-d2dc-43fd-a27f-db9dc19def0f"
+      },
+      "status": {
+        "accessModes": [
+          "ReadWriteOnce"
+        ],
+        "capacity": {
+          "storage": "64Mi"
+        },
+        "conditions": [
+          {
+            "lastProbeTime": null,
+            "lastTransitionTime": "2026-12-16T16:05:58Z",
+            "message": "A pod is currently referencing this PVC",
+            "reason": "PodUsingPVC",
+            "status": "False",
+            "type": "Unused"
+          }
+        ],
+        "phase": "Bound"
+      }
+    },
+    {
+      "apiVersion": "v1",
+      "kind": "PersistentVolumeClaim",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:54Z",
+        "finalizers": [
+          "kubernetes.io/pvc-protection"
+        ],
+        "name": "orphan",
+        "namespace": "pvc-pending"
+      },
+      "spec": {
+        "accessModes": [
+          "ReadWriteOnce"
+        ],
+        "resources": {
+          "requests": {
+            "storage": "1Gi"
+          }
+        },
+        "storageClassName": "does-not-exist",
+        "volumeMode": "Filesystem"
+      },
+      "status": {
+        "phase": "Pending"
+      }
+    }
+  ],
+  "kind": "List"
+}

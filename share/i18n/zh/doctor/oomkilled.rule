@@ -1,0 +1,5 @@
+title=OOMKilled：容器超出内存限制而被杀死
+summary=容器 {container} 使用的内存超过了其限制，被内核 OOM killer 杀死（退出码 137）。
+cause=内存限制低于应用的实际需要
+cause=内存泄漏，或负载突增（大请求、大批量处理、缓存增长）
+cause=运行时堆大小没有根据容器限制来设置（JVM -Xmx、Node --max-old-space-size、GOMEMLIMIT）

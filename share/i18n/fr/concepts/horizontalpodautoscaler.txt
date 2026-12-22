@@ -1,0 +1,8 @@
+HorizontalPodAutoscaler (hpa) · autoscaling/v2
+
+Ajuste automatiquement le nombre de réplicas d'un workload pour garder
+une métrique (CPU, mémoire, personnalisée) proche d'une cible, entre un
+minimum et un maximum. Il écrase un kubectl scale manuel.
+
+À regarder : TARGETS actuel/cible ; <unknown> veut dire pas de métriques.
+Docs: https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/

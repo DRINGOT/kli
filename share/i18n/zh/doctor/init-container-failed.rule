@@ -1,0 +1,5 @@
+title=Init 容器失败：Pod 始终无法进入主容器阶段
+summary=Init 容器 {container} 以错误退出。在所有 Init 容器成功之前，主容器一直处于 PodInitializing 状态。
+cause=Init 任务本身失败（迁移、等待依赖、下载）：查看其日志
+cause=Init 容器的 command 或 args 错误
+cause=Init 容器等待的某个依赖不可达

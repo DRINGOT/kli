@@ -1,0 +1,1539 @@
+#!/usr/bin/env bash
+# kli-gke - GKE module: cluster discovery, node pools, Workload Identity,
+# Gateway/NEG diagnostics, Cloud Logging, spot tracker, upgrades, pod IP ranges.
+#
+# Every gcloud call is read-only, JSON, time-bounded and (when the data is
+# slow-changing) cached. The single exception is `clusters --connect`
+# (get-credentials writes kubeconfig), which always asks for confirmation.
+# Fix commands are printed, never executed.
+
+# BASH_SOURCE, not $0: the unit tests source this file.
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+SELF="$SCRIPT_DIR/kli-gke"
+TAB=$'\t'
+GKE_TTL=$(kli_cfg cache_ttl)
+GKE_GCLOUD_TIMEOUT=$(kli_cfg gcloud_timeout)
+
+GKE_SUBS="detect clusters pools wi gateway logs spot upgrade ips"
+GKE_POOL_LABEL='cloud.google.com/gke-nodepool'
+GKE_NODE_COLUMNS='NAME:.metadata.name,POOL:.metadata.labels.cloud\.google\.com/gke-nodepool,CPU:.status.allocatable.cpu,MEM:.status.allocatable.memory'
+
+# ASSUMPTION: reasons of node events seen around a spot preemption. All four
+# upstream reasons exist (kubelet graceful shutdown, node lifecycle and cloud
+# node lifecycle controllers); "NodeShutdown" is kept as a defensive alias.
+GKE_SPOT_REASONS='["Shutdown","NodeShutdown","RemovingNode","DeletingNode","NodeNotReady"]'
+
+# --- GENERIC HELPERS ---
+gke_has_jq() { [[ "${KLI_GKE_NO_JQ:-0}" != "1" ]] && has_jq; }
+
+# gke_timeout SECONDS CMD...: macOS ships no timeout(1). Returns 124 on expiry.
+gke_timeout() {
+    local secs="$1" pid watcher rc
+    shift
+    [[ "$secs" =~ ^[0-9]+$ && "$secs" -gt 0 ]] || secs=20
+    "$@" &
+    pid=$!
+    # The watcher must not hold the caller's stdout: a pending sleep would
+    # keep a $(...) capture open long after the command returned.
+    (
+        trap 'kill "$s" 2>/dev/null; exit 0' TERM
+        sleep "$secs" &
+        s=$!
+        wait "$s"
+        # gcloud is a shell wrapper around python: an orphaned child would
+        # keep the caller's pipe open past the deadline.
+        # Parent first, or a wrapper would run on after its child died.
+        kids=$(pgrep -P "$pid" 2>/dev/null)
+        kill -TERM "$pid" 2>/dev/null
+        # shellcheck disable=SC2086
+        [[ -n "$kids" ]] && kill -TERM $kids 2>/dev/null
+    ) >/dev/null 2>&1 &
+    watcher=$!
+    wait "$pid" 2>/dev/null
+    rc=$?
+    kill -TERM "$watcher" 2>/dev/null
+    wait "$watcher" 2>/dev/null
+    (( rc == 143 )) && rc=124
+    return "$rc"
+}
+
+# Read-only gcloud call: JSON, bounded, never prompting.
+# Last gcloud error, readable from the callers' subshells.
+GKE_ERR_FILE="$(kli_state_dir)/gke-last-error"
+
+# gcloud bills API calls to the "quota project" of the local config, which is
+# often an unrelated project where the API is off (IAM, Logging, Recommender).
+# When that is the failure, retry once billed to the cluster's own project.
+gke_gcloud() {
+    local out rc
+    out=$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gke_timeout "$GKE_GCLOUD_TIMEOUT" \
+        gcloud "$@" --format=json 2>"$GKE_ERR_FILE" < /dev/null); rc=$?
+    if [[ $rc -ne 0 && -n "$KLI_GKE_PROJECT" ]] \
+        && grep -Eq 'has not been used in project|SERVICE_DISABLED|not enabled on project' "$GKE_ERR_FILE" 2>/dev/null; then
+        out=$(CLOUDSDK_CORE_DISABLE_PROMPTS=1 gke_timeout "$GKE_GCLOUD_TIMEOUT" \
+            gcloud "$@" "--billing-project=$KLI_GKE_PROJECT" --format=json 2>"$GKE_ERR_FILE" < /dev/null); rc=$?
+    fi
+    [[ $rc -eq 0 ]] && : > "$GKE_ERR_FILE"
+    printf '%s' "$out"
+    [[ -n "$out" ]] && echo
+    return "$rc"
+}
+
+# True when the last gcloud failure says the object does not exist (as opposed
+# to a permission or API problem, where nothing can be concluded).
+gke_last_error_is_not_found() { grep -Eq 'NOT_FOUND|not found|does not exist' "$GKE_ERR_FILE" 2>/dev/null; }
+
+gke_urlencode() {
+    local s="$1" out="" c i
+    local LC_ALL=C
+    for (( i = 0; i < ${#s}; i++ )); do
+        c="${s:i:1}"
+        case "$c" in
+            [A-Za-z0-9._~-]) out="$out$c" ;;
+            *) out="$out$(printf '%%%02X' "'$c")" ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# BSD column collapses empty cells: every producer prints "-" instead.
+gke_align() { column -t -s "$TAB"; }
+
+gke_color() {
+    sed -E \
+        -e "s/(UNHEALTHY=[0-9]+|=False[^ ]*|=Unknown[^ ]*|WARN|missing|fail|FAIL)/${R}\1${NC}/g" \
+        -e "s/(^| )(HEALTHY=[0-9]+)/\1${G}\2${NC}/g" \
+        -e "s/(=True|RUNNING|pass)/${G}\1${NC}/g" \
+        -e "s/(^| )(diagnosis|fix|upgrade|deprecated-api|insight)( )/\1${Y}\2${NC}\3/g" \
+        -e "s/(RECONCILING|PROVISIONING|preemptible|spot|skip)/${Y}\1${NC}/g"
+}
+
+gke_current_ns() {
+    local ns
+    ns=$(kubectl config view --minify -o 'jsonpath={..namespace}' 2>/dev/null)
+    printf '%s' "${ns:-default}"
+}
+
+# --- F30: DETECTION ---
+# gke_detect_reason KLI_GKE SOURCE GCLOUD CONTEXT: pure decision, mirrors
+# kli_gke_enabled. Prints the reason; succeeds only when the module is on.
+gke_detect_reason() {
+    local off="$1" source="$2" gcloud="$3" ctx="$4"
+    if [[ "$off" == "off" ]]; then
+        printf 'disabled by KLI_GKE=off'
+        return 1
+    fi
+    if [[ "$source" == "none" ]]; then
+        printf 'context %s is not a GKE cluster (name is not gke_<project>_<location>_<cluster> and no node carries %s)' \
+            "${ctx:-<none>}" "$GKE_POOL_LABEL"
+        return 1
+    fi
+    case "$gcloud" in
+        missing)
+            printf 'gcloud is not installed (not on PATH)'
+            return 1 ;;
+        unauthenticated)
+            printf 'gcloud has no active account (run: gcloud auth login)'
+            return 1 ;;
+    esac
+    printf 'GKE cluster detected via %s and gcloud is authenticated' "$source"
+}
+
+# Sets GKE_ON GKE_REASON GKE_SOURCE GKE_GCLOUD and KLI_GKE_PROJECT/LOCATION/CLUSTER.
+gke_detect() {
+    local ctx
+    ctx=$(kli_context)
+    GKE_SOURCE=none; GKE_GCLOUD=ready; GKE_ON=no
+    if [[ "$ctx" =~ ^gke_[^_]+_[^_]+_.+$ ]]; then
+        GKE_SOURCE="context-name"
+    elif kli_cluster_is_gke; then
+        GKE_SOURCE="node-label"
+    fi
+    if ! command -v gcloud >/dev/null 2>&1; then
+        GKE_GCLOUD=missing
+    elif ! kli_gcloud_ready; then
+        GKE_GCLOUD=unauthenticated
+    fi
+    kli_gke_parse_context
+    GKE_REASON=$(gke_detect_reason "${KLI_GKE:-}" "$GKE_SOURCE" "$GKE_GCLOUD" "$ctx") && GKE_ON=yes
+}
+
+gke_detect_plain() {
+    gke_detect
+    printf 'gke=%s\n' "$GKE_ON"
+    printf 'reason=%s\n' "$GKE_REASON"
+    printf 'source=%s\n' "$GKE_SOURCE"
+    printf 'gcloud=%s\n' "$GKE_GCLOUD"
+    printf 'project=%s\n' "$KLI_GKE_PROJECT"
+    printf 'location=%s\n' "$KLI_GKE_LOCATION"
+    printf 'cluster=%s\n' "$KLI_GKE_CLUSTER"
+}
+
+# --- F31: CLUSTER DISCOVERY ---
+GKE_CLUSTERS_HEADER="PROJECT${TAB}LOCATION${TAB}NAME${TAB}STATUS${TAB}VERSION${TAB}NODES${TAB}CHANNEL${TAB}MODE"
+
+# shellcheck disable=SC2016
+GKE_JQ_PROJECTS='.[]? | select((.lifecycleState // "ACTIVE") == "ACTIVE") | .projectId
+    | select(. != null and (test("^sys-[0-9]+$") | not))'
+
+# shellcheck disable=SC2016
+GKE_JQ_CLUSTERS='.[]? | [ $p, (.location // .zone // "-"), .name, (.status // "-"),
+      (.currentMasterVersion // "-"), (.currentNodeCount // 0),
+      (.releaseChannel.channel // "-"),
+      (if .autopilot.enabled == true then "autopilot" else "standard" end) ] | @tsv'
+
+# Apps Script projects (sys-<digits>) never host clusters: skipped to save calls.
+gke_projects_parse() { jq -r "$GKE_JQ_PROJECTS" 2>/dev/null; }
+
+# gke_clusters_parse PROJECT < clusters-list JSON
+gke_clusters_parse() { jq -r --arg p "$1" "$GKE_JQ_CLUSTERS" 2>/dev/null; }
+
+# One clusters-list call per project, at most $KLI_GKE_PARALLEL at a time.
+# Projects where the call fails (API disabled, no permission) are skipped.
+gke_clusters_fetch() {
+    local projects p tmp pids="" n=0 max="${KLI_GKE_PARALLEL:-12}"
+    [[ "$max" =~ ^[0-9]+$ && "$max" -gt 0 ]] || max=12
+    projects=$(gke_gcloud projects list | gke_projects_parse)
+    [[ -z "$projects" ]] && return 1
+    tmp=$(mktemp -d) || return 1
+    for p in $projects; do
+        ( gke_gcloud container clusters list --project="$p" > "$tmp/$p.json" ) &
+        pids="$pids $!"
+        n=$((n + 1))
+        if (( n % max == 0 )); then
+            # shellcheck disable=SC2086
+            wait $pids 2>/dev/null
+            pids=""
+        fi
+    done
+    # shellcheck disable=SC2086
+    [[ -n "$pids" ]] && wait $pids 2>/dev/null
+    for p in $projects; do
+        gke_clusters_parse "$p" < "$tmp/$p.json"
+    done
+    rm -rf "$tmp"
+    return 0
+}
+
+gke_clusters_rows() {
+    printf '%s\n' "$GKE_CLUSTERS_HEADER"
+    kli_cache gke-clusters "$GKE_TTL" gke_clusters_fetch
+    return 0
+}
+
+# gke_credentials_cmd NAME LOCATION PROJECT: fills GKE_CMD. --location covers
+# both zonal and regional clusters.
+gke_credentials_cmd() {
+    GKE_CMD=(gcloud container clusters get-credentials "$1" "--location=$2" "--project=$3")
+}
+
+# gke_clusters_match NAME [PROJECT] [LOCATION] < rows: "project<TAB>location<TAB>name" per match.
+gke_clusters_match() {
+    awk -F'\t' -v n="$1" -v p="${2:-}" -v l="${3:-}" \
+        'NR > 1 && $3 == n && (p == "" || $1 == p) && (l == "" || $2 == l) { print $1 "\t" $2 "\t" $3 }'
+}
+
+# --- F32: NODE POOLS ---
+GKE_POOLS_HEADER="POOL${TAB}MACHINE${TAB}SPOT${TAB}AUTOSCALE${TAB}NODES${TAB}ZONES${TAB}VERSION${TAB}UPGRADE${TAB}STATUS${TAB}CPU${TAB}CPU%${TAB}MEM${TAB}MEM%"
+
+# The NodePool resource has no live node count: NODES comes from kubectl.
+# shellcheck disable=SC2016
+GKE_JQ_POOLS='(.nodePools // [])[] | [
+    .name,
+    (.config.machineType // "-"),
+    (if .config.spot == true then "spot" elif .config.preemptible == true then "preemptible" else "no" end),
+    (if .autoscaling.enabled == true then
+        (if ((.autoscaling.totalMaxNodeCount // 0) | tonumber) > 0
+         then "\(.autoscaling.totalMinNodeCount // 0)-\(.autoscaling.totalMaxNodeCount)/total"
+         else "\(.autoscaling.minNodeCount // 0)-\(.autoscaling.maxNodeCount // 0)/zone" end)
+     else "off" end),
+    ((.locations // []) | join(",") | if . == "" then "-" else . end),
+    (.version // "-"),
+    (if .upgradeSettings == null then "-"
+     elif .upgradeSettings.strategy == "BLUE_GREEN" then "blue-green"
+     else "surge=\(.upgradeSettings.maxSurge // 0),unavail=\(.upgradeSettings.maxUnavailable // 0)" end),
+    (.status // "-")
+  ] | @tsv'
+
+# gke_pools_parse CLUSTER_JSON_FILE
+gke_pools_parse() { jq -r "$GKE_JQ_POOLS" "$1" 2>/dev/null; }
+
+# gke_pool_usage NODES_FILE TOP_FILE
+# NODES_FILE: name pool cpu mem (allocatable); TOP_FILE: `kubectl top nodes --no-headers`.
+# Prints: pool, node count, cpu used, cpu %, mem used, mem % (of allocatable).
+gke_pool_usage() {
+    awk '
+        function cpu_m(v) { return (v ~ /m$/) ? v + 0 : v * 1000 }
+        function mem_mi(v) {
+            if (v ~ /Ki$/) return v / 1024
+            if (v ~ /Mi$/) return v + 0
+            if (v ~ /Gi$/) return v * 1024
+            if (v ~ /Ti$/) return v * 1048576
+            return v / 1048576
+        }
+        FILENAME == ARGV[1] {
+            if ($2 == "" || $2 == "<none>") next
+            pool[$1] = $2; n[$2]++
+            acpu[$2] += cpu_m($3); amem[$2] += mem_mi($4)
+            next
+        }
+        ($1 in pool) && $2 ~ /^[0-9]/ {
+            p = pool[$1]; seen[p] = 1
+            ucpu[p] += cpu_m($2); umem[p] += mem_mi($4)
+        }
+        END {
+            for (p in n) {
+                if (seen[p]) {
+                    printf "%s\t%d\t%dm\t%d%%\t%dMi\t%d%%\n", p, n[p], ucpu[p],
+                        (acpu[p] > 0 ? ucpu[p] * 100 / acpu[p] : 0), umem[p],
+                        (amem[p] > 0 ? umem[p] * 100 / amem[p] : 0)
+                } else {
+                    printf "%s\t%d\t-\t-\t-\t-\n", p, n[p]
+                }
+            }
+        }
+    ' "$1" "$2" | sort
+}
+
+# gke_pools_join POOLS_TSV USAGE_TSV: gcloud pools first, then pools only
+# kubectl knows about (labels without a matching pool).
+gke_pools_join() {
+    awk -F'\t' -v OFS='\t' '
+        FILENAME == ARGV[1] { order[++k] = $1; row[$1] = $0; next }
+        { u[$1] = $0; if (!($1 in row)) extra[++e] = $1 }
+        function usage(p, i,   f) {
+            if (!(p in u)) return (i == 2) ? "0" : "-"
+            split(u[p], f, "\t"); return f[i]
+        }
+        END {
+            for (i = 1; i <= k; i++) {
+                p = order[i]; split(row[p], f, "\t")
+                print p, f[2], f[3], f[4], usage(p, 2), f[5], f[6], f[7], f[8], usage(p, 3), usage(p, 4), usage(p, 5), usage(p, 6)
+            }
+            for (i = 1; i <= e; i++) {
+                p = extra[i]
+                print p, "-", "-", "-", usage(p, 2), "-", "-", "-", "not-in-gcloud", usage(p, 3), usage(p, 4), usage(p, 5), usage(p, 6)
+            }
+        }
+    ' "$1" "$2"
+}
+
+# --- F34: WORKLOAD IDENTITY ---
+GKE_WI_HEADER="HOP${TAB}STATUS${TAB}DETAIL"
+GKE_WI_ANNOTATION='iam.gke.io/gcp-service-account'
+
+# gke_wi_member WORKLOAD_POOL NS KSA
+gke_wi_member() { printf 'serviceAccount:%s[%s/%s]' "$1" "$2" "$3"; }
+
+# name@PROJECT.iam.gserviceaccount.com -> PROJECT (empty when not a GSA email).
+gke_gsa_project() {
+    [[ "$1" =~ ^[a-z0-9-]+@([a-z0-9.:-]+)\.iam\.gserviceaccount\.com$ ]] || return 1
+    printf '%s' "${BASH_REMATCH[1]}"
+}
+
+# gke_wi_has_binding MEMBER < iam policy JSON
+gke_wi_has_binding() {
+    jq -e --arg m "$1" \
+        'any(.bindings[]?; .role == "roles/iam.workloadIdentityUser" and any(.members[]?; . == $m))' \
+        >/dev/null 2>&1
+}
+
+# gke_pool_metadata_mode CLUSTER_JSON_FILE POOL: prints the mode, "-" when
+# unset, nothing when the pool is unknown.
+gke_pool_metadata_mode() {
+    jq -r --arg p "$2" '(.nodePools // [])[] | select(.name == $p) | .config.workloadMetadataConfig.mode // "-"' "$1" 2>/dev/null
+}
+
+gke_wi_row() { printf '%s\t%s\t%s\n' "$1" "$2" "${3:--}"; }
+gke_wi_fix() { printf 'fix\t%s\t%s\n' "$1" "$(kli_cmdline "${@:2}")"; }
+
+# gke_wi_check NS POD CLUSTER_JSON_FILE: one row per hop, plus fix rows.
+gke_wi_check() {
+    local ns="$1" pod="$2" cjson="$3" out ksa node hostnet gsa gsa_project gsa_json
+    local wpool member policy pool mode failed=0 gsa_ok=0 autopilot
+    local project="$KLI_GKE_PROJECT" location="$KLI_GKE_LOCATION" cluster="$KLI_GKE_CLUSTER"
+
+    printf '%s\n' "$GKE_WI_HEADER"
+    if ! out=$(kubectl get pod "$pod" -n "$ns" \
+        -o 'jsonpath={.spec.serviceAccountName}{"|"}{.spec.nodeName}{"|"}{.spec.hostNetwork}' 2>/dev/null); then
+        gke_wi_row pod fail "pod $ns/$pod not found"
+        gke_wi_row result fail "1 hop failed"
+        return 0
+    fi
+    # "|" and not a tab: read collapses empty tab-separated fields.
+    IFS='|' read -r ksa node hostnet <<< "$out"
+    ksa="${ksa:-default}"
+    gke_wi_row pod ok "$ns/$pod ksa=$ksa node=${node:-<unscheduled>}"
+    if [[ "$hostnet" == "true" ]]; then
+        gke_wi_row host-network fail "hostNetwork pods bypass the GKE metadata server and get the node identity"
+        failed=$((failed + 1))
+    fi
+
+    gsa=$(kubectl get serviceaccount "$ksa" -n "$ns" \
+        -o "jsonpath={.metadata.annotations.iam\.gke\.io/gcp-service-account}" 2>/dev/null)
+    if [[ -z "$gsa" ]]; then
+        gke_wi_row ksa-annotation fail "ServiceAccount $ns/$ksa has no $GKE_WI_ANNOTATION annotation (direct principal:// IAM grants are not checked)"
+        gke_wi_fix ksa-annotation kubectl annotate serviceaccount "$ksa" -n "$ns" \
+            "$GKE_WI_ANNOTATION=GSA_NAME@$project.iam.gserviceaccount.com"
+        failed=$((failed + 1))
+    elif ! gsa_project=$(gke_gsa_project "$gsa"); then
+        gke_wi_row ksa-annotation fail "$gsa is not a service account email (NAME@PROJECT.iam.gserviceaccount.com)"
+        failed=$((failed + 1))
+        gsa=""
+    else
+        gke_wi_row ksa-annotation ok "$gsa"
+    fi
+
+    wpool=$(jq -r '.workloadIdentityConfig.workloadPool // ""' "$cjson" 2>/dev/null)
+    autopilot=$(jq -r '.autopilot.enabled // false' "$cjson" 2>/dev/null)
+    if [[ -z "$wpool" ]]; then
+        gke_wi_row cluster-wi fail "Workload Identity is not enabled on cluster $cluster"
+        gke_wi_fix cluster-wi gcloud container clusters update "$cluster" "--location=$location" \
+            "--project=$project" "--workload-pool=$project.svc.id.goog"
+        failed=$((failed + 1))
+        wpool="$project.svc.id.goog"
+    else
+        gke_wi_row cluster-wi ok "workload pool $wpool"
+    fi
+    member=$(gke_wi_member "$wpool" "$ns" "$ksa")
+
+    if [[ -z "$gsa" ]]; then
+        gke_wi_row gsa-exists skip "no GSA to look up"
+        gke_wi_row iam-binding skip "no GSA to look up"
+    else
+        gsa_json=$(gke_gcloud iam service-accounts describe "$gsa" "--project=$gsa_project")
+        if [[ -z "$gsa_json" ]] && ! gke_last_error_is_not_found; then
+            # Permission or API problem: say so, and never suggest creating
+            # an account that most likely exists.
+            gke_wi_row gsa-exists unknown "cannot read $gsa in project $gsa_project (permission or IAM API): not checked"
+        elif [[ -z "$gsa_json" ]]; then
+            gke_wi_row gsa-exists fail "$gsa not found in project $gsa_project"
+            gke_wi_fix gsa-exists gcloud iam service-accounts create "${gsa%%@*}" "--project=$gsa_project"
+            failed=$((failed + 1))
+        elif [[ "$(printf '%s' "$gsa_json" | jq -r '.disabled // false' 2>/dev/null)" == "true" ]]; then
+            gke_wi_row gsa-exists fail "$gsa exists but is disabled"
+            gke_wi_fix gsa-exists gcloud iam service-accounts enable "$gsa" "--project=$gsa_project"
+            failed=$((failed + 1))
+        else
+            gke_wi_row gsa-exists ok "$gsa"
+            gsa_ok=1
+        fi
+        if (( gsa_ok == 0 )); then
+            gke_wi_row iam-binding skip "GSA is missing or disabled"
+        else
+            policy=$(gke_gcloud iam service-accounts get-iam-policy "$gsa" "--project=$gsa_project")
+            if [[ -z "$policy" ]]; then
+                gke_wi_row iam-binding fail "cannot read the IAM policy of $gsa (iam.serviceAccounts.getIamPolicy)"
+                failed=$((failed + 1))
+            elif printf '%s' "$policy" | gke_wi_has_binding "$member"; then
+                gke_wi_row iam-binding ok "roles/iam.workloadIdentityUser granted to $member"
+            else
+                gke_wi_row iam-binding fail "roles/iam.workloadIdentityUser is not granted to $member"
+                gke_wi_fix iam-binding gcloud iam service-accounts add-iam-policy-binding "$gsa" \
+                    "--project=$gsa_project" "--role=roles/iam.workloadIdentityUser" "--member=$member"
+                failed=$((failed + 1))
+            fi
+        fi
+    fi
+
+    if [[ "$autopilot" == "true" ]]; then
+        gke_wi_row node-metadata ok "Autopilot: the GKE metadata server is always on"
+    elif [[ -z "$node" ]]; then
+        gke_wi_row node-metadata skip "pod is not scheduled yet"
+    else
+        pool=$(kubectl get node "$node" -o "jsonpath={.metadata.labels.cloud\.google\.com/gke-nodepool}" 2>/dev/null)
+        mode=""
+        [[ -n "$pool" ]] && mode=$(gke_pool_metadata_mode "$cjson" "$pool")
+        if [[ -z "$pool" ]]; then
+            gke_wi_row node-metadata skip "node $node has no $GKE_POOL_LABEL label"
+        elif [[ -z "$mode" ]]; then
+            gke_wi_row node-metadata skip "node pool $pool is unknown to gcloud"
+        elif [[ "$mode" == "GKE_METADATA" ]]; then
+            gke_wi_row node-metadata ok "node pool $pool runs the GKE metadata server"
+        else
+            gke_wi_row node-metadata fail "node pool $pool has workloadMetadataConfig.mode=$mode (need GKE_METADATA)"
+            gke_wi_fix node-metadata gcloud container node-pools update "$pool" "--cluster=$cluster" \
+                "--location=$location" "--project=$project" "--workload-metadata=GKE_METADATA"
+            failed=$((failed + 1))
+        fi
+    fi
+
+    if (( failed == 0 )); then
+        gke_wi_row result pass "all hops are valid"
+    else
+        gke_wi_row result fail "$failed hop(s) failed"
+    fi
+}
+
+# Human rendering of gke_wi_check rows.
+gke_wi_render() {
+    local hop status detail
+    while IFS="$TAB" read -r hop status detail; do
+        case "$hop" in
+            HOP) continue ;;
+            fix) printf '       %sfix:%s %s\n' "$Y" "$NC" "$detail" ;;
+            result)
+                if [[ "$status" == "pass" ]]; then
+                    printf '\n  %s✅ Workload Identity chain is valid%s\n' "$G" "$NC"
+                else
+                    printf '\n  %s❌ Workload Identity chain is broken:%s %s\n' "$R" "$NC" "$detail"
+                fi ;;
+            *)
+                case "$status" in
+                    ok)   printf '  ✅ %s%-15s%s %s\n' "$B" "$hop" "$NC" "$detail" ;;
+                    fail) printf '  ❌ %s%-15s%s %s\n' "$B" "$hop" "$NC" "$detail" ;;
+                    *)    printf '  %s➖ %-15s %s%s\n' "$D" "$hop" "$detail" "$NC" ;;
+                esac ;;
+        esac
+    done
+}
+
+# Pods with their KSA and its GSA annotation: the picker list, and what
+# `wi --plain` prints without a pod. $1: namespace, empty for all.
+gke_wi_overview() {
+    local scope=(-A) pods sas
+    [[ -n "$1" ]] && scope=(-n "$1")
+    pods=$(kubectl get pods "${scope[@]}" --no-headers \
+        -o 'custom-columns=NS:.metadata.namespace,NAME:.metadata.name,KSA:.spec.serviceAccountName' 2>/dev/null)
+    sas=$(kubectl get serviceaccounts "${scope[@]}" --no-headers \
+        -o 'custom-columns=NS:.metadata.namespace,NAME:.metadata.name,GSA:.metadata.annotations.iam\.gke\.io/gcp-service-account' 2>/dev/null)
+    printf 'NAMESPACE\tPOD\tKSA\tGSA\n'
+    awk -v OFS='\t' '
+        FILENAME == ARGV[1] { if ($3 != "<none>") gsa[$1 "/" $2] = $3; next }
+        NF >= 2 {
+            ksa = ($3 == "" || $3 == "<none>") ? "default" : $3
+            k = $1 "/" ksa
+            print $1, $2, ksa, ((k in gsa) ? gsa[k] : "-")
+        }
+    ' <(printf '%s\n' "$sas") <(printf '%s\n' "$pods")
+}
+
+# --- F35: GATEWAY / NEG ---
+GKE_GW_HEADER="KIND${TAB}NAMESPACE${TAB}NAME${TAB}STATUS${TAB}DETAIL"
+
+# Inputs (slurped files): $gw gateways, $rt httproutes, $svc services,
+# $eps endpointslices, $hcp HealthCheckPolicies (may be an empty list).
+# ASSUMPTION: HealthCheckPolicy fields (spec.targetRef.name,
+# spec.default.config.type, .httpHealthCheck.requestPath/.port) follow the
+# networking.gke.io/v1 docs; the CRD is not available on kind.
+# shellcheck disable=SC2016
+GKE_JQ_GATEWAY='
+def nz: if . == null or . == "" then "-" else . end;
+def cond(cs; t):
+    ([cs[]? | select(.type == t)] | .[0]) as $c
+    | if $c == null then "\(t)=?" elif $c.status == "True" then "\(t)=True"
+      else "\(t)=\($c.status)(\($c.reason // "-"))" end;
+def worst(pc; t):
+    [pc[] | cond(.; t)] | ((map(select(endswith("=True") | not)) | .[0]) // .[0] // "\(t)=?");
+def hcpdesc(h):
+    if h == null then "none" else
+        (h.spec.default.config // {}) as $c
+        | (($c.httpHealthCheck // $c.httpsHealthCheck // $c.http2HealthCheck // $c.tcpHealthCheck // {})) as $hc
+        | "\(h.metadata.name)(\($c.type // "?"),path=\($hc.requestPath // "/"),port=\($hc.port // "serving"))"
+    end;
+($gw[0].items // []) as $gws | ($rt[0].items // []) as $rts | ($svc[0].items // []) as $svcs
+| ($eps[0].items // []) as $slices | ($hcp[0].items // []) as $hcps
+| ( $gws[] | . as $g
+    | [ "gateway", .metadata.namespace, .metadata.name,
+        "\(cond(.status.conditions; "Accepted")) \(cond(.status.conditions; "Programmed"))",
+        "class=\(.spec.gatewayClassName | nz) addresses=\([.status.addresses[]?.value] | join(",") | nz) listeners=\(.spec.listeners | length)" ],
+      ( ([.status.conditions[]? | select(.type == "Programmed")] | .[0]) as $p
+        | select($p != null and $p.status != "True")
+        | [ "diagnosis", $g.metadata.namespace, $g.metadata.name, "gateway-not-programmed",
+            "the load balancer is not configured (\($p.reason // "-")): \($p.message | nz)" ] ) ),
+  ( $rts[] | . as $r | .metadata.namespace as $ns
+    | [.status.parents[]?.conditions] as $pc
+    | [ "httproute", $ns, .metadata.name,
+        "\(worst($pc; "Accepted")) \(worst($pc; "ResolvedRefs"))",
+        "parents=\([.spec.parentRefs[]?.name] | join(",") | nz) backends=\([.spec.rules[]?.backendRefs[]? | select((.kind // "Service") == "Service") | "\(.name):\(.port // "-")"] | unique | join(",") | nz)" ],
+      ( select(($pc | length) == 0)
+        | [ "diagnosis", $ns, $r.metadata.name, "route-not-reconciled",
+            "no controller reported a status: check parentRefs, the Gateway allowedRoutes and the GatewayClass controller" ] ),
+      ( [$r.status.parents[]?.conditions[]? | select((.type == "Accepted" or .type == "ResolvedRefs") and .status != "True")]
+        | unique_by(.type)[]
+        | [ "diagnosis", $ns, $r.metadata.name,
+            (if .type == "Accepted" then "route-not-accepted" else "unresolved-backend" end),
+            "\(.reason // "-"): \(.message | nz)" ] ) ),
+  ( [ $rts[] | .metadata.namespace as $ns | .metadata.name as $rn | .spec.rules[]?.backendRefs[]?
+      | select((.kind // "Service") == "Service")
+      | {ns: (.namespace // $ns), name: .name, port: (.port // 0), route: $rn} ]
+    | group_by([.ns, .name, .port])[]
+    | .[0] as $b | (map(.route) | unique | join(",")) as $routes
+    | ([$svcs[] | select(.metadata.namespace == $b.ns and .metadata.name == $b.name)] | .[0]) as $s
+    | if $s == null then
+        [ "backend", $b.ns, "\($b.name):\($b.port)", "missing", "routes=\($routes)" ],
+        [ "diagnosis", $b.ns, "\($b.name):\($b.port)", "service-not-found",
+          "Service \($b.ns)/\($b.name) does not exist: route(s) \($routes) have nowhere to send traffic" ]
+      else
+        ([ $slices[] | select(.metadata.namespace == $b.ns and .metadata.labels["kubernetes.io/service-name"] == $b.name)
+           | .endpoints[]? | select(.conditions.ready != false) ] | length) as $ready
+        | (($s.metadata.annotations["cloud.google.com/neg-status"] // "{}") | (fromjson? // {})) as $neg
+        | ([$hcps[] | select(.metadata.namespace == $b.ns and .spec.targetRef.name == $b.name)] | .[0]) as $h
+        | [ "backend", $b.ns, "\($b.name):\($b.port)",
+            "endpoints=\($ready) neg=\($neg.network_endpoint_groups[($b.port | tostring)] // "none")",
+            "zones=\(($neg.zones // []) | join(",") | nz) hcp=\(hcpdesc($h)) selector=\(($s.spec.selector // {}) | to_entries | map("\(.key)=\(.value)") | join(",") | nz) routes=\($routes)" ]
+      end )
+| @tsv'
+
+# gke_gateway_k8s_rows GW RT SVC EPS HCP (JSON files): kubectl-side rows.
+gke_gateway_k8s_rows() {
+    jq -rn --slurpfile gw "$1" --slurpfile rt "$2" --slurpfile svc "$3" \
+        --slurpfile eps "$4" --slurpfile hcp "$5" "$GKE_JQ_GATEWAY" 2>/dev/null
+}
+
+# gke_bs_for_neg NEG < backend-services list JSON: "name<TAB>region" (region
+# empty for a global backend service).
+gke_bs_for_neg() {
+    jq -r --arg neg "$1" '.[]?
+        | select(any(.backends[]?; (.group // "") | endswith("/networkEndpointGroups/" + $neg)))
+        | [.name, ((.region // "") | split("/") | last // "")] | @tsv' 2>/dev/null | head -n 1
+}
+
+# gke_health_counts < get-health JSON: "healthy<TAB>unhealthy" (anything not
+# HEALTHY counts as unhealthy: UNHEALTHY, DRAINING, TIMEOUT, UNKNOWN).
+gke_health_counts() {
+    jq -r '[.[]?.status.healthStatus[]?.healthState] as $s
+        | [($s | map(select(. == "HEALTHY")) | length), ($s | map(select(. != "HEALTHY")) | length)] | @tsv' 2>/dev/null
+}
+
+# gke_gw_diagnose ENDPOINTS NEG HEALTHY UNHEALTHY HCP PROBE
+# HEALTHY/UNHEALTHY are "-" when the LB health is unknown. Prints
+# "code<TAB>explanation" lines: the usual causes of "no healthy upstream".
+gke_gw_diagnose() {
+    local ep="$1" neg="$2" healthy="$3" unhealthy="$4" hcp="$5" probe="${6:--}" check
+    if [[ "$hcp" == "none" ]]; then
+        check="no HealthCheckPolicy: the LB uses its default check (HTTP GET / on the serving port, expects 200) and ignores the readinessProbe"
+    else
+        check="HealthCheckPolicy $hcp"
+    fi
+    if (( ep == 0 )); then
+        printf 'no-ready-endpoints\tno ready endpoints behind the Service (no pod matches the selector or none is Ready): the LB answers "no healthy upstream"\n'
+        return 0
+    fi
+    if [[ "$neg" == "none" ]]; then
+        printf 'no-neg\tService has no cloud.google.com/neg-status annotation: no NEG was created (check the Service events; NEGs need a VPC-native cluster)\n'
+        return 0
+    fi
+    [[ "$healthy" =~ ^[0-9]+$ && "$unhealthy" =~ ^[0-9]+$ ]] || return 0
+    if (( healthy == 0 && unhealthy > 0 )); then
+        printf 'health-check-mismatch\t%s endpoint(s) Ready in Kubernetes but none healthy for the LB: wrong health check path/port or blocked probes (allow 130.211.0.0/22 and 35.191.0.0/16). %s; readinessProbe: %s\n' \
+            "$ep" "$check" "$probe"
+    elif (( healthy == 0 )); then
+        printf 'neg-empty\t%s endpoint(s) Ready in Kubernetes but the NEG reports none: endpoints not attached yet (check the cloud.google.com/load-balancer-neg-ready readiness gate and the Service events)\n' "$ep"
+    elif (( unhealthy > 0 )); then
+        printf 'partially-unhealthy\t%s of %s LB endpoint(s) fail the health check. %s; readinessProbe: %s\n' \
+            "$unhealthy" "$((healthy + unhealthy))" "$check" "$probe"
+    fi
+}
+
+# --- F36: CLOUD LOGGING ---
+GKE_LOGS_HEADER="TIMESTAMP${TAB}SEVERITY${TAB}POD${TAB}CONTAINER${TAB}MESSAGE"
+
+# gke_logs_filter PROJECT LOCATION CLUSTER [NAMESPACE] [POD] [CONTAINER]
+# Works for deleted pods: the filter only needs the name.
+gke_logs_filter() {
+    local f="resource.type=\"k8s_container\""
+    [[ -n "$1" ]] && f="$f AND resource.labels.project_id=\"$1\""
+    [[ -n "$2" ]] && f="$f AND resource.labels.location=\"$2\""
+    [[ -n "$3" ]] && f="$f AND resource.labels.cluster_name=\"$3\""
+    [[ -n "${4:-}" ]] && f="$f AND resource.labels.namespace_name=\"$4\""
+    [[ -n "${5:-}" ]] && f="$f AND resource.labels.pod_name=\"$5\""
+    [[ -n "${6:-}" ]] && f="$f AND resource.labels.container_name=\"$6\""
+    printf '%s' "$f"
+}
+
+# 90s|30m|1h|2d (what gcloud --freshness accepts, single unit) -> ISO 8601.
+gke_iso_duration() {
+    [[ "$1" =~ ^([0-9]+)([smhd])$ ]] || return 1
+    case "${BASH_REMATCH[2]}" in
+        s) printf 'PT%sS' "${BASH_REMATCH[1]}" ;;
+        m) printf 'PT%sM' "${BASH_REMATCH[1]}" ;;
+        h) printf 'PT%sH' "${BASH_REMATCH[1]}" ;;
+        d) printf 'P%sD' "${BASH_REMATCH[1]}" ;;
+    esac
+}
+
+# gke_logs_url PROJECT FILTER SINCE
+# ASSUMPTION: Logs Explorer deep link format (matrix params `query` and
+# `duration` before `?project=`); verify by opening one generated URL.
+gke_logs_url() {
+    local iso
+    iso=$(gke_iso_duration "$3") || iso="PT1H"
+    printf 'https://console.cloud.google.com/logs/query;query=%s;duration=%s?project=%s' \
+        "$(gke_urlencode "$2")" "$iso" "$(gke_urlencode "$1")"
+}
+
+# gke_logs_parse < `gcloud logging read` JSON (newest first): oldest first.
+gke_logs_parse() {
+    jq -r 'reverse | .[]? | [
+        (.timestamp // .receiveTimestamp // "-"),
+        (.severity // "DEFAULT"),
+        (.resource.labels.pod_name // "-"),
+        (.resource.labels.container_name // "-"),
+        ( ( .textPayload
+            // (.jsonPayload | if . == null then null elif .message != null then (.message | tostring) else tojson end)
+            // (.protoPayload | if . == null then null else tojson end)
+            // "-" )
+          | tostring | gsub("[\\n\\r\\t]+"; " ") | sub(" +$"; "") | if . == "" then "-" else . end )
+      ] | @tsv' 2>/dev/null
+}
+
+# --- F37: SPOT / PREEMPTION ---
+GKE_SPOT_HEADER="TIME${TAB}SOURCE${TAB}NODE${TAB}REASON${TAB}WORKLOADS"
+
+# $nev: node events, $pev: pod "Scheduled" events (the only cheap pod->node
+# link that survives the pod), $ops: compute operations (may be []).
+# Workload = pod name without its generated suffix (best effort).
+# shellcheck disable=SC2016
+GKE_JQ_SPOT='
+def t: (.lastTimestamp // .eventTime // .series.lastObservedTime // .firstTimestamp // .metadata.creationTimestamp // "-");
+# Compute operations carry a zone offset, events are UTC: normalize to sort.
+def utc:
+    if test("Z$") then sub("\\.[0-9]+Z$"; "Z") else
+        (capture("^(?<d>[0-9T:-]+?)(\\.[0-9]+)?(?<s>[+-])(?<h>[0-9]{2}):(?<m>[0-9]{2})$")? // null) as $c
+        | if $c == null then . else
+            (($c.d + "Z" | fromdateiso8601)
+             - (if $c.s == "+" then 1 else -1 end) * (($c.h | tonumber) * 3600 + ($c.m | tonumber) * 60)) | todate
+          end
+    end;
+def workload:
+    if test("-[bcdfghjklmnpqrstvwxz2456789]{6,10}-[bcdfghjklmnpqrstvwxz2456789]{5}$")
+    then sub("-[bcdfghjklmnpqrstvwxz2456789]{6,10}-[bcdfghjklmnpqrstvwxz2456789]{5}$"; "")
+    elif test("-[0-9]+$") then sub("-[0-9]+$"; "")
+    elif test("-[bcdfghjklmnpqrstvwxz2456789]{5}$") then sub("-[bcdfghjklmnpqrstvwxz2456789]{5}$"; "")
+    else . end;
+($nev[0].items // []) as $ne | ($pev[0].items // []) as $pe | ($ops[0] // []) as $o
+| ([ $pe[] | select(.reason == "Scheduled" and .involvedObject.kind == "Pod")
+     | ((.message // "") | capture(" to (?<n>[^ ]+)$")? // null) as $m | select($m != null)
+     | {node: $m.n, w: "\(.involvedObject.namespace)/\(.involvedObject.name | workload)"} ] | unique) as $pn
+| def wl($n): [ $pn[] | select(.node == $n) | .w ] | unique | join(",") | if . == "" then "-" else . end;
+  [ ( $ne[] | select(.involvedObject.kind == "Node") | select(.reason as $r | $reasons | index($r))
+      | {time: (t | utc), source: "event", node: .involvedObject.name, reason: .reason} ),
+    ( $o[] | select(.operationType == "compute.instances.preempted")
+      | {time: ((.insertTime // "-") | utc), source: "gcloud", node: ((.targetLink // "") | split("/") | last // "-"), reason: "preempted"} ) ]
+| sort_by(.time) | reverse | .[] | [.time, .source, .node, .reason, wl(.node)] | @tsv'
+
+# gke_spot_rows NODE_EVENTS POD_EVENTS OPS (JSON files)
+gke_spot_rows() {
+    jq -rn --slurpfile nev "$1" --slurpfile pev "$2" --slurpfile ops "$3" \
+        --argjson reasons "$GKE_SPOT_REASONS" "$GKE_JQ_SPOT" 2>/dev/null
+}
+
+# --- F38: UPGRADE READINESS ---
+GKE_UPGRADE_HEADER="SECTION${TAB}NAME${TAB}VALUE"
+
+# gke_version_cmp A B: prints -1, 0 or 1. Compares 1.31.4-gke.1183000 style
+# versions numerically (sort -V is not portable).
+gke_version_cmp() {
+    local a b x y i
+    a="${1//-gke./.}"; b="${2//-gke./.}"
+    local IFS=.
+    # shellcheck disable=SC2206
+    local av=($a) bv=($b)
+    for i in 0 1 2 3; do
+        x="${av[$i]:-0}"; y="${bv[$i]:-0}"
+        x="${x%%[!0-9]*}"; y="${y%%[!0-9]*}"
+        if (( 10#${x:-0} > 10#${y:-0} )); then printf '1'; return 0; fi
+        if (( 10#${x:-0} < 10#${y:-0} )); then printf '%s' '-1'; return 0; fi
+    done
+    printf '0'
+}
+
+# gke_minor_skew CONTROL_PLANE NODE: minor versions the node is behind.
+gke_minor_skew() {
+    local a b
+    a="${1#*.}"; a="${a%%.*}"; b="${2#*.}"; b="${b%%.*}"
+    [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] || { printf '0'; return 0; }
+    printf '%s' "$(( a - b ))"
+}
+
+# gke_deprecated_apis < apiserver /metrics text.
+# Prints: group, version, resource, subresource, removed_release.
+gke_deprecated_apis() {
+    awk '
+        /^apiserver_requested_deprecated_apis\{/ {
+            if ($NF + 0 < 1) next
+            s = $0; g = ""; v = ""; r = ""; sr = ""; rel = ""
+            while (match(s, /[a-z_]+="[^"]*"/)) {
+                kv = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+                k = kv; sub(/=.*/, "", k)
+                val = kv; sub(/^[^=]*="/, "", val); sub(/"$/, "", val)
+                if (k == "group") g = val
+                else if (k == "version") v = val
+                else if (k == "resource") r = val
+                else if (k == "subresource") sr = val
+                else if (k == "removed_release") rel = val
+            }
+            printf "%s\t%s\t%s\t%s\t%s\n", (g == "" ? "core" : g), v, r, (sr == "" ? "-" : sr), (rel == "" ? "-" : rel)
+        }
+    ' | sort -u
+}
+
+# gke_upgrade_rows CLUSTER_JSON SERVER_CONFIG_JSON DEPRECATED_TSV INSIGHTS_JSON
+# Any file may be empty/missing: the matching section says so.
+gke_upgrade_rows() {
+    local cjson="$1" sjson="$2" dep="$3" ins="$4"
+    local channel master pool ver skew note versions v avail="" target grp gv res sub rel
+
+    channel=$(jq -r '.releaseChannel.channel // "UNSPECIFIED"' "$cjson" 2>/dev/null)
+    master=$(jq -r '.currentMasterVersion // "-"' "$cjson" 2>/dev/null)
+    printf 'cluster\tchannel\t%s\n' "${channel:-UNSPECIFIED}"
+    printf 'cluster\tcontrol-plane\t%s\n' "${master:--}"
+    while IFS="$TAB" read -r pool ver; do
+        [[ -z "$pool" ]] && continue
+        skew=$(gke_minor_skew "$master" "$ver")
+        if [[ "$ver" == "$master" ]]; then note="in sync"
+        elif (( skew > 0 )); then note="$skew minor behind the control plane"
+        else note="patch differs from the control plane"
+        fi
+        printf 'nodepool\t%s\t%s (%s)\n' "$pool" "$ver" "$note"
+    done < <(jq -r '(.nodePools // [])[] | [.name, (.version // "-")] | @tsv' "$cjson" 2>/dev/null)
+
+    if [[ ! -s "$sjson" ]]; then
+        printf 'upgrade\tunavailable\tcould not read gcloud container get-server-config\n'
+    else
+        # No channel: the static (no-channel) list applies.
+        target=$(jq -r --arg c "$channel" \
+            '([.channels[]? | select(.channel == $c)] | .[0].defaultVersion) // .defaultClusterVersion // "-"' "$sjson" 2>/dev/null)
+        versions=$(jq -r --arg c "$channel" \
+            '(([.channels[]? | select(.channel == $c)] | .[0].validVersions) // .validMasterVersions // [])[]' "$sjson" 2>/dev/null)
+        for v in $versions; do
+            [[ "$(gke_version_cmp "$v" "$master")" == "1" ]] && avail="$avail${avail:+,}$v"
+        done
+        printf 'upgrade\tchannel-default\t%s\n' "${target:--}"
+        printf 'upgrade\tavailable\t%s\n' "${avail:-none (control plane is on the newest version of its channel)}"
+    fi
+
+    if [[ ! -e "$dep" ]]; then
+        printf 'deprecated-api\tunavailable\tcannot read the apiserver /metrics endpoint (needs get on nonResourceURL /metrics)\n'
+    elif [[ ! -s "$dep" ]]; then
+        printf 'deprecated-api\tnone\tno deprecated API was requested since the apiserver started\n'
+    else
+        while IFS="$TAB" read -r grp gv res sub rel; do
+            [[ "$sub" != "-" ]] && res="$res/$sub"
+            if [[ "$rel" == "-" ]]; then rel="deprecated, no removal release announced"; else rel="removed in $rel"; fi
+            printf 'deprecated-api\t%s/%s/%s\t%s\n' "$grp" "$gv" "$res" "$rel"
+        done < "$dep"
+    fi
+
+    if [[ ! -s "$ins" ]]; then
+        printf 'insight\tunavailable\tno GKE deprecation insight data (Recommender API disabled, no permission, or none computed)\n'
+    else
+        # ASSUMPTION: deprecation insights carry an insightSubtype starting
+        # with DEPRECATION_ and target //container.googleapis.com/.../clusters/NAME.
+        jq -r --arg suffix "/clusters/$KLI_GKE_CLUSTER" '
+            [ .[]? | select((.insightSubtype // "") | startswith("DEPRECATION"))
+              | select((.stateInfo.state // "ACTIVE") == "ACTIVE")
+              | select(any(.targetResources[]?; endswith($suffix))) ]
+            | if length == 0 then ["insight", "none", "no active deprecation insight for this cluster"] | @tsv
+              else .[] | ["insight", .insightSubtype, ((.description // "-") | gsub("[\\n\\t]+"; " "))] | @tsv end' "$ins" 2>/dev/null
+    fi
+}
+
+# --- F39: POD IP RANGES ---
+GKE_IPS_HEADER="POOL${TAB}RANGE${TAB}CIDR${TAB}NODE_CIDR${TAB}MAX_NODES${TAB}NODES${TAB}RANGE_NODES${TAB}USED%${TAB}PODS${TAB}POD_CAP${TAB}STATUS"
+GKE_IPS_WARN_PCT=80
+
+# gke_cidr_capacity PREFIX: addresses in a /PREFIX IPv4 block.
+gke_cidr_capacity() {
+    if [[ ! "$1" =~ ^[0-9]+$ ]] || (( $1 > 32 )); then
+        printf '0'
+        return 1
+    fi
+    printf '%s' "$(( 1 << (32 - $1) ))"
+}
+
+# gke_pernode_prefix MAX_PODS: GKE reserves at least twice the max pods per
+# node, rounded up to a power of two (110 -> /24, 32 -> /26, 8 -> /28).
+gke_pernode_prefix() {
+    local max="${1:-110}" size=1 bits=0
+    [[ "$max" =~ ^[0-9]+$ && "$max" -gt 0 ]] || max=110
+    while (( size < max * 2 )); do
+        size=$(( size * 2 )); bits=$(( bits + 1 ))
+    done
+    printf '%s' "$(( 32 - bits ))"
+}
+
+# gke_max_nodes RANGE_PREFIX [NODE_PREFIX=24]: nodes a pod range can hold.
+gke_max_nodes() {
+    local range="$1" node="${2:-24}"
+    [[ "$range" =~ ^[0-9]+$ && "$node" =~ ^[0-9]+$ ]] || { printf '0'; return 1; }
+    if (( node < range )); then printf '0'; return 0; fi
+    printf '%s' "$(( 1 << (node - range) ))"
+}
+
+# gke_pct USED TOTAL: integer percentage, 100 when TOTAL is 0 and USED is not.
+gke_pct() {
+    local used="${1:-0}" total="${2:-0}"
+    if (( total <= 0 )); then
+        if (( used > 0 )); then printf '100'; else printf '0'; fi
+        return 0
+    fi
+    printf '%s' "$(( used * 100 / total ))"
+}
+
+gke_ips_status() {
+    if (( $1 > GKE_IPS_WARN_PCT )); then printf 'WARN'; else printf 'ok'; fi
+}
+
+# gke_ips_meta CLUSTER_JSON: "# key=value" lines (Shared VPC aware: the
+# subnet lives in the host project).
+gke_ips_meta() {
+    jq -r --arg p "$KLI_GKE_PROJECT" '
+        ((.networkConfig.subnetwork // "") | capture("^projects/(?<p>[^/]+)/")? | .p) as $host
+        | "# network=\((.networkConfig.network // .network // "-") | split("/") | last) subnet=\((.networkConfig.subnetwork // .subnetwork // "-") | split("/") | last) host_project=\($host // $p) shared_vpc=\(if $host != null and $host != $p then "yes" else "no" end)",
+          "# cluster_pod_range=\(.ipAllocationPolicy.clusterSecondaryRangeName // "-") cluster_pod_cidr=\(.ipAllocationPolicy.clusterIpv4CidrBlock // .clusterIpv4Cidr // "-") services_range=\(.ipAllocationPolicy.servicesSecondaryRangeName // "-") vpc_native=\(.ipAllocationPolicy.useIpAliases // false)"' "$1" 2>/dev/null
+}
+
+# gke_ips_pools CLUSTER_JSON: pool, range name, CIDR, per-node prefix (0 when
+# unset), max pods per node (0 when unset).
+gke_ips_pools() {
+    jq -r '. as $c
+        | (($c.defaultMaxPodsConstraint.maxPodsPerNode // 0) | tonumber) as $dmp
+        | (.nodePools // [])[] | [
+            .name,
+            (.networkConfig.podRange // $c.ipAllocationPolicy.clusterSecondaryRangeName // "-"),
+            (.networkConfig.podIpv4CidrBlock // $c.ipAllocationPolicy.clusterIpv4CidrBlock // $c.clusterIpv4Cidr // "-"),
+            (.podIpv4CidrSize // 0),
+            ((.maxPodsConstraint.maxPodsPerNode // $dmp) | tonumber)
+          ] | @tsv' "$1" 2>/dev/null
+}
+
+# gke_ips_counts NODES_FILE PODS_FILE: pool, nodes, pods holding a pod IP.
+# NODES_FILE: name pool ...; PODS_FILE: node hostNetwork phase.
+gke_ips_counts() {
+    awk -v OFS='\t' '
+        FILENAME == ARGV[1] { if ($2 != "" && $2 != "<none>") { pool[$1] = $2; n[$2]++ } next }
+        ($1 in pool) && $2 != "true" && ($3 == "Running" || $3 == "Pending") { pods[pool[$1]]++ }
+        END { for (p in n) print p, n[p], pods[p] + 0 }
+    ' "$1" "$2" | sort
+}
+
+# gke_ips_rows POOLS_TSV COUNTS_TSV
+# Pools sharing a range exhaust it together: USED% is computed per range.
+gke_ips_rows() {
+    local names=() ranges=() cidrs=() npfx=() maxpods=() nodes=() pods=()
+    local name range cidr np mp i j n rn prefix maxn pct cnt
+    while IFS="$TAB" read -r name range cidr np mp; do
+        [[ -z "$name" ]] && continue
+        (( np == 0 )) && np=$(gke_pernode_prefix "$mp")
+        (( mp == 0 )) && mp=110
+        cnt=$(awk -F'\t' -v p="$name" '$1 == p { print $2 "\t" $3 }' "$2")
+        names+=("$name"); ranges+=("$range"); cidrs+=("$cidr"); npfx+=("$np"); maxpods+=("$mp")
+        nodes+=("${cnt%%"$TAB"*}"); pods+=("${cnt##*"$TAB"}")
+    done < "$1"
+    n=${#names[@]}
+    for (( i = 0; i < n; i++ )); do
+        nodes[i]="${nodes[$i]:-0}"; pods[i]="${pods[$i]:-0}"
+    done
+    for (( i = 0; i < n; i++ )); do
+        rn=0
+        for (( j = 0; j < n; j++ )); do
+            [[ "${ranges[$j]}|${cidrs[$j]}" == "${ranges[$i]}|${cidrs[$i]}" ]] && rn=$(( rn + nodes[j] ))
+        done
+        prefix="${cidrs[$i]##*/}"
+        if [[ "${cidrs[$i]}" != */* || ! "$prefix" =~ ^[0-9]+$ ]]; then
+            printf '%s\t%s\t%s\t/%s\t-\t%s\t%s\t-\t%s\t%s\tunknown\n' "${names[$i]}" "${ranges[$i]}" \
+                "${cidrs[$i]}" "${npfx[$i]}" "${nodes[$i]}" "$rn" "${pods[$i]}" "$(( nodes[i] * maxpods[i] ))"
+            continue
+        fi
+        maxn=$(gke_max_nodes "$prefix" "${npfx[$i]}")
+        pct=$(gke_pct "$rn" "$maxn")
+        printf '%s\t%s\t%s\t/%s\t%s\t%s\t%s\t%s%%\t%s\t%s\t%s\n' "${names[$i]}" "${ranges[$i]}" \
+            "${cidrs[$i]}" "${npfx[$i]}" "$maxn" "${nodes[$i]}" "$rn" "$pct" "${pods[$i]}" \
+            "$(( nodes[i] * maxpods[i] ))" "$(gke_ips_status "$pct")"
+    done
+}
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+# ============================================================================
+# Everything below talks to kubectl / gcloud / fzf.
+# ============================================================================
+# --- ARGS ---
+# The first positional is the sub: `kli -n ns gke wi pod` puts -n first.
+SUB=""; SUB_SET=0
+PLAIN=0; MODE=""; NS=""; SINCE="1h"; LIMIT="200"; ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --plain) PLAIN=1 ;;
+        -n|--namespace) NS="${2:-}"; shift ;;
+        --namespace=*) NS="${1#--namespace=}" ;;
+        --since) SINCE="${2:-}"; shift ;;
+        --since=*) SINCE="${1#--since=}" ;;
+        --limit) LIMIT="${2:-}"; shift ;;
+        --limit=*) LIMIT="${1#--limit=}" ;;
+        --list|--preview|--show|--print-command|--connect|--print-filter|--print-url) MODE="${1#--}" ;;
+        -h|--help) SUB="help"; SUB_SET=1 ;;
+        *)
+            if [[ "$SUB_SET" == "0" ]]; then SUB="$1"; SUB_SET=1; else ARGS+=("$1"); fi ;;
+    esac
+    shift
+done
+# Piped or scripted: behave like --plain.
+[[ -t 1 || -n "$MODE" ]] || PLAIN=1
+[[ "$LIMIT" =~ ^[0-9]+$ ]] || LIMIT=200
+
+GKE_TMP=""
+gke_tmp() {
+    if [[ -z "$GKE_TMP" ]]; then
+        GKE_TMP=$(mktemp -d) || exit 1
+        trap 'rm -rf "$GKE_TMP"' EXIT
+    fi
+}
+
+# One clear line; pause only when a human is looking at a full-screen UI.
+gke_say() {
+    if [[ "$PLAIN" == "1" || -n "$MODE" ]]; then
+        printf '%s\n' "$1"
+    else
+        echo -e "\n  ${Y}${ICON_WARN}${NC} $1"
+        kli_pause
+    fi
+}
+
+# gke_require LEVEL [FEATURE]: FEATURE names what needs jq (empty: jq optional).
+#   gcloud : gcloud usable, any cluster (cluster discovery)
+#   module : GKE module on (F30)
+#   cluster: module on and project/location/cluster known
+gke_require() {
+    local level="$1" feature="$2"
+    gke_detect
+    if [[ "$level" == "gcloud" ]]; then
+        if [[ "${KLI_GKE:-}" == "off" || "$GKE_GCLOUD" != "ready" ]]; then
+            gke_say "GKE module disabled: $(gke_detect_reason "${KLI_GKE:-}" gcloud-only "$GKE_GCLOUD" "")"
+            exit 0
+        fi
+    elif [[ "$GKE_ON" != "yes" ]]; then
+        gke_say "GKE module disabled: $GKE_REASON"
+        exit 0
+    fi
+    if [[ "$level" == "cluster" && ( -z "$KLI_GKE_PROJECT" || -z "$KLI_GKE_LOCATION" || -z "$KLI_GKE_CLUSTER" ) ]]; then
+        gke_say "GKE: cannot tell project/location/cluster from context $(kli_context): set gke_project, gke_location and gke_cluster in $KLI_CONFIG_DIR/config"
+        exit 0
+    fi
+    if [[ -n "$feature" ]] && ! gke_has_jq; then
+        gke_say "jq is required for $feature"
+        exit 0
+    fi
+}
+
+# Fetches the Cluster resource once (pools, WI, upgrade and IP views share it).
+# Sets CJSON to a file path, or says why and exits.
+gke_cluster_file() {
+    gke_tmp
+    CJSON="$GKE_TMP/cluster.json"
+    kli_cache "gke-cluster-$KLI_GKE_PROJECT-$KLI_GKE_LOCATION-$KLI_GKE_CLUSTER" "$GKE_TTL" \
+        gke_gcloud container clusters describe "$KLI_GKE_CLUSTER" \
+        "--location=$KLI_GKE_LOCATION" "--project=$KLI_GKE_PROJECT" > "$CJSON"
+    if [[ ! -s "$CJSON" ]] || ! jq -e '.name' "$CJSON" >/dev/null 2>&1; then
+        gke_say "GKE: could not read cluster $KLI_GKE_PROJECT/$KLI_GKE_LOCATION/$KLI_GKE_CLUSTER with gcloud (not found, no permission or timeout after ${GKE_GCLOUD_TIMEOUT}s)"
+        exit 0
+    fi
+}
+
+gke_nodes_file() {
+    gke_tmp
+    kubectl get nodes --no-headers -o "custom-columns=$GKE_NODE_COLUMNS" > "$GKE_TMP/nodes" 2>/dev/null
+}
+
+# gke_table: rows on stdin -> aligned, colored list for fzf (comments dropped).
+gke_table() { grep -v '^#' | gke_align | gke_color; }
+
+# gke_screen SUB TITLE [EXTRA_FZF_ARGS...]: table screen, prints the selection.
+gke_screen() {
+    local sub="$1" title="$2" list
+    shift 2
+    kli_loading "gcloud + kubectl: loading $title"
+    list=$(gke_rows "$sub" | gke_table)
+    kli_clear
+    printf '%s\n' "$list" | fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+        --header-lines=1 \
+        --header-label=" GKE — $title " \
+        --input-label=" Search " \
+        --border-label=" esc: return • ctrl+c: quit • ctrl+r: refresh (bypass cache) " \
+        --bind "ctrl-r:reload(KLI_NO_CACHE=1 bash $SELF $sub --list ${NS:+-n $NS})" \
+        "$@"
+}
+
+# --- ROWS (plain output of each table view) ---
+gke_rows_pools() {
+    gke_cluster_file
+    gke_nodes_file
+    kubectl top nodes --no-headers > "$GKE_TMP/top" 2>/dev/null
+    gke_pools_parse "$CJSON" > "$GKE_TMP/pools"
+    gke_pool_usage "$GKE_TMP/nodes" "$GKE_TMP/top" > "$GKE_TMP/usage"
+    printf '%s\n' "$GKE_POOLS_HEADER"
+    gke_pools_join "$GKE_TMP/pools" "$GKE_TMP/usage"
+}
+
+gke_rows_gateway() {
+    local scope=(-A) kind ns name status detail ep neg hcp sel bs bsname region health healthy unhealthy probe scopeflag
+    [[ -n "$NS" ]] && scope=(-n "$NS")
+    gke_tmp
+    printf '%s\n' "$GKE_GW_HEADER"
+    if ! kli_has_crd gateways.gateway.networking.k8s.io; then
+        printf '# Gateway API CRDs are not installed on this cluster\n'
+        return 0
+    fi
+    kubectl get gateways.gateway.networking.k8s.io "${scope[@]}" -o json > "$GKE_TMP/gw.json" 2>/dev/null \
+        || echo '{"items":[]}' > "$GKE_TMP/gw.json"
+    kubectl get httproutes.gateway.networking.k8s.io "${scope[@]}" -o json > "$GKE_TMP/rt.json" 2>/dev/null \
+        || echo '{"items":[]}' > "$GKE_TMP/rt.json"
+    kubectl get services "${scope[@]}" -o json > "$GKE_TMP/svc.json" 2>/dev/null \
+        || echo '{"items":[]}' > "$GKE_TMP/svc.json"
+    kubectl get endpointslices.discovery.k8s.io "${scope[@]}" -o json > "$GKE_TMP/eps.json" 2>/dev/null \
+        || echo '{"items":[]}' > "$GKE_TMP/eps.json"
+    echo '{"items":[]}' > "$GKE_TMP/hcp.json"
+    # GKE-only CRD: silently absent elsewhere.
+    if kli_has_crd healthcheckpolicies.networking.gke.io; then
+        kubectl get healthcheckpolicies.networking.gke.io "${scope[@]}" -o json > "$GKE_TMP/hcp.json" 2>/dev/null \
+            || echo '{"items":[]}' > "$GKE_TMP/hcp.json"
+    fi
+    gke_gateway_k8s_rows "$GKE_TMP/gw.json" "$GKE_TMP/rt.json" "$GKE_TMP/svc.json" \
+        "$GKE_TMP/eps.json" "$GKE_TMP/hcp.json" > "$GKE_TMP/gwrows"
+    cat "$GKE_TMP/gwrows"
+
+    bs=""
+    while IFS="$TAB" read -r kind ns name status detail; do
+        [[ "$kind" == "backend" && "$status" =~ ^endpoints=([0-9]+)\ neg=(.+)$ ]] || continue
+        ep="${BASH_REMATCH[1]}"; neg="${BASH_REMATCH[2]}"
+        hcp="none"; [[ "$detail" =~ hcp=([^ ]+) ]] && hcp="${BASH_REMATCH[1]}"
+        sel="-";    [[ "$detail" =~ selector=([^ ]+) ]] && sel="${BASH_REMATCH[1]}"
+        healthy="-"; unhealthy="-"
+        if [[ "$neg" != "none" && -n "$KLI_GKE_PROJECT" ]]; then
+            [[ -z "$bs" ]] && bs=$(kli_cache "gke-backend-services-$KLI_GKE_PROJECT" "$GKE_TTL" \
+                gke_gcloud compute backend-services list "--project=$KLI_GKE_PROJECT")
+            IFS="$TAB" read -r bsname region <<< "$(printf '%s' "$bs" | gke_bs_for_neg "$neg")"
+            if [[ -z "$bsname" ]]; then
+                printf 'health\t%s\t%s\tunknown\tno backend service references NEG %s in project %s\n' \
+                    "$ns" "$name" "$neg" "$KLI_GKE_PROJECT"
+            else
+                scopeflag="--global"; [[ -n "$region" ]] && scopeflag="--region=$region"
+                health=$(gke_gcloud compute backend-services get-health "$bsname" "$scopeflag" "--project=$KLI_GKE_PROJECT")
+                if [[ -z "$health" ]]; then
+                    printf 'health\t%s\t%s\tunknown\tget-health failed for backend service %s\n' "$ns" "$name" "$bsname"
+                else
+                    IFS="$TAB" read -r healthy unhealthy <<< "$(printf '%s' "$health" | gke_health_counts)"
+                    printf 'health\t%s\t%s\tHEALTHY=%s UNHEALTHY=%s\tbackend-service=%s scope=%s\n' \
+                        "$ns" "$name" "${healthy:-0}" "${unhealthy:-0}" "$bsname" "${region:-global}"
+                fi
+            fi
+        fi
+        probe="-"
+        # Only problem backends pay for the extra pod lookup.
+        if [[ "$sel" != "-" && "$ep" != "0" && "$healthy" == "0" ]] || [[ "$sel" != "-" && "${unhealthy:-0}" =~ ^[1-9] ]]; then
+            probe=$(kubectl get pods -n "$ns" -l "$sel" \
+                -o 'jsonpath={range .items[0].spec.containers[*]}{.readinessProbe.httpGet.path}{":"}{.readinessProbe.httpGet.port}{" "}{end}' 2>/dev/null \
+                | tr ' ' '\n' | grep -v '^:$' | grep . | tr '\n' ',' | sed 's/,$//')
+            [[ -z "$probe" ]] && probe="no httpGet readinessProbe"
+        fi
+        gke_gw_diagnose "$ep" "$neg" "$healthy" "$unhealthy" "$hcp" "$probe" | \
+            while IFS="$TAB" read -r code text; do
+                printf 'diagnosis\t%s\t%s\t%s\t%s\n' "$ns" "$name" "$code" "$text"
+            done
+    done < "$GKE_TMP/gwrows"
+}
+
+# Without jq: conditions only, straight from the API server.
+gke_rows_gateway_nojq() {
+    local scope=(-A)
+    [[ -n "$NS" ]] && scope=(-n "$NS")
+    printf '%s\n' "$GKE_GW_HEADER"
+    kubectl get gateways.gateway.networking.k8s.io "${scope[@]}" --no-headers \
+        -o 'custom-columns=NS:.metadata.namespace,NAME:.metadata.name,ACC:.status.conditions[?(@.type=="Accepted")].status,PROG:.status.conditions[?(@.type=="Programmed")].status,CLASS:.spec.gatewayClassName' 2>/dev/null | \
+        awk -v OFS='\t' '{ print "gateway", $1, $2, "Accepted=" $3 " Programmed=" $4, "class=" $5 }'
+    kubectl get httproutes.gateway.networking.k8s.io "${scope[@]}" --no-headers \
+        -o 'custom-columns=NS:.metadata.namespace,NAME:.metadata.name,ACC:.status.parents[*].conditions[?(@.type=="Accepted")].status,RES:.status.parents[*].conditions[?(@.type=="ResolvedRefs")].status,BACKENDS:.spec.rules[*].backendRefs[*].name' 2>/dev/null | \
+        awk -v OFS='\t' '{ print "httproute", $1, $2, "Accepted=" $3 " ResolvedRefs=" $4, "backends=" $5 }'
+    printf '# jq is required for backend, NEG and health analysis\n'
+}
+
+gke_rows_spot() {
+    gke_tmp
+    kubectl get events -A --field-selector involvedObject.kind=Node -o json > "$GKE_TMP/nev.json" 2>/dev/null \
+        || echo '{"items":[]}' > "$GKE_TMP/nev.json"
+    kubectl get events -A --field-selector involvedObject.kind=Pod,reason=Scheduled -o json > "$GKE_TMP/pev.json" 2>/dev/null \
+        || echo '{"items":[]}' > "$GKE_TMP/pev.json"
+    gke_gcloud compute operations list "--filter=operationType=compute.instances.preempted" \
+        "--sort-by=~insertTime" "--limit=$LIMIT" "--project=$KLI_GKE_PROJECT" > "$GKE_TMP/ops.json"
+    printf '%s\n' "$GKE_SPOT_HEADER"
+    if [[ ! -s "$GKE_TMP/ops.json" ]]; then
+        echo '[]' > "$GKE_TMP/ops.json"
+        printf '# gcloud compute operations list returned nothing usable: node events only\n'
+    fi
+    gke_spot_rows "$GKE_TMP/nev.json" "$GKE_TMP/pev.json" "$GKE_TMP/ops.json"
+}
+
+gke_rows_upgrade() {
+    local raw
+    gke_cluster_file
+    kli_cache "gke-server-config-$KLI_GKE_PROJECT-$KLI_GKE_LOCATION" "$GKE_TTL" \
+        gke_gcloud container get-server-config "--location=$KLI_GKE_LOCATION" "--project=$KLI_GKE_PROJECT" \
+        > "$GKE_TMP/server.json"
+    # The metrics file is left missing when /metrics is not readable.
+    if raw=$(kubectl get --raw /metrics 2>/dev/null); then
+        printf '%s\n' "$raw" | gke_deprecated_apis > "$GKE_TMP/deprecated"
+    fi
+    # ASSUMPTION: GKE publishes deprecation insights under this insight type.
+    kli_cache "gke-insights-$KLI_GKE_PROJECT-$KLI_GKE_LOCATION" "$GKE_TTL" \
+        gke_gcloud recommender insights list "--insight-type=google.container.DiagnosisInsight" \
+        "--location=$KLI_GKE_LOCATION" "--project=$KLI_GKE_PROJECT" > "$GKE_TMP/insights.json"
+    printf '%s\n' "$GKE_UPGRADE_HEADER"
+    gke_upgrade_rows "$CJSON" "$GKE_TMP/server.json" "$GKE_TMP/deprecated" "$GKE_TMP/insights.json"
+}
+
+gke_rows_ips() {
+    gke_cluster_file
+    gke_nodes_file
+    kubectl get pods -A --no-headers \
+        -o 'custom-columns=NODE:.spec.nodeName,HOSTNET:.spec.hostNetwork,PHASE:.status.phase' > "$GKE_TMP/pods" 2>/dev/null
+    gke_ips_pools "$CJSON" > "$GKE_TMP/ippools"
+    gke_ips_counts "$GKE_TMP/nodes" "$GKE_TMP/pods" > "$GKE_TMP/ipcounts"
+    gke_ips_meta "$CJSON"
+    printf '%s\n' "$GKE_IPS_HEADER"
+    gke_ips_rows "$GKE_TMP/ippools" "$GKE_TMP/ipcounts"
+}
+
+gke_logs_fetch() {
+    gke_gcloud logging read "$1" "--freshness=$SINCE" "--limit=$LIMIT" "--project=$KLI_GKE_PROJECT" | gke_logs_parse
+}
+
+gke_rows() {
+    case "$1" in
+        clusters) gke_clusters_rows ;;
+        pools)    gke_rows_pools ;;
+        gateway)  if gke_has_jq; then gke_rows_gateway; else gke_rows_gateway_nojq; fi ;;
+        spot)     gke_rows_spot ;;
+        upgrade)  gke_rows_upgrade ;;
+        ips)      gke_rows_ips ;;
+    esac
+}
+
+# Pod picker shared by wi and logs. Prints "ns<TAB>pod"; with --print-query a
+# typed name that matches nothing is returned as-is (deleted pods).
+gke_pick_pod() {
+    local title="$1" free="$2" list out query sel
+    shift 2
+    kli_loading "loading pods and service accounts"
+    list=$(gke_wi_overview "$NS" | gke_align)
+    kli_clear
+    out=$(printf '%s\n' "$list" | fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+        --header-lines=1 --print-query \
+        --header-label=" GKE — $title " \
+        --input-label=" Pod " \
+        "$@")
+    query=$(printf '%s\n' "$out" | sed -n 1p)
+    sel=$(printf '%s\n' "$out" | sed -n 2p)
+    if [[ -n "$sel" ]]; then
+        printf '%s\t%s' "$(awk '{print $1}' <<< "$sel")" "$(awk '{print $2}' <<< "$sel")"
+    elif [[ "$free" == "1" && -n "$query" ]]; then
+        printf '%s\t%s' "${NS:-$(gke_current_ns)}" "$query"
+    fi
+}
+
+gke_menu_entries() {
+    printf '%s\n' \
+        "clusters   Discover clusters across projects" \
+        "pools      Node pools: machine types, autoscaling, live usage" \
+        "wi         Workload Identity: KSA → GSA → IAM binding chain" \
+        "gateway    Gateway / HTTPRoute / NEG diagnostics" \
+        "logs       Cloud Logging for live or deleted pods" \
+        "spot       Recent preemptions and affected workloads" \
+        "upgrade    Versions, channel, deprecated APIs" \
+        "ips        Pod IP range usage per node pool" \
+        "detect     Why the GKE module is on or off"
+}
+
+# --- SUBCOMMANDS ---
+case "$SUB" in
+    help)
+        cat <<EOF
+Usage: kli-gke <sub> [args] [--plain]
+  detect                         is the GKE module on, and why
+  clusters                       clusters across projects (enter: get-credentials)
+           --print-command NAME [PROJECT] [LOCATION]
+           --connect NAME [PROJECT] [LOCATION]
+  pools                          node pools: config and live usage
+  wi [pod] [-n ns]               Workload Identity chain of a pod
+  gateway [-n ns]                Gateway / HTTPRoute / NEG diagnostics
+  logs [pod] [-n ns] [--since 1h] [--limit 200]
+           --print-filter | --print-url
+  spot                           recent preemptions and affected workloads
+  upgrade                        versions, channel, deprecated APIs
+  ips                            pod IP range usage per node pool
+EOF
+        exit 0
+        ;;
+
+    detect)
+        if [[ "$PLAIN" == "1" ]]; then
+            gke_detect_plain
+        else
+            gke_detect
+            echo
+            if [[ "$GKE_ON" == "yes" ]]; then
+                echo -e "  ${G}${ICON_OK}${NC} GKE module ${B}on${NC}: $GKE_REASON"
+            else
+                echo -e "  ${Y}${ICON_WARN}${NC} GKE module ${B}off${NC}: $GKE_REASON"
+            fi
+            echo -e "     ${D}project:${NC} ${KLI_GKE_PROJECT:--}  ${D}location:${NC} ${KLI_GKE_LOCATION:--}  ${D}cluster:${NC} ${KLI_GKE_CLUSTER:--}  ${D}gcloud:${NC} $GKE_GCLOUD"
+        fi
+        exit 0
+        ;;
+
+    clusters)
+        gke_require gcloud "cluster discovery"
+        case "$MODE" in
+            list) gke_rows clusters | gke_table; exit 0 ;;
+            preview)
+                gke_credentials_cmd "${ARGS[2]:-}" "${ARGS[1]:-}" "${ARGS[0]:-}"
+                printf '%senter%s runs (after confirmation):\n  %s\n\n%sThis writes the credentials to your kubeconfig and switches the current context.%s\n' \
+                    "$B" "$NC" "$(kli_cmdline "${GKE_CMD[@]}")" "$D" "$NC"
+                exit 0 ;;
+            print-command|connect)
+                name="${ARGS[0]:-}"
+                if [[ -z "$name" ]]; then
+                    echo "usage: kli-gke clusters --$MODE NAME [PROJECT] [LOCATION]" >&2
+                    exit 2
+                fi
+                if [[ -n "${ARGS[1]:-}" && -n "${ARGS[2]:-}" ]]; then
+                    matches="${ARGS[1]}${TAB}${ARGS[2]}${TAB}$name"
+                else
+                    matches=$(gke_rows clusters | gke_clusters_match "$name" "${ARGS[1]:-}" "${ARGS[2]:-}")
+                fi
+                if [[ -z "$matches" ]]; then
+                    echo "kli-gke: no cluster named $name in the accessible projects" >&2
+                    exit 1
+                fi
+                if [[ "$MODE" == "print-command" ]]; then
+                    while IFS="$TAB" read -r p l n; do
+                        gke_credentials_cmd "$n" "$l" "$p"
+                        kli_cmdline "${GKE_CMD[@]}"; echo
+                    done <<< "$matches"
+                    exit 0
+                fi
+                if [[ "$(printf '%s\n' "$matches" | wc -l)" -gt 1 ]]; then
+                    echo "kli-gke: several clusters are named $name, pass PROJECT and LOCATION:" >&2
+                    printf '%s\n' "$matches" >&2
+                    exit 2
+                fi
+                IFS="$TAB" read -r p l n <<< "$matches"
+                gke_credentials_cmd "$n" "$l" "$p"
+                echo -e "  ${D}$(kli_cmdline "${GKE_CMD[@]}")${NC}"
+                kli_confirm "cluster/$n" "Write credentials for $n ($p/$l) to your kubeconfig and switch context?" || exit 0
+                kli_run "${GKE_CMD[@]}"
+                exit $?
+                ;;
+        esac
+        if [[ "$PLAIN" == "1" ]]; then
+            gke_rows clusters
+            exit 0
+        fi
+        echo -e "  ${D}Listing clusters across projects (cached ${GKE_TTL}s)...${NC}"
+        SEL=$(gke_screen clusters "CLUSTERS — ALL PROJECTS" \
+            --preview-window=down:5:border-top:wrap \
+            --preview "bash $SELF clusters --preview {1} {2} {3}")
+        [[ -z "$SEL" ]] && exit 0
+        read -r p l n _ <<< "$SEL"
+        echo
+        bash "$SELF" clusters --connect "$n" "$p" "$l"
+        kli_pause
+        exit 0
+        ;;
+
+    pools)
+        gke_require cluster "the node pools view"
+        if [[ "$MODE" == "list" ]]; then gke_rows pools | gke_table; exit 0; fi
+        if [[ "$MODE" == "preview" ]]; then
+            pool="${ARGS[0]:-}"
+            printf '%s%s%s  %snodes of this pool%s\n' "$B" "$pool" "$NC" "$D" "$NC"
+            kubectl get nodes -l "$GKE_POOL_LABEL=$pool" 2>/dev/null | smart_color
+            echo
+            kubectl top nodes -l "$GKE_POOL_LABEL=$pool" 2>/dev/null | sed 's/^/  /'
+            exit 0
+        fi
+        if [[ "$PLAIN" == "1" ]]; then gke_rows pools; exit 0; fi
+        gke_cluster_file
+        SEL=$(gke_screen pools "NODE POOLS — $KLI_GKE_CLUSTER" \
+            --preview-window=down:10:border-top \
+            --preview "bash $SELF pools --preview {1}")
+        [[ -z "$SEL" ]] && exit 0
+        # GKE node names embed the pool name: reuse the node dashboard, filtered.
+        exec "$SCRIPT_DIR/kli-node" "$(awk '{print $1}' <<< "$SEL")"
+        ;;
+
+    wi)
+        gke_require cluster "the Workload Identity checker"
+        pod="${ARGS[0]:-}"
+        if [[ "$MODE" == "show" || -n "$pod" ]]; then
+            ns="${NS:-$(gke_current_ns)}"
+            gke_cluster_file
+            if [[ "$PLAIN" == "1" ]]; then
+                gke_wi_check "$ns" "$pod" "$CJSON"
+            else
+                printf '\n  %sWorkload Identity%s  %s%s/%s%s\n\n' "$B" "$NC" "$CY" "$ns" "$pod" "$NC"
+                gke_wi_check "$ns" "$pod" "$CJSON" | gke_wi_render
+            fi
+            exit 0
+        fi
+        if [[ "$PLAIN" == "1" ]]; then
+            gke_wi_overview "$NS"
+            exit 0
+        fi
+        while true; do
+            picked=$(gke_pick_pod "WORKLOAD IDENTITY — pick a pod" 0 \
+                --border-label=" esc: return • enter: full check " \
+                --preview-window=down:14:border-top:wrap \
+                --preview "bash $SELF wi --show {2} -n {1}")
+            [[ -z "$picked" ]] && exit 0
+            kli_clear
+            bash "$SELF" wi --show "${picked#*"$TAB"}" -n "${picked%%"$TAB"*}"
+            kli_pause
+        done
+        ;;
+
+    gateway)
+        gke_require module ""
+        if [[ "$MODE" == "list" ]]; then gke_rows gateway | gke_table; exit 0; fi
+        if [[ "$MODE" == "preview" ]]; then
+            kind="${ARGS[0]:-}"; ns="${ARGS[1]:-}"; name="${ARGS[2]:-}"
+            case "$kind" in
+                gateway)   res="gateways.gateway.networking.k8s.io" ;;
+                httproute) res="httproutes.gateway.networking.k8s.io" ;;
+                backend)   res="services"; name="${name%%:*}" ;;
+                *)
+                    # diagnosis / health: the row is the content, show it unclipped.
+                    printf '%s%s%s  %s/%s\n\n%s\n' "$B" "$kind" "$NC" "$ns" "$name" "${ARGS[3]:-}"
+                    exit 0 ;;
+            esac
+            kubectl describe "$res" "$name" -n "$ns" 2>/dev/null | tail -n 40 | smart_color
+            exit 0
+        fi
+        if [[ "$PLAIN" == "1" ]]; then gke_rows gateway; exit 0; fi
+        SEL=$(gke_screen gateway "GATEWAY / NEG DIAGNOSTICS" \
+            --preview-window=down:45%:border-top:wrap \
+            --preview "bash $SELF gateway --preview {1} {2} {3} {4..}")
+        [[ -z "$SEL" ]] && exit 0
+        read -r kind ns name _ <<< "$SEL"
+        case "$kind" in
+            gateway)   res="gateways.gateway.networking.k8s.io" ;;
+            httproute) res="httproutes.gateway.networking.k8s.io" ;;
+            *)         res="services"; name="${name%%:*}" ;;
+        esac
+        if [[ "$kind" != "gateway" && "$kind" != "httproute" ]] && \
+            ! kubectl get services "$name" -n "$ns" >/dev/null 2>&1; then
+            gke_say "Service $ns/$name does not exist."
+            exec bash "$SELF" gateway ${NS:+-n "$NS"}
+        fi
+        exec "$SCRIPT_DIR/kli" -n "$ns" --resource "$res" --instance "$name" --back "kli-gke:gateway"
+        ;;
+
+    logs)
+        gke_require cluster "Cloud Logging"
+        pod="${ARGS[0]:-}"
+        if ! gke_iso_duration "$SINCE" >/dev/null; then
+            gke_say "kli-gke logs: invalid --since '$SINCE' (use 90s, 30m, 1h, 2d)"
+            exit 0
+        fi
+        if [[ -z "$pod" && "$PLAIN" != "1" && -z "$MODE" ]]; then
+            picked=$(gke_pick_pod "CLOUD LOGGING — pick a pod, or type the name of a deleted one" 1 \
+                --border-label=" esc: return • enter: read logs (a typed name works for deleted pods) ")
+            [[ -z "$picked" ]] && exit 0
+            NS="${picked%%"$TAB"*}"; pod="${picked#*"$TAB"}"
+        fi
+        # A pod name needs a namespace; without a pod, -n alone scopes the query.
+        ns="$NS"
+        [[ -n "$pod" && -z "$ns" ]] && ns=$(gke_current_ns)
+        FILTER=$(gke_logs_filter "$KLI_GKE_PROJECT" "$KLI_GKE_LOCATION" "$KLI_GKE_CLUSTER" "$ns" "$pod")
+        URL=$(gke_logs_url "$KLI_GKE_PROJECT" "$FILTER" "$SINCE")
+        case "$MODE" in
+            print-filter) printf '%s\n' "$FILTER"; exit 0 ;;
+            print-url)    printf '%s\n' "$URL"; exit 0 ;;
+        esac
+        if [[ "$PLAIN" == "1" ]]; then
+            printf '# filter: %s\n# url: %s\n%s\n' "$FILTER" "$URL" "$GKE_LOGS_HEADER"
+            gke_logs_fetch "$FILTER"
+            exit 0
+        fi
+        echo -e "  ${D}gcloud logging read (last $SINCE, max $LIMIT entries)...${NC}"
+        ENTRIES=$(gke_logs_fetch "$FILTER")
+        if [[ -z "$ENTRIES" ]]; then
+            gke_say "No log entry in the last $SINCE for ${ns:+$ns/}${pod:-the cluster}. Logs Explorer: $URL"
+            exit 0
+        fi
+        kli_clear
+        printf '%s\n' "$ENTRIES" | cut -f1,2,4,5 | sed -E \
+            -e "s/${TAB}(ERROR|CRITICAL|ALERT|EMERGENCY)${TAB}/${TAB}${R}\1${NC}${TAB}/" \
+            -e "s/${TAB}(WARNING)${TAB}/${TAB}${Y}\1${NC}${TAB}/" | \
+            fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+            --no-sort --tac --delimiter="$TAB" \
+            --header-label=" GKE — CLOUD LOGGING · ${ns:+$ns/}${pod:-cluster} · last $SINCE " \
+            --input-label=" Search " \
+            --border-label=" esc: return • ctrl+c: quit " \
+            --preview-window=down:8:border-top:wrap \
+            --preview 'printf "%s\n" {4..}' >/dev/null
+        echo -e "\n  ${D}Logs Explorer:${NC} $URL"
+        kli_pause
+        exit 0
+        ;;
+
+    spot)
+        gke_require cluster "the spot tracker"
+        if [[ "$MODE" == "list" ]]; then gke_rows spot | gke_table; exit 0; fi
+        if [[ "$PLAIN" == "1" ]]; then gke_rows spot; exit 0; fi
+        gke_screen spot "SPOT / PREEMPTIONS — $KLI_GKE_CLUSTER" >/dev/null
+        exit 0
+        ;;
+
+    upgrade)
+        gke_require cluster "upgrade readiness"
+        if [[ "$MODE" == "list" ]]; then gke_rows upgrade | gke_table; exit 0; fi
+        if [[ "$PLAIN" == "1" ]]; then gke_rows upgrade; exit 0; fi
+        gke_cluster_file
+        gke_screen upgrade "UPGRADE READINESS — $KLI_GKE_CLUSTER" >/dev/null
+        exit 0
+        ;;
+
+    ips)
+        gke_require cluster "the pod IP range view"
+        if [[ "$MODE" == "list" ]]; then gke_rows ips | gke_table; exit 0; fi
+        if [[ "$MODE" == "preview" ]]; then
+            gke_cluster_file
+            gke_ips_meta "$CJSON" | sed 's/^# //' | tr ' ' '\n' | sed 's/^/  /'
+            exit 0
+        fi
+        if [[ "$PLAIN" == "1" ]]; then gke_rows ips; exit 0; fi
+        gke_cluster_file
+        gke_screen ips "POD IP RANGES — $KLI_GKE_CLUSTER (warn above ${GKE_IPS_WARN_PCT}%)" \
+            --preview-window=down:10:border-top \
+            --preview "bash $SELF ips --preview" >/dev/null
+        exit 0
+        ;;
+
+    "")
+        if [[ "$PLAIN" == "1" ]]; then
+            # shellcheck disable=SC2086
+            printf '%s\n' $GKE_SUBS
+            exit 0
+        fi
+        gke_detect
+        kli_clear
+        SEL=$(gke_menu_entries | fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+            --header-label=" GKE · ${KLI_GKE_CLUSTER:-no cluster} " --input-label=" SELECT ")
+        [[ -z "$SEL" ]] && exit 0
+        sub=$(awk '{print $1}' <<< "$SEL")
+        if [[ "$sub" == "detect" ]]; then
+            bash "$SELF" detect
+            kli_pause
+            exit 0
+        fi
+        exec bash "$SELF" "$sub"
+        ;;
+
+    *)
+        echo "kli-gke: unknown subcommand '$SUB' (expected: $GKE_SUBS)" >&2
+        exit 2
+        ;;
+esac

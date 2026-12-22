@@ -1,0 +1,8 @@
+CronJob (cj) · batch/v1
+
+按 cron 调度创建 Job。每次运行都是一个独立的 Job，有自己的
+Pod。concurrencyPolicy 决定到下一个调度时间点时上一次运行
+仍未结束该如何处理；suspend 会暂停调度。
+
+关注：SCHEDULE、SUSPEND、LAST SCHEDULE。
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/

@@ -1,0 +1,19 @@
+{
+  "_note": "handwritten; ASSUMPTION: GKE message text written from memory of the GKE docs, verify on a real cluster",
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "type": "Warning",
+      "reason": "Failed",
+      "count": 4,
+      "message": "Failed to pull image \"europe-west4-docker.pkg.dev/acme-prod/apps/api:1.4.2\": failed to pull and unpack image \"europe-west4-docker.pkg.dev/acme-prod/apps/api:1.4.2\": failed to resolve reference \"europe-west4-docker.pkg.dev/acme-prod/apps/api:1.4.2\": failed to authorize: failed to fetch oauth token: unexpected status from GET request to https://europe-west4-docker.pkg.dev/v2/token?scope=repository%3Aacme-prod%2Fapps%2Fapi%3Apull&service=europe-west4-docker.pkg.dev: 403 Forbidden"
+    },
+    {
+      "type": "Warning",
+      "reason": "Failed",
+      "count": 4,
+      "message": "Error: ErrImagePull"
+    }
+  ]
+}

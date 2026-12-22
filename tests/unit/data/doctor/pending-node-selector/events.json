@@ -1,0 +1,40 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "count": 3,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:54Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": "wrong-selector",
+        "namespace": "pending",
+        "resourceVersion": "1189",
+        "uid": "3b863af4-6a66-4681-a1f6-57f9109a683f"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:16:02Z",
+      "message": "0/3 nodes are available: 1 node(s) had untolerated taint(s), 2 node(s) didn't match Pod's node affinity/selector. preemption: 0/3 nodes are available: 3 Preemption is not helpful for scheduling.",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:54Z",
+        "name": "wrong-selector.18f1c79195cba16a",
+        "namespace": "pending",
+        "resourceVersion": "2817",
+        "uid": "9e95984f-1450-472c-9692-aff530a9a569"
+      },
+      "reason": "FailedScheduling",
+      "reportingComponent": "default-scheduler",
+      "reportingInstance": "",
+      "source": {
+        "component": "default-scheduler"
+      },
+      "type": "Warning"
+    }
+  ],
+  "kind": "List",
+  "metadata": {
+    "resourceVersion": ""
+  }
+}

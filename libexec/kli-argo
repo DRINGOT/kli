@@ -1,0 +1,327 @@
+#!/usr/bin/env bash
+# kli-argo - ArgoCD applications (sync/health) and Argo Rollouts (status, actions)
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.0")
+
+ARGO_APP_CRD="applications.argoproj.io"
+ARGO_RO_CRD="rollouts.argoproj.io"
+ARGO_PLUGIN_URL="https://argo-rollouts.readthedocs.io/en/stable/installation/#kubectl-plugin-installation"
+
+# ASSUMPTION (argoproj.io/v1alpha1 Application, per the ArgoCD docs; the CRD is
+# not installed on the test cluster so `kubectl explain` cannot confirm):
+# .status.sync.status, .status.health.status, .status.sync.revision,
+# .status.operationState.phase, .spec.project, .spec.destination.namespace.
+ARGO_APP_JSONPATH='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.spec.project}{"\t"}{.status.sync.status}{"\t"}{.status.health.status}{"\t"}{.status.sync.revision}{"\t"}{.spec.destination.namespace}{"\t"}{.status.operationState.phase}{"\n"}{end}'
+
+# Verified with `kubectl explain rollout.status`: phase, message,
+# currentStepIndex, pauseConditions[].reason, readyReplicas, abort; and
+# rollout.spec: paused, replicas, strategy.canary.steps, strategy.blueGreen.
+# ASSUMPTION: .status.canary.weights.canary.weight (the CRD schema leaves
+# `weights` as an opaque object; path taken from the Argo Rollouts API types).
+ARGO_RO_JSONPATH='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.status.phase}{"\t"}{.status.currentStepIndex}{"\t"}{range .spec.strategy.canary.steps[*]}x{end}{"\t"}{.status.canary.weights.canary.weight}{"\t"}{.spec.paused}{"\t"}{range .status.pauseConditions[*]}{.reason},{end}{"\t"}{.status.readyReplicas}{"\t"}{.spec.replicas}{"\t"}{.status.abort}{"\t"}{.spec.strategy.blueGreen.activeService}{"\t"}{.status.message}{"\n"}{end}'
+
+# stdin: ARGO_APP_JSONPATH rows -> TSV, no header:
+# NAMESPACE NAME PROJECT SYNC HEALTH REVISION DEST_NS LAST_OP
+argo_apps_render() {
+    awk -F'\t' -v OFS='\t' 'NF >= 2 {
+        print $1, $2, ($3 != "" ? $3 : "-"), ($4 != "" ? $4 : "Unknown"), ($5 != "" ? $5 : "Unknown"), \
+            ($6 != "" ? $6 : "-"), ($7 != "" ? $7 : "-"), ($8 != "" ? $8 : "-")
+    }' | sort -t "$(printf '\t')" -k1,1 -k2,2
+}
+
+# stdin: ARGO_RO_JSONPATH rows -> TSV, no header:
+# NAMESPACE NAME STATUS STEP WEIGHT PAUSED READY STRATEGY MESSAGE
+# A Rollout the controller never reconciled has no status at all: it renders
+# as Unknown with "-" placeholders instead of blanks.
+argo_rollouts_render() {
+    awk -F'\t' -v OFS='\t' 'NF >= 2 {
+        total = length($5)
+        if ($12 != "") { strategy = "blueGreen"; step = "-" }
+        else {
+            strategy = "canary"
+            step = (total > 0) ? (($4 != "") ? $4 : "-") "/" total : "-"
+        }
+        paused = "no"
+        reasons = $8; sub(/,$/, "", reasons)
+        if (reasons != "") paused = "yes (" reasons ")"
+        else if ($7 == "true") paused = "yes"
+        status = ($3 != "") ? $3 : "Unknown"
+        if ($11 == "true") status = status " (aborted)"
+        msg = $13; gsub(/[\t\r\n]+/, " ", msg)
+        print $1, $2, status, step, ($6 != "" ? $6 "%" : "-"), paused, \
+            ($9 != "" ? $9 : 0) "/" ($10 != "" ? $10 : 1), strategy, (msg != "" ? msg : "-")
+    }' | sort -t "$(printf '\t')" -k1,1 -k2,2
+}
+
+argo_apps_data() {
+    kubectl get "$ARGO_APP_CRD" -A -o jsonpath="$ARGO_APP_JSONPATH" 2>/dev/null | argo_apps_render
+}
+
+argo_rollouts_data() {
+    kubectl get "$ARGO_RO_CRD" -A -o jsonpath="$ARGO_RO_JSONPATH" 2>/dev/null | argo_rollouts_render
+}
+
+argo_has_plugin() { kubectl argo rollouts version >/dev/null 2>&1; }
+
+ARGO_APP_FMT='  %-18s %-36s %-16s %-11s %-12s %-10s %-20s %s\n'
+argo_apps_format() {
+    awk -F'\t' -v fmt="$ARGO_APP_FMT" -v r="$R" -v y="$Y" -v nc="$NC" '{
+        name = length($2) > 34 ? substr($2, 1, 34) ".." : $2
+        line = sprintf(fmt, $1, name, $3, $4, $5, substr($6, 1, 8), $7, $8); sub(/\n$/, "", line)
+        if ($5 == "Degraded" || $5 == "Missing" || $8 == "Failed" || $8 == "Error") line = r line nc
+        else if ($4 != "Synced" || $5 != "Healthy") line = y line nc
+        print line
+    }'
+}
+
+ARGO_RO_FMT='  %-20s %-36s %-22s %-6s %-7s %-22s %-7s %-10s %s\n'
+argo_rollouts_format() {
+    awk -F'\t' -v fmt="$ARGO_RO_FMT" -v r="$R" -v g="$G" -v y="$Y" -v nc="$NC" '{
+        name = length($2) > 34 ? substr($2, 1, 34) ".." : $2
+        line = sprintf(fmt, $1, name, $3, $4, $5, $6, $7, $8, ($9 == "-" ? "" : $9)); sub(/\n$/, "", line)
+        if ($3 ~ /^Degraded/) line = r line nc
+        else if ($3 !~ /^Healthy/) line = y line nc
+        print line
+    }'
+}
+
+argo_confirm() {
+    if [[ $YES -eq 1 ]] && ! kli_is_prod; then return 0; fi
+    kli_confirm "$1" "$2"
+}
+
+argo_end() {
+    local rc="$1"
+    [[ $PAUSE -eq 1 ]] && kli_pause
+    exit "$rc"
+}
+
+argo_resolve_name() {
+    local crd="$1" ns="$2" name="$3" full
+    if [[ "$name" == *.. ]]; then
+        full=$(kubectl get "$crd" -n "$ns" -o name 2>/dev/null | sed 's|.*/||' | \
+            awk -v p="${name%..}" 'index($0, p)==1 { print; exit }')
+        name="${full:-${name%..}}"
+    fi
+    printf '%s' "$name"
+}
+
+# Action picker for one rollout. Mutations run in a child so the list screen
+# survives; "more" replaces this process with the generic action menu.
+argo_rollout_actions() {
+    local ro_ns="$1" ro actions label pick
+    ro=$(argo_resolve_name "$ARGO_RO_CRD" "$ro_ns" "$2")
+    actions=$(printf '%-10s  %s\n' \
+        "promote" "Advance a paused rollout to its next step" \
+        "pause"   "Pause the rollout at its current step" \
+        "abort"   "Abort the update, shift traffic back to stable" \
+        "retry"   "Retry an aborted rollout" \
+        "more"    "describe / yaml / edit / delete (kli action menu)")
+    label=" esc: return "
+    if kli_is_readonly; then
+        actions=$(printf '%s\n' "$actions" | grep '^more ')
+    elif ! argo_has_plugin; then
+        actions=$(printf '%s\n' "$actions" | grep '^more ')
+        label=" kubectl argo rollouts plugin not installed: actions disabled • esc: return "
+    fi
+    # shellcheck disable=SC2086
+    pick=$(printf '%s\n' "$actions" | fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+        --header-label=" rollout/$ro · ns: $ro_ns " --input-label=" ACTION " --border-label="$label" | awk '{print $1}')
+    [[ -z "$pick" ]] && return 0
+    if [[ "$pick" == "more" ]]; then
+        exec "$SCRIPT_DIR/kli" -n "$ro_ns" --resource "$ARGO_RO_CRD" --instance "$ro" --back "kli-argo:rollouts"
+    fi
+    kli_clear; draw_status_bar "rollout $pick"
+    bash "$SCRIPT_DIR/kli-argo" rollouts "$pick" "$ro" -n "$ro_ns" --pause
+}
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+NS=""; PLAIN=0; YES=0; PAUSE=0; POS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -n|--namespace) NS="${2:-}"; shift 2 ;;
+        --plain)  PLAIN=1; shift ;;
+        --yes|-y) YES=1; shift ;;
+        --pause)  PAUSE=1; shift ;;
+        *) POS+=("$1"); shift ;;
+    esac
+done
+SECTION="${POS[0]:-apps}"
+SUB="${POS[1]:-}"
+
+case "$SECTION" in
+# =========================== ARGOCD APPLICATIONS ===========================
+apps)
+    case "$SUB" in
+        --list) argo_apps_data | argo_apps_format; exit 0 ;;
+        --preview)
+            APP_NS="${POS[2]:-}"; APP="${POS[3]:-}"; APP="${APP%..}"
+            kubectl get "$ARGO_APP_CRD" "$APP" -n "$APP_NS" -o jsonpath='{"   Repo:      "}{.spec.source.repoURL}{"\n   Path:      "}{.spec.source.path}{"\n   Target:    "}{.spec.source.targetRevision}{"\n   Dest:      "}{.spec.destination.server}{.spec.destination.name}{" / "}{.spec.destination.namespace}{"\n   Sync:      "}{.status.sync.status}{"  "}{.status.sync.revision}{"\n   Health:    "}{.status.health.status}{"  "}{.status.health.message}{"\n   Last op:   "}{.status.operationState.phase}{"  "}{.status.operationState.message}{"\n\n   Out of sync / unhealthy resources:\n"}{range .status.resources[*]}{"   "}{.kind}{"/"}{.name}{"  "}{.status}{"  "}{.health.status}{"\n"}{end}' 2>/dev/null | \
+                awk 'NR <= 9 || $0 !~ /Synced  (Healthy)?$/' | head -n 40 | cut -c1-200 | smart_color
+            exit 0
+            ;;
+        diff)
+            APP="${POS[2]:-}"
+            if [[ -z "$APP" ]]; then echo "usage: kli-argo apps diff APP" >&2; argo_end 2; fi
+            if ! command -v argocd >/dev/null 2>&1; then
+                echo -e "${Y}${ICON_WARN}${NC} The diff view needs the ${B}argocd${NC} CLI (not found in PATH)."
+                echo -e "  ${D}Install: https://argo-cd.readthedocs.io/en/stable/cli_installation/ then 'argocd login'.${NC}"
+                argo_end 0
+            fi
+            # argocd exits 1 when a diff exists: not an error for the user.
+            KLI_RUN_PAGER=1 kli_run argocd app diff "$APP"
+            RC=$?; [[ $RC -eq 1 ]] && RC=0
+            argo_end "$RC"
+            ;;
+        "") ;;
+        *) echo "kli-argo: unknown apps subcommand '$SUB'" >&2; exit 2 ;;
+    esac
+
+    if ! kli_has_crd "$ARGO_APP_CRD"; then
+        echo "ArgoCD is not installed on this cluster (CRD $ARGO_APP_CRD not found)."
+        [[ $PLAIN -eq 0 && -t 0 && -t 1 ]] && kli_pause
+        exit 0
+    fi
+    if [[ $PLAIN -eq 1 || ! -t 1 ]]; then
+        printf 'NAMESPACE\tNAME\tPROJECT\tSYNC\tHEALTH\tREVISION\tDEST_NS\tLAST_OP\n'
+        argo_apps_data
+        exit 0
+    fi
+    LIST=$(argo_apps_data | argo_apps_format)
+    if [[ -z "$LIST" ]]; then
+        kli_clear; draw_logo "$VERSION"; draw_status_bar "argocd apps"
+        echo -e "\n  ${Y}${ICON_WARN}${NC} No ArgoCD Applications found (or access denied)."
+        [[ -t 0 ]] && kli_pause
+        exit 0
+    fi
+    DIFF_HINT="ctrl+d: diff"
+    command -v argocd >/dev/null 2>&1 || DIFF_HINT="ctrl+d: diff (needs argocd CLI)"
+    # shellcheck disable=SC2059
+    HEADER=$(printf "$ARGO_APP_FMT" NAMESPACE NAME PROJECT SYNC HEALTH REVISION "DEST NS" "LAST OP")
+    APP_PORT=$(kli_free_port)
+    APP_BASE="$(kli_prod_tag) esc: return • enter: actions • $DIFF_HINT"
+    kli_refresh_loop "$APP_PORT" "$APP_BASE" "bash $SCRIPT_DIR/kli-argo apps --list" &
+    BG_PID=$!
+    trap 'kill "$BG_PID" 2>/dev/null' EXIT
+    trap 'exit 130' INT TERM HUP
+    # shellcheck disable=SC2086
+    SEL=$(printf '%s\n' "$LIST" | fzf \
+        "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+        --listen "$APP_PORT" \
+        --header-label=" ARGOCD APPLICATIONS " \
+        --input-label=" Search " \
+        --header="$HEADER" \
+        --border-label="$APP_BASE " \
+        --preview-window=down:16:border-top:wrap \
+        --preview "bash $SCRIPT_DIR/kli-argo apps --preview {1} {2}" \
+        --bind "ctrl-d:execute(bash $SCRIPT_DIR/kli-argo apps diff {2} --pause)")
+    STATUS=$?
+    kill "$BG_PID" 2>/dev/null
+    [[ $STATUS -ne 0 || -z "$SEL" ]] && exit 0
+    APP_NS=$(printf '%s' "$SEL" | awk '{print $1}')
+    APP=$(argo_resolve_name "$ARGO_APP_CRD" "$APP_NS" "$(printf '%s' "$SEL" | awk '{print $2}')")
+    exec "$SCRIPT_DIR/kli" -n "$APP_NS" --resource "$ARGO_APP_CRD" --instance "$APP" --back "kli-argo:apps"
+    ;;
+
+# ============================== ARGO ROLLOUTS ==============================
+rollouts)
+    case "$SUB" in
+        --list) argo_rollouts_data | argo_rollouts_format; exit 0 ;;
+        --preview)
+            RO_NS="${POS[2]:-}"; RO="${POS[3]:-}"; RO="${RO%..}"
+            # Not `kubectl argo rollouts get`: it starts informers and blocks
+            # forever when a sibling CRD (AnalysisRun, Experiment) is missing.
+            kubectl get "$ARGO_RO_CRD" "$RO" -n "$RO_NS" -o jsonpath='{"   Steps:"}{range .spec.strategy.canary.steps[*]}{"\n     - "}{@}{end}{"\n"}' 2>/dev/null | cut -c1-160
+            kubectl describe "$ARGO_RO_CRD" "$RO" -n "$RO_NS" 2>/dev/null | \
+                sed -n '/^Status:/,$p' | cut -c1-200 | smart_color
+            argo_has_plugin || printf '\n   %sActions need the kubectl plugin: %s%s\n' "$D" "$ARGO_PLUGIN_URL" "$NC"
+            exit 0
+            ;;
+        promote|pause|abort|retry)
+            RO="${POS[2]:-}"
+            kli_guard_mutation "$SUB" || argo_end 3
+            if [[ -z "$RO" || -z "$NS" ]]; then
+                echo "usage: kli-argo rollouts $SUB NAME -n NAMESPACE [--yes]" >&2
+                argo_end 2
+            fi
+            if ! argo_has_plugin; then
+                echo -e "${Y}${ICON_WARN}${NC} Rollout actions need the ${B}kubectl argo rollouts${NC} plugin (not installed): read-only view only."
+                echo -e "  ${D}Install: $ARGO_PLUGIN_URL${NC}"
+                argo_end 1
+            fi
+            if ! kubectl get "$ARGO_RO_CRD" "$RO" -n "$NS" -o name >/dev/null 2>&1; then
+                echo -e "${R}${ICON_ERR}${NC} Rollout $RO not found in namespace $NS (or access denied)." >&2
+                argo_end 1
+            fi
+            case "$SUB" in
+                promote) WHAT="Promote rollout/$RO to its next step?" ;;
+                pause)   WHAT="Pause rollout/$RO?" ;;
+                abort)   WHAT="Abort rollout/$RO (traffic goes back to stable)?" ;;
+                retry)   WHAT="Retry aborted rollout/$RO?" ;;
+            esac
+            echo -e "\n  ${B}rollout/$RO${NC} ${D}(ns: $NS)${NC}"
+            argo_confirm "rollout/$RO" "$WHAT" || argo_end 1
+            echo
+            if [[ "$SUB" == "retry" ]]; then
+                kli_run kubectl argo rollouts retry rollout "$RO" -n "$NS"
+            else
+                kli_run kubectl argo rollouts "$SUB" "$RO" -n "$NS"
+            fi
+            argo_end $?
+            ;;
+        "") ;;
+        *) echo "kli-argo: unknown rollouts subcommand '$SUB'" >&2; exit 2 ;;
+    esac
+
+    if ! kli_has_crd "$ARGO_RO_CRD"; then
+        echo "Argo Rollouts is not installed on this cluster (CRD $ARGO_RO_CRD not found)."
+        [[ $PLAIN -eq 0 && -t 0 && -t 1 ]] && kli_pause
+        exit 0
+    fi
+    if [[ $PLAIN -eq 1 || ! -t 1 ]]; then
+        printf 'NAMESPACE\tNAME\tSTATUS\tSTEP\tWEIGHT\tPAUSED\tREADY\tSTRATEGY\tMESSAGE\n'
+        argo_rollouts_data
+        exit 0
+    fi
+    while true; do
+        LIST=$(argo_rollouts_data | argo_rollouts_format)
+        if [[ -z "$LIST" ]]; then
+            kli_clear; draw_logo "$VERSION"; draw_status_bar "rollouts"
+            echo -e "\n  ${Y}${ICON_WARN}${NC} No Rollouts found (or access denied)."
+            [[ -t 0 ]] && kli_pause
+            exit 0
+        fi
+        # shellcheck disable=SC2059
+        HEADER=$(printf "$ARGO_RO_FMT" NAMESPACE NAME STATUS STEP WEIGHT PAUSED READY STRATEGY "")
+        RO_PORT=$(kli_free_port)
+        RO_BASE="$(kli_prod_tag) esc: return • enter: promote / pause / abort / retry"
+        kli_refresh_loop "$RO_PORT" "$RO_BASE" "bash $SCRIPT_DIR/kli-argo rollouts --list" &
+        BG_PID=$!
+        trap 'kill "$BG_PID" 2>/dev/null' EXIT
+        trap 'exit 130' INT TERM HUP
+        # shellcheck disable=SC2086
+        SEL=$(printf '%s\n' "$LIST" | fzf \
+            "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+            --listen "$RO_PORT" \
+            --header-label=" ARGO ROLLOUTS " \
+            --input-label=" Search " \
+            --header="$HEADER" \
+            --border-label="$RO_BASE " \
+            --preview-window=down:18:border-top:wrap \
+            --preview "bash $SCRIPT_DIR/kli-argo rollouts --preview {1} {2}")
+        STATUS=$?
+        kill "$BG_PID" 2>/dev/null
+        [[ $STATUS -ne 0 || -z "$SEL" ]] && exit 0
+        argo_rollout_actions "$(printf '%s' "$SEL" | awk '{print $1}')" "$(printf '%s' "$SEL" | awk '{print $2}')"
+    done
+    ;;
+
+*)
+    echo "kli-argo: unknown section '$SECTION'" >&2
+    echo "usage: kli-argo apps [--plain] | rollouts [--plain] | rollouts promote|pause|abort|retry NAME -n NS [--yes]" >&2
+    exit 2
+    ;;
+esac

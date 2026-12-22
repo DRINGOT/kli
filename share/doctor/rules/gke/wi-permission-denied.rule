@@ -1,0 +1,17 @@
+# ASSUMPTION: Google API client libraries word a 403 differently per language;
+# the regex keys on a 403 / PERMISSION_DENIED next to a Google API or identity.
+id=gke-wi-permission-denied
+title=GKE Workload Identity: Google API answered 403 for this pod's identity
+priority=80
+match_kind=pod|job
+match_log=(403|PERMISSION_DENIED|[Pp]ermission[^.]* denied|[Ff]orbidden).*(googleapis\.com|gserviceaccount\.com|svc\.id\.goog)|(googleapis\.com|gserviceaccount\.com|svc\.id\.goog).*(403|PERMISSION_DENIED|[Pp]ermission[^.]* denied|does not have [a-zA-Z.]+ (access|permission)|[Ff]orbidden)
+summary=A Google Cloud API rejected the credentials the pod obtained through ServiceAccount {sa}.
+cause=ServiceAccount {sa} has no iam.gke.io/gcp-service-account annotation, so the pod is not the identity you granted
+cause=The Google service account (or the KSA principal) lacks the IAM role for the resource it calls
+cause=Workload Identity is not enabled on the node pool (GKE_METADATA), so the pod uses the node service account
+command=kubectl get serviceaccount {sa} -n {ns} -o jsonpath='{.metadata.annotations.iam\.gke\.io/gcp-service-account}'
+command=kubectl get pod {pod} -n {ns} -o jsonpath='{.spec.serviceAccountName}{"\t"}{.spec.nodeName}'
+command=kubectl logs {pod} -n {ns} -c {container} --tail=100
+command=gcloud container node-pools describe <node-pool> --cluster {cluster} --location {location} --project {project} --format='value(config.workloadMetadataConfig.mode)'
+command=gcloud projects get-iam-policy {project} --flatten='bindings[].members' --filter='bindings.members:<google-service-account-email>' --format='value(bindings.role)'
+learn_more=https://cloud.google.com/kubernetes-engine/docs/troubleshooting/workload-identity

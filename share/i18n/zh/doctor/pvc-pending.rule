@@ -1,0 +1,5 @@
+title=PVC Pending：申领未绑定到卷
+summary=PersistentVolumeClaim {pvc} 还没有卷。挂载它的 Pod 会一直处于 Pending 状态。
+cause=没有 StorageClass（或没有默认 StorageClass）能够制备该卷
+cause=制备程序失败：配额、可用区、不支持的大小或访问模式
+cause=没有预先制备的 PersistentVolume 与该申领匹配

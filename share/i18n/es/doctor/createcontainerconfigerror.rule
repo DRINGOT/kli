@@ -1,0 +1,5 @@
+title=CreateContainerConfigError: no se puede construir la configuración del contenedor
+summary=El kubelet no puede montar la configuración del contenedor {container}; el mensaje de espera indica qué referencia está rota.
+cause=Un ConfigMap o Secret referenciado por env / envFrom no existe en el namespace {ns}
+cause=Falta la clave referenciada en el ConfigMap o el Secret
+cause=securityContext o subPath de volumen no válido para este contenedor

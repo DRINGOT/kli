@@ -1,0 +1,5 @@
+title=GKE：Pod 因节点关闭而终止（Spot / 抢占式虚拟机被抢占）
+summary=节点 {node} 已关闭，kubelet 终止了此 Pod。在 Spot 和抢占式节点池上，Compute Engine 可以随时回收虚拟机，只提前约 30 秒通知。
+cause=Pod 运行在被 Compute Engine 抢占的 Spot / 抢占式节点上
+cause=节点因升级、修复或缩容而被移除
+cause=所有副本都位于 Spot 容量上：没有 PodDisruptionBudget，也没有按需实例的后备节点池

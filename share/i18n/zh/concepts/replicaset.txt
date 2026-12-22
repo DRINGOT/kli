@@ -1,0 +1,8 @@
+ReplicaSet (rs) · apps/v1
+
+通过标签选择，保持固定数量的相同 Pod 处于运行状态。
+通常不需要你自己管理：Deployment 为每个修订版本创建一个
+ReplicaSet，并在上线过程中对它们进行扩缩。
+
+关注：DESIRED 与 READY；旧修订版本保持为 0，以便回滚。
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/

@@ -1,0 +1,8 @@
+ConfigMap (cm) · v1 (خريطة إعدادات)
+
+إعدادات غير سرية على شكل أزواج مفتاح/قيمة، تستهلكها الـ Pods
+كمتغيرات بيئة أو كملفات في وحدة تخزين (volume). تبقي الإعدادات
+خارج صورة الحاوية.
+
+راقب: مفتاح أو ConfigMap مفقود يوقف الـ Pod (CreateContainerConfigError).
+Docs: https://kubernetes.io/docs/concepts/configuration/configmap/

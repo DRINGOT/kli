@@ -1,0 +1,5 @@
+title=存活探针失败：kubelet 不断重启容器
+summary=容器 {container} 因存活（或启动）探针失败而被杀死并重启。
+cause=应用启动太慢，且没有 startupProbe / initialDelaySeconds 太短
+cause=探针指向了错误的端口或路径
+cause=应用在负载下确实挂起或死锁（探针在正常发挥作用）

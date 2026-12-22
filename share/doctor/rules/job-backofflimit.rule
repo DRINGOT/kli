@@ -1,0 +1,14 @@
+id=job-backofflimit
+title=Job failed: BackoffLimitExceeded (every retry failed)
+priority=68
+match_kind=job
+match_condition=^Failed=True:BackoffLimitExceeded
+summary=Job {job} is marked Failed: its pods failed more often than spec.backoffLimit allows. The reason is in the logs of the failed pod.
+cause=The job's command exits non-zero (application error, bad arguments, missing input): read the pod logs
+cause=A dependency (database, API, bucket) was unreachable while the job ran
+cause=backoffLimit is too low for a task with transient failures
+command=kubectl logs {pod} -n {ns} -c {container} --tail=100
+command=kubectl describe job {job} -n {ns}
+command=kubectl get pods -n {ns} -l job-name={job}
+command=kubectl get events -n {ns} --field-selector involvedObject.name={job}
+learn_more=https://kubernetes.io/docs/concepts/workloads/controllers/job/

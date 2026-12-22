@@ -1,0 +1,5 @@
+gke-cl-default-pool-aaaa   100m   2%    1000Mi   6%
+gke-cl-pool-a-1111         980m   25%   6200Mi   50%
+gke-cl-pool-a-2222         1960m  50%   3100Mi   25%
+gke-cl-pool-b-3333         4000m  50%   15Gi     50%
+gke-cl-pool-c-4444         <unknown>   <unknown>   <unknown>   <unknown>

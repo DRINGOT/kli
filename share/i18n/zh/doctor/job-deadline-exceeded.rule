@@ -1,0 +1,5 @@
+title=Job 失败：DeadlineExceeded（运行时间超过 activeDeadlineSeconds）
+summary=Job {job} 在 spec.activeDeadlineSeconds 到期后仍在运行，因此被停止。
+cause=任务比预期慢（数据更多、依赖变慢、CPU 被限流）
+cause=对于正常运行而言，activeDeadlineSeconds 太短
+cause=Pod 未能及时启动（无法调度或镜像拉取问题）

@@ -1,0 +1,5 @@
+title=Non planifiable : le pod attend le PVC {pvc}, qui n'est pas lié
+summary=Le pod monte le PersistentVolumeClaim {pvc} et ne peut pas être planifié tant que ce claim n'est pas lié à un volume. Diagnostiquez le claim : kli doctor pvc/{pvc} -n {ns}
+cause=Le PVC {pvc} est Pending : sa StorageClass n'existe pas ou le provisionnement échoue
+cause=Le PVC {pvc} n'existe pas dans le namespace {ns} (faute dans claimName)
+cause=Aucun PersistentVolume ne correspond à la taille, au mode d'accès ou à la StorageClass du claim

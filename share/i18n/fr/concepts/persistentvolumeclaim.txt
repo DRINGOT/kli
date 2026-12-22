@@ -1,0 +1,8 @@
+PersistentVolumeClaim (pvc) · v1
+
+Une demande de stockage par un workload : taille, mode d'accès et
+StorageClass. Le cluster la lie à un PersistentVolume, souvent créé à
+la demande. Les pods montent le claim, pas le volume.
+
+À regarder : STATUS Bound ou Pending ; un claim Pending bloque ses pods.
+Docs: https://kubernetes.io/docs/concepts/storage/persistent-volumes/

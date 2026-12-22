@@ -1,0 +1,14 @@
+id=createcontainerconfigerror-configmap
+title=CreateContainerConfigError: a referenced ConfigMap (or one of its keys) is missing
+priority=65
+match_kind=pod
+match_status=^(Init:)?CreateContainerConfigError$
+match_message=configmap "[^"]+" not found|couldn't find key .* in ConfigMap
+summary=Container {container} reads its environment from a ConfigMap that does not exist in namespace {ns}, or from a key that is not in it.
+cause=The ConfigMap was never created in namespace {ns} (not deployed yet, wrong namespace, typo in its name)
+cause=The ConfigMap exists but the key referenced by configMapKeyRef is missing
+cause=The ConfigMap was renamed or deleted while the workload still references it
+command=kubectl get configmaps -n {ns}
+command=kubectl get pod {pod} -n {ns} -o jsonpath='{range .spec.containers[*]}{.name}{"\t"}{.env}{"\t"}{.envFrom}{"\n"}{end}'
+command=kubectl describe pod {pod} -n {ns}
+learn_more=https://kubernetes.io/docs/tasks/configure-pod-container/configure-pod-configmap/

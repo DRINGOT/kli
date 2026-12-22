@@ -1,0 +1,890 @@
+#!/usr/bin/env bash
+# kli-quiz - Practice kubectl on the live cluster: type the command, KLI checks
+# it. Nothing is ever run: the cluster is only read to build the questions.
+#
+# Usage: kli-quiz [--count N] [--level 1-3] [--seed S] [--only ID] [--read-only] [--plain]
+#        kli-quiz --list
+#        kli-quiz --check 'EXPECTED' 'ANSWER'
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# kli-engine provides kli_split_words and the flag tables of learn mode; it
+# also sources kli-ui.
+# shellcheck source=kli-engine
+KLI_SOURCE_ONLY=1 source "$SCRIPT_DIR/kli-engine" || exit 1
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.0")
+
+# --- VALIDATOR ---
+# Canonical plural of a resource type; unknown types pass through lowercased.
+quiz_canon_type() {
+    local t
+    t=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+    case "$t" in
+        po|pod|pods)                         echo pods ;;
+        deploy|deployment|deployments|deployments.apps|deployment.apps) echo deployments ;;
+        rs|replicaset|replicasets)           echo replicasets ;;
+        sts|statefulset|statefulsets)        echo statefulsets ;;
+        ds|daemonset|daemonsets)             echo daemonsets ;;
+        svc|service|services)                echo services ;;
+        ing|ingress|ingresses)               echo ingresses ;;
+        cm|configmap|configmaps)             echo configmaps ;;
+        secret|secrets)                      echo secrets ;;
+        ns|namespace|namespaces)             echo namespaces ;;
+        no|node|nodes)                       echo nodes ;;
+        pvc|persistentvolumeclaim|persistentvolumeclaims) echo persistentvolumeclaims ;;
+        pv|persistentvolume|persistentvolumes) echo persistentvolumes ;;
+        hpa|horizontalpodautoscaler|horizontalpodautoscalers) echo horizontalpodautoscalers ;;
+        pdb|poddisruptionbudget|poddisruptionbudgets) echo poddisruptionbudgets ;;
+        job|jobs)                            echo jobs ;;
+        cj|cronjob|cronjobs)                 echo cronjobs ;;
+        ev|event|events)                     echo events ;;
+        sa|serviceaccount|serviceaccounts)   echo serviceaccounts ;;
+        ep|endpoints)                        echo endpoints ;;
+        netpol|networkpolicy|networkpolicies) echo networkpolicies ;;
+        sc|storageclass|storageclasses)      echo storageclasses ;;
+        crd|crds|customresourcedefinition|customresourcedefinitions) echo customresourcedefinitions ;;
+        *)                                   echo "$t" ;;
+    esac
+}
+
+# "type/name" -> "TYPE name" (two words), anything else -> canonical type.
+_quiz_split_ref() {
+    case "$1" in
+        */*) printf '%s\n%s\n' "$(quiz_canon_type "${1%%/*}")" "${1#*/}" ;;
+        *,*) printf '%s\n' "$1" | tr ',' '\n' | while IFS= read -r t; do quiz_canon_type "$t"; done | LC_ALL=C sort | paste -sd, - ;;
+        *)   quiz_canon_type "$1" ;;
+    esac
+}
+
+# Target of logs/exec/port-forward/debug: "pod/x" is just "x".
+_quiz_pod_ref() {
+    local t
+    case "$1" in
+        */*) t=$(quiz_canon_type "${1%%/*}")
+             if [[ "$t" == "pods" ]]; then echo "${1#*/}"; else echo "$t/${1#*/}"; fi ;;
+        *)   echo "$1" ;;
+    esac
+}
+
+# _quiz_flag VERB NAME VALUE HASVALUE -> canonical "--long[=value]"
+_quiz_flag() {
+    local verb="$1" name="$2" val="$3" has="$4"
+    case "$name" in -?) name=$(_ex_long "$verb" "$name") ;; esac
+    if [[ "$has" != "1" ]]; then
+        printf '%s\n' "$name"; return
+    fi
+    val="${val#=}"
+    case "$name" in
+        --sort-by)
+            val="${val#\{}"; val="${val%\}}" ;;
+        --selector|--field-selector)
+            val=$(printf '%s' "${val//==/=}" | tr ',' '\n' | LC_ALL=C sort | paste -sd, -) ;;
+        --output)
+            case "$val" in yaml|json|wide|name|YAML|JSON) val=$(printf '%s' "$val" | tr '[:upper:]' '[:lower:]') ;; esac ;;
+    esac
+    # A boolean spelled out: --previous=true is --previous.
+    if [[ "$val" == "true" ]] && ! _ex_takes_value "$verb" "$name"; then
+        printf '%s\n' "$name"; return
+    fi
+    printf '%s=%s\n' "$name" "$val"
+}
+
+# quiz_normalize "COMMAND LINE": canonical form. Positionals keep their order,
+# flags are rewritten to --long=value and sorted, so two commands kubectl
+# treats the same normalize to the same string.
+quiz_normalize() {
+    local verb="" a val rest="" hasrest=0 i=0 flags="" out line
+    local pos=()
+    kli_split_words "$1"
+    set -- "${KLI_WORDS[@]}"
+    case "${1:-}" in kubectl|k) shift ;; esac
+    while [[ $# -gt 0 ]]; do
+        a="$1"; shift
+        case "$a" in
+            --) rest="$*"; hasrest=1; break ;;
+            --*=*) flags="$flags$(_quiz_flag "$verb" "${a%%=*}" "${a#*=}" 1)"$'\n' ;;
+            --*)
+                if _ex_takes_value "$verb" "$a" && [[ $# -gt 0 ]]; then
+                    val="$1"; shift
+                    flags="$flags$(_quiz_flag "$verb" "$a" "$val" 1)"$'\n'
+                else
+                    flags="$flags$(_quiz_flag "$verb" "$a" "" 0)"$'\n'
+                fi ;;
+            -it|-ti) flags="$flags--stdin"$'\n'"--tty"$'\n' ;;
+            -[a-zA-Z])
+                if _ex_takes_value "$verb" "$a" && [[ $# -gt 0 ]]; then
+                    val="$1"; shift
+                    flags="$flags$(_quiz_flag "$verb" "$a" "$val" 1)"$'\n'
+                else
+                    flags="$flags$(_quiz_flag "$verb" "$a" "" 0)"$'\n'
+                fi ;;
+            -[noclL]?*) flags="$flags$(_quiz_flag "$verb" "${a:0:2}" "${a:2}" 1)"$'\n' ;;
+            -?*) flags="$flags$a"$'\n' ;;
+            *)
+                if [[ -z "$verb" ]]; then verb="$a"; else pos+=("$a"); fi ;;
+        esac
+    done
+
+    out="kubectl${verb:+ $verb}"
+    for a in "${pos[@]}"; do
+        i=$((i + 1))
+        case "$verb" in
+            get|describe|delete|edit|scale|patch|label|annotate|autoscale|expose|wait)
+                if (( i == 1 )); then
+                    while IFS= read -r line; do out="$out $line"; done < <(_quiz_split_ref "$a")
+                else
+                    case "$a" in
+                        */*) while IFS= read -r line; do out="$out $line"; done < <(_quiz_split_ref "$a") ;;
+                        *)   out="$out $a" ;;
+                    esac
+                fi ;;
+            rollout)
+                if (( i == 2 )); then
+                    while IFS= read -r line; do out="$out $line"; done < <(_quiz_split_ref "$a")
+                else
+                    out="$out $a"
+                fi ;;
+            logs|exec|port-forward|debug)
+                if (( i == 1 )); then out="$out $(_quiz_pod_ref "$a")"; else out="$out $a"; fi ;;
+            top)
+                if (( i == 1 )); then out="$out $(quiz_canon_type "$a")"; else out="$out $a"; fi ;;
+            explain)
+                case "$a" in
+                    *.*) out="$out $(quiz_canon_type "${a%%.*}").${a#*.}" ;;
+                    *)   out="$out $(quiz_canon_type "$a")" ;;
+                esac ;;
+            cordon|uncordon|drain)
+                out="$out ${a#node/}" ;;
+            create)
+                if (( i == 1 )); then
+                    case "$a" in
+                        deploy) a=deployment ;; cj) a=cronjob ;; cm) a=configmap ;;
+                        ns) a=namespace ;; svc) a=service ;; sa) a=serviceaccount ;;
+                    esac
+                fi
+                out="$out $a" ;;
+            auth)
+                if (( i == 3 )); then
+                    while IFS= read -r line; do out="$out $line"; done < <(_quiz_split_ref "$a")
+                else
+                    out="$out $a"
+                fi ;;
+            *) out="$out $a" ;;
+        esac
+    done
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && out="$out $line"
+    done < <(printf '%s' "$flags" | LC_ALL=C sort -u)
+    (( hasrest )) && out="$out -- $rest"
+    printf '%s\n' "$out"
+}
+
+quiz_equivalent() {
+    [[ "$(quiz_normalize "$1")" == "$(quiz_normalize "$2")" ]]
+}
+
+# quiz_check "EXPECTED [;; ALTERNATE]..." "ANSWER"
+quiz_check() {
+    local expected="$1" answer="$2" alt
+    [[ -z "${answer// /}" ]] && return 1
+    while [[ -n "$expected" ]]; do
+        if [[ "$expected" == *" ;; "* ]]; then
+            alt="${expected%% ;; *}"; expected="${expected#* ;; }"
+        else
+            alt="$expected"; expected=""
+        fi
+        quiz_equivalent "$alt" "$answer" && return 0
+    done
+    return 1
+}
+
+# Words of a command line as quiz_normalize sees them, plus where each one sits
+# in the line: QUIZ_W (word), QUIZ_W0 / QUIZ_W1 (start / end offset, end
+# excluded). Quotes follow kli_split_words.
+_quiz_words() {
+    local s="$1" c word="" inword=0 q="" i n=${#1} start=0
+    QUIZ_W=(); QUIZ_W0=(); QUIZ_W1=()
+    for (( i = 0; i < n; i++ )); do
+        c="${s:i:1}"
+        if [[ -n "$q" ]]; then
+            if [[ "$c" == "$q" ]]; then
+                q=""
+            elif [[ "$q" == '"' && "$c" == "\\" && $((i + 1)) -lt $n ]]; then
+                i=$((i + 1)); word="$word${s:i:1}"
+            else
+                word="$word$c"
+            fi
+            continue
+        fi
+        case "$c" in
+            ' '|$'\t')
+                if (( inword )); then
+                    QUIZ_W+=("$word"); QUIZ_W0+=("$start"); QUIZ_W1+=("$i"); word=""; inword=0
+                fi
+                continue ;;
+        esac
+        (( inword )) || { start=$i; inword=1; }
+        case "$c" in
+            "'"|'"') q="$c" ;;
+            "\\")    i=$((i + 1)); word="$word${s:i:1}" ;;
+            *)       word="$word$c" ;;
+        esac
+    done
+    if (( inword )); then QUIZ_W+=("$word"); QUIZ_W0+=("$start"); QUIZ_W1+=("$n"); fi
+    return 0
+}
+
+# One word quoted for the shell, so quiz_normalize splits it back the same.
+_quiz_q() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+
+# quiz_mark "LINE" "OTHER" [ON] [OFF]: LINE as written, with the parts OTHER
+# lacks wrapped in ON/OFF (red by default). A part is the verb, one
+# positional, one flag with its value, or what follows "--". Parts compare in
+# their normalized form: -n data matches --namespace=data, svc matches services.
+# Used both ways: the answer against the expected command (what is wrong),
+# the expected command against the answer (the correction).
+quiz_mark() {
+    local line="$1" other="$2" on="${3:-$R}" off="${4:-$NC}"
+    local got other_rest="" line_rest verb="" prefix="" prev="kubectl" canon k j n bad tok out="" at=0
+    local miss=() toks=()
+    got=" $(quiz_normalize "$other") "
+    [[ "$other" == *" -- "* ]] && other_rest="${other#* -- }"
+    _quiz_words "$line"
+    n=${#QUIZ_W[@]}
+    for (( k = 0; k < n; k++ )); do miss[k]=0; done
+    k=0
+    [[ "${QUIZ_W[0]:-}" == "kubectl" || "${QUIZ_W[0]:-}" == "k" ]] && k=1
+    while (( k < n )); do
+        j=$k; bad=0
+        case "${QUIZ_W[k]}" in
+            --)
+                line_rest="${line:${QUIZ_W0[k]}}"; line_rest="${line_rest#--}"; line_rest="${line_rest# }"
+                if [[ "$line_rest" != "$other_rest" ]]; then
+                    for (( j = k; j < n; j++ )); do miss[j]=1; done
+                fi
+                break ;;
+            -?*)
+                if [[ "${QUIZ_W[k]}" =~ ^(--[a-z-]+|-[a-zA-Z])$ ]] \
+                    && _ex_takes_value "$verb" "${QUIZ_W[k]}" && (( k + 1 < n )); then
+                    j=$((k + 1))
+                fi
+                canon="kubectl${verb:+ $verb} $(_quiz_q "${QUIZ_W[k]}")"
+                (( j > k )) && canon="$canon $(_quiz_q "${QUIZ_W[j]}")"
+                canon=$(quiz_normalize "$canon")
+                canon="${canon#kubectl}"; canon="${canon# $verb}" ;;
+            *)
+                if [[ -z "$verb" ]]; then
+                    verb="${QUIZ_W[k]}"; prefix="kubectl $verb"; canon="$verb"
+                else
+                    prefix="$prefix $(_quiz_q "${QUIZ_W[k]}")"
+                    canon=$(quiz_normalize "$prefix")
+                    canon="${canon#"$(quiz_normalize "$prev")"}"
+                fi
+                prev="$prefix" ;;
+        esac
+        # Split without pathname expansion: a token may hold * or [...].
+        # Not a here-string: see the line-by-line loop (--seed).
+        toks=()
+        IFS=' ' read -r -a toks < <(printf '%s\n' "$canon")
+        for tok in ${toks[@]+"${toks[@]}"}; do
+            [[ "$got" == *" $tok "* ]] || bad=1
+        done
+        # Same flag, other value: only the value is wrong.
+        if (( bad && j > k )) && tok="${canon# }" && tok="${tok%%=*}=" && [[ "$got" == *" $tok"* ]]; then
+            miss[j]=1; k=$((j + 1))
+        elif (( bad )); then
+            while (( k <= j )); do miss[k]=1; k=$((k + 1)); done
+        else
+            k=$((j + 1))
+        fi
+    done
+    for (( k = 0; k < n; k++ )); do
+        out="$out${line:at:QUIZ_W0[k]-at}"
+        if (( miss[k] )); then
+            out="$out$on${line:QUIZ_W0[k]:QUIZ_W1[k]-QUIZ_W0[k]}$off"
+        else
+            out="$out${line:QUIZ_W0[k]:QUIZ_W1[k]-QUIZ_W0[k]}"
+        fi
+        at=${QUIZ_W1[k]}
+    done
+    printf "%s%s\n" "$out" "${line:at}"
+}
+
+# --- TEMPLATES ---
+# id | mode (ro, mut) | picker | question | answer [;; alternate] | why
+# Placeholders: {ns} {name} {extra}. A template is only asked when its picker
+# finds a matching object on the live cluster.
+quiz_templates() {
+    cat <<'EOF'
+get-pods-ns|ro|ns_pods|List the pods of namespace {ns}.|kubectl get pods -n {ns}|get lists resources; -n picks the namespace.
+get-pods-all|ro|none|List the pods of every namespace.|kubectl get pods -A|-A (--all-namespaces) lists across namespaces.
+get-pods-wide|ro|ns_pods|List the pods of namespace {ns} with their node and IP.|kubectl get pods -n {ns} -o wide|-o wide adds the NODE and IP columns.
+get-pods-not-running|ro|none|List, across all namespaces, the pods whose phase is not Running.|kubectl get pods -A --field-selector=status.phase!=Running|--field-selector filters server-side on object fields.
+describe-pod|ro|pod|Show the details and events of pod {name} in namespace {ns}.|kubectl describe pod {name} -n {ns}|describe prints the spec, the status and the recent events.
+get-pod-yaml|ro|pod|Print the full YAML of pod {name} in namespace {ns}.|kubectl get pod {name} -n {ns} -o yaml|-o yaml prints the object as stored by the API server.
+logs-pod|ro|pod_single_running|Show the logs of pod {name} in namespace {ns}.|kubectl logs {name} -n {ns}|logs prints the container stdout/stderr.
+logs-tail|ro|pod_single_running|Show only the last 20 log lines of pod {name} in namespace {ns}.|kubectl logs {name} -n {ns} --tail=20|--tail limits the output to the last lines.
+logs-previous|ro|pod_crashed|Pod {name} in namespace {ns} keeps restarting. Show the logs of its crashed container.|kubectl logs {name} -n {ns} --previous|--previous (-p) reads the previous container instance, the one that crashed.
+logs-container|ro|pod_multi|Pod {name} in namespace {ns} has several containers. Show the logs of container {extra}.|kubectl logs {name} -n {ns} -c {extra}|-c picks the container in a multi-container pod.
+get-deploy|ro|deploy|List the deployments of namespace {ns}.|kubectl get deployments -n {ns}|deployments, deployment and deploy are the same resource.
+get-deploy-yaml|ro|deploy|Print the YAML manifest of deployment {name} in namespace {ns}.|kubectl get deployment {name} -n {ns} -o yaml|-o yaml prints the full object.
+describe-deploy|ro|deploy|Show the details and events of deployment {name} in namespace {ns}.|kubectl describe deployment {name} -n {ns}|describe also shows the ReplicaSets and rollout conditions.
+rollout-status|ro|deploy_ready|Check that the rollout of deployment {name} in namespace {ns} is complete.|kubectl rollout status deployment/{name} -n {ns}|rollout status waits until every replica runs the new revision.
+rollout-history|ro|deploy|List the revisions of deployment {name} in namespace {ns}.|kubectl rollout history deployment/{name} -n {ns}|rollout history shows what rollout undo can go back to.
+get-events-sorted|ro|ns_pods|List the events of namespace {ns}, oldest first, newest last.|kubectl get events -n {ns} --sort-by=.lastTimestamp ;; kubectl get events -n {ns} --sort-by=.metadata.creationTimestamp|--sort-by orders the list by a field of the object.
+get-nodes-wide|ro|none|List the nodes with their IPs, OS image and container runtime.|kubectl get nodes -o wide|-o wide adds the extra node columns.
+describe-node|ro|node|Show the conditions, capacity and pods of node {name}.|kubectl describe node {name}|Nodes are not namespaced: no -n.
+top-nodes|ro|metrics|Show the current CPU and memory usage of the nodes.|kubectl top nodes|top reads live usage from metrics-server.
+top-pods|ro|metrics_ns|Show the current CPU and memory usage of the pods of namespace {ns}.|kubectl top pods -n {ns}|top pods needs metrics-server.
+get-svc|ro|svc|List the services of namespace {ns}.|kubectl get services -n {ns}|services and svc are the same resource.
+describe-svc|ro|svc|Show the selector and endpoints of service {name} in namespace {ns}.|kubectl describe service {name} -n {ns}|describe service lists the endpoints behind the selector.
+get-cm-yaml|ro|cm|Print the content of ConfigMap {name} in namespace {ns} as YAML.|kubectl get configmap {name} -n {ns} -o yaml|The data keys are in the YAML output.
+get-hpa|ro|hpa|Show the HorizontalPodAutoscaler {name} of namespace {ns}.|kubectl get hpa {name} -n {ns}|hpa is the short name of horizontalpodautoscalers.
+get-jobs|ro|job|List the jobs of namespace {ns}.|kubectl get jobs -n {ns}|COMPLETIONS shows succeeded/wanted.
+get-cronjobs|ro|cronjob|List the cronjobs of namespace {ns}.|kubectl get cronjobs -n {ns}|cj is the short name of cronjobs.
+explain-strategy|ro|none|Read the API documentation of the field spec.strategy of a Deployment.|kubectl explain deployment.spec.strategy|explain walks the API schema: resource, then dotted field path.
+can-i-delete|ro|ns_pods|Check whether you are allowed to delete pods in namespace {ns}.|kubectl auth can-i delete pods -n {ns}|auth can-i asks the API server to evaluate RBAC for you.
+scale-deploy|mut|deploy_user|Set the replica count of deployment {name} in namespace {ns} to {extra}.|kubectl scale deployment {name} --replicas={extra} -n {ns}|scale sets spec.replicas; an HPA may override it.
+rollout-restart|mut|deploy_user|Restart all pods of deployment {name} in namespace {ns} without downtime.|kubectl rollout restart deployment/{name} -n {ns}|rollout restart triggers a rolling update with the same spec.
+rollout-undo|mut|deploy_user|Roll deployment {name} in namespace {ns} back to its previous revision.|kubectl rollout undo deployment/{name} -n {ns}|rollout undo re-applies the previous ReplicaSet template.
+delete-pod|mut|pod_owned|Pod {name} in namespace {ns} is stuck. Delete it so that its controller recreates it.|kubectl delete pod {name} -n {ns}|A pod owned by a controller is recreated after deletion.
+cordon-node|mut|node|Prevent new pods from being scheduled on node {name}.|kubectl cordon {name}|cordon marks the node unschedulable; running pods stay.
+trigger-cronjob|mut|cronjob_user|Run cronjob {name} of namespace {ns} right now, as a job named {name}-manual.|kubectl create job {name}-manual --from=cronjob/{name} -n {ns}|create job --from copies the job template of the CronJob.
+EOF
+}
+
+# --- LIVE DATA ---
+# One kubectl call per resource type and per run, memoized in $QUIZ_TMP.
+_quiz_data() {
+    local kind="$1" file="$QUIZ_TMP/$1"
+    if [[ ! -e "$file" ]]; then
+        case "$kind" in
+            pods)
+                kubectl get pods -A --no-headers --request-timeout=10s -o 'custom-columns=NS:.metadata.namespace,NAME:.metadata.name,PHASE:.status.phase,RESTARTS:.status.containerStatuses[*].restartCount,CONTAINERS:.spec.containers[*].name,OWNER:.metadata.ownerReferences[0].kind' ;;
+            deployments)
+                kubectl get deployments -A --no-headers --request-timeout=10s -o 'custom-columns=NS:.metadata.namespace,NAME:.metadata.name,REPLICAS:.spec.replicas,READY:.status.readyReplicas' ;;
+            nodes)
+                kubectl get nodes --no-headers --request-timeout=10s -o 'custom-columns=NAME:.metadata.name' ;;
+            metrics)
+                kubectl top nodes --no-headers --request-timeout=10s ;;
+            *)
+                kubectl get "$kind" -A --no-headers --request-timeout=10s -o 'custom-columns=NS:.metadata.namespace,NAME:.metadata.name' ;;
+        esac > "$file" 2>/dev/null
+    fi
+    cat "$file"
+}
+
+_quiz_user_ns() { awk '$1 !~ /^(kube-|local-path-storage$|argocd$|gmp-|gke-managed-|gke-gmp-)/'; }
+
+# quiz_candidates PICKER: rows "NS NAME EXTRA" ("-" when not applicable).
+quiz_candidates() {
+    case "$1" in
+        none)        echo "- - -" ;;
+        ns_pods)     _quiz_data pods | awk '{ print $1 }' | sort -u | awk '{ print $1, "-", "-" }' ;;
+        pod)         _quiz_data pods | awk '{ print $1, $2, "-" }' ;;
+        pod_single_running)
+            _quiz_data pods | awk '$3 == "Running" && $5 !~ /,/ { print $1, $2, "-" }' ;;
+        pod_crashed) _quiz_data pods | awk '$5 !~ /,/ && $4 ~ /^[0-9]+$/ && $4 > 0 { print $1, $2, "-" }' ;;
+        pod_multi)   _quiz_data pods | awk '$3 == "Running" && $5 ~ /,/ { n = split($5, c, ","); print $1, $2, c[n] }' ;;
+        pod_owned)   _quiz_data pods | _quiz_user_ns | awk '$6 == "ReplicaSet" { print $1, $2, "-" }' ;;
+        deploy)      _quiz_data deployments | awk '{ print $1, $2, "-" }' ;;
+        deploy_ready) _quiz_data deployments | awk '$3 > 0 && $3 == $4 { print $1, $2, "-" }' ;;
+        deploy_user) _quiz_data deployments | _quiz_user_ns | awk '$3 ~ /^[0-9]+$/ { print $1, $2, $3 + 1 }' ;;
+        node)        _quiz_data nodes | awk '{ print "-", $1, "-" }' ;;
+        metrics)     [[ -n "$(_quiz_data metrics)" ]] && echo "- - -" ;;
+        metrics_ns)  [[ -n "$(_quiz_data metrics)" ]] && quiz_candidates ns_pods ;;
+        svc)         _quiz_data services | awk '{ print $1, $2, "-" }' ;;
+        cm)          _quiz_data configmaps | awk '$2 != "kube-root-ca.crt" { print $1, $2, "-" }' ;;
+        hpa)         _quiz_data horizontalpodautoscalers | awk '{ print $1, $2, "-" }' ;;
+        job)         _quiz_data jobs | awk '{ print $1, $2, "-" }' ;;
+        cronjob)     _quiz_data cronjobs | awk '{ print $1, $2, "-" }' ;;
+        cronjob_user) _quiz_data cronjobs | _quiz_user_ns | awk '{ print $1, $2, "-" }' ;;
+    esac
+    return 0
+}
+
+# quiz_instantiate TEMPLATE_LINE RAND: "id|mode|question|answer|why" with the
+# placeholders filled from the matching object number RAND (modulo); returns
+# 1 when none. RAND comes from the caller: $RANDOM drawn in a subshell would
+# not follow --seed.
+quiz_instantiate() {
+    local id mode picker question answer why rows n row ns name extra
+    IFS='|' read -r id mode picker question answer why <<< "$1"
+    kli_tv question "quiz.$id.q" "$question"
+    kli_tv why "quiz.$id.why" "$why"
+    rows=$(quiz_candidates "$picker")
+    [[ -z "$rows" ]] && return 1
+    n=$(printf '%s\n' "$rows" | wc -l | tr -d ' ')
+    row=$(printf '%s\n' "$rows" | sed -n "$(( ${2:-0} % n + 1 ))p")
+    read -r ns name extra <<< "$row"
+    question="${question//\{ns\}/$ns}"; question="${question//\{name\}/$name}"; question="${question//\{extra\}/$extra}"
+    answer="${answer//\{ns\}/$ns}"; answer="${answer//\{name\}/$name}"; answer="${answer//\{extra\}/$extra}"
+    printf '%s|%s|%s|%s|%s\n' "$id" "$mode" "$question" "$answer" "$why"
+}
+
+# --- GENERATOR ---
+# Families of generated questions: a real object of the cluster combined with
+# a drawn option, so two sessions rarely ask the same thing. Read commands
+# only: a correct answer is run.
+# id | level (1-3) | source | choices | question | answer | why
+# A source gives rows "ns|name|x|y" ({ns} {name} {x} {y}). Choices are
+# "value=label;..." ({c} the value, {cl} its label), or "-".
+quiz_families() {
+    cat <<'EOF'
+g-get-kind-ns|1|ns_kind|-|List the {x} of namespace {ns}.|kubectl get {x} -n {ns}|get lists the objects of one type; -n picks the namespace.
+g-get-kind-all|1|kind_any|-|List the {x} of every namespace.|kubectl get {x} -A|-A (--all-namespaces) lists across namespaces.
+g-describe|1|obj|-|Show the details and events of {y} {name} in namespace {ns}.|kubectl describe {x} {name} -n {ns}|describe prints the spec, the status and the recent events of one object.
+g-get-out|1|obj|yaml=YAML;json=JSON|Print {y} {name} of namespace {ns} as {cl}.|kubectl get {x} {name} -n {ns} -o {c}|-o yaml and -o json print the whole object as the API server stores it.
+g-show-labels|2|ns_kind|-|List the {x} of namespace {ns} with their labels.|kubectl get {x} -n {ns} --show-labels|--show-labels adds a LABELS column.
+g-selector|2|pod_label|-|List the pods of namespace {ns} that carry the label {x}.|kubectl get pods -n {ns} -l {x}|-l (--selector) filters on labels, the way Services and Deployments select pods.
+g-phase|2|phase|-|List, across all namespaces, the pods in phase {x}.|kubectl get pods -A --field-selector=status.phase={x}|--field-selector filters on object fields, server-side.
+g-on-node|2|node|-|List the pods running on node {name}, in every namespace.|kubectl get pods -A --field-selector=spec.nodeName={name}|spec.nodeName is the node the scheduler picked.
+g-sort|2|ns_pods|.metadata.creationTimestamp=creation time;.status.startTime=start time|List the pods of namespace {ns}, sorted by {cl}.|kubectl get pods -n {ns} --sort-by={c}|--sort-by takes a field path of the object.
+g-tail|2|pod_single|5=5;10=10;20=20;50=50|Show only the last {cl} log lines of pod {name} in namespace {ns}.|kubectl logs {name} -n {ns} --tail={c}|--tail keeps the last lines only.
+g-since|2|pod_single|5m=5 minutes;15m=15 minutes;1h=hour;2h=2 hours|Show the logs of pod {name} in namespace {ns} written in the last {cl}.|kubectl logs {name} -n {ns} --since={c}|--since takes a duration: 30s, 5m, 1h.
+g-logs-deploy|2|deploy|-|Show the logs of one pod of deployment {name} in namespace {ns}, without looking up the pod name.|kubectl logs deployment/{name} -n {ns}|logs deployment/NAME picks one of its pods for you.
+g-warnings|2|ns_pods|-|List only the Warning events of namespace {ns}.|kubectl get events -n {ns} --field-selector=type=Warning|Events have a type: Normal or Warning.
+g-can-i|2|ns_pods|get=read;list=list;create=create;delete=delete;patch=modify|Check whether you may {cl} {x} in namespace {ns}.|kubectl auth can-i {c} {x} -n {ns}|auth can-i asks the API server to evaluate RBAC for you.
+g-rollout-status|2|rollable|-|Check that the rollout of {y} {name} in namespace {ns} is complete.|kubectl rollout status {x}/{name} -n {ns}|rollout status works for deployments, statefulsets and daemonsets.
+g-rollout-history|2|rollable|-|List the revisions of {y} {name} in namespace {ns}.|kubectl rollout history {x}/{name} -n {ns}|rollout history lists what rollout undo can go back to.
+g-top-sort|2|metrics_ns|cpu=CPU;memory=memory|Show the pods of namespace {ns} using the most {cl} first.|kubectl top pods -n {ns} --sort-by={c}|top pods --sort-by takes cpu or memory.
+g-jsonpath-pod|3|pod|{.spec.nodeName}=the node name;{.status.podIP}=the IP address;{.spec.containers[*].image}=the container images;{.status.phase}=the phase;{.spec.serviceAccountName}=the service account|Print only {cl} of pod {name} in namespace {ns}, with a jsonpath expression.|kubectl get pod {name} -n {ns} -o jsonpath='{c}'|-o jsonpath='{...}' prints one field; [*] walks a list.
+g-jsonpath-deploy|3|deploy|{.spec.replicas}=the wanted replica count;{.status.readyReplicas}=the ready replica count;{.spec.template.spec.containers[*].image}=the container images|Print only {cl} of deployment {name} in namespace {ns}, with a jsonpath expression.|kubectl get deployment {name} -n {ns} -o jsonpath='{c}'|spec is what you asked for, status what the cluster reports.
+g-jsonpath-svc|3|svc|{.spec.clusterIP}=the cluster IP;{.spec.type}=the type;{.spec.ports[*].port}=the ports|Print only {cl} of service {name} in namespace {ns}, with a jsonpath expression.|kubectl get service {name} -n {ns} -o jsonpath='{c}'|jsonpath reads any field of the object.
+g-jsonpath-nodes|3|none|{.items[*].metadata.name}=the names;{.items[*].status.nodeInfo.kubeletVersion}=the kubelet versions;{.items[*].status.nodeInfo.osImage}=the OS images|Print {cl} of all nodes on one line, with a jsonpath expression.|kubectl get nodes -o jsonpath='{c}'|On a list, the objects are under .items[*].
+g-columns|3|ns_pods|NODE:.spec.nodeName=NODE (its node);IP:.status.podIP=IP (its IP);PHASE:.status.phase=PHASE (its phase)|List the pods of namespace {ns} as a table of two columns: NAME (the pod name) and {cl}.|kubectl get pods -n {ns} -o custom-columns=NAME:.metadata.name,{c}|custom-columns=HEADER:field,... builds your own table.
+g-sel-phase|3|pod_label|Running=Running;Pending=Pending|List the pods of namespace {ns} labelled {x} that are {cl}.|kubectl get pods -n {ns} -l {x} --field-selector=status.phase={c}|Label and field selectors combine: both must match.
+g-logs-cont-tail|3|pod_multi|10=10;20=20;50=50|Show the last {cl} log lines of container {x} of pod {name} in namespace {ns}.|kubectl logs {name} -n {ns} -c {x} --tail={c}|-c picks the container, --tail the number of lines.
+g-node-label|3|node_label|-|List the nodes that carry the label {x}.|kubectl get nodes -l {x}|Nodes have labels too: zone, OS, architecture, node pool.
+g-explain|3|none|pods.spec.containers.livenessProbe=a container's liveness probe;deployments.spec.strategy.rollingUpdate=the rolling update settings of a Deployment;services.spec.ports=the ports of a Service;pods.spec.tolerations=the tolerations of a pod;jobs.spec.backoffLimit=the retry limit of a Job;cronjobs.spec.concurrencyPolicy=the concurrency policy of a CronJob;pods.spec.affinity=the affinity rules of a pod|Read the API documentation of {cl}.|kubectl explain {c}|explain walks the schema: type, then the dotted field path.
+g-api-cluster|3|none|-|List the resource types that are not namespaced.|kubectl api-resources --namespaced=false|api-resources lists every type the API server knows.
+EOF
+}
+
+# Kinds the generator asks about, as kubectl prints them (singular, CamelCase).
+QUIZ_GEN_KINDS="pods,deployments,statefulsets,daemonsets,services,configmaps,secrets,jobs,cronjobs,serviceaccounts,persistentvolumeclaims"
+
+_quiz_gen_data() {
+    local kind="$1" file="$QUIZ_TMP/gen-$1"
+    if [[ ! -e "$file" ]]; then
+        case "$kind" in
+            objs)
+                kubectl get "$QUIZ_GEN_KINDS" -A --no-headers --request-timeout=10s \
+                    -o 'custom-columns=KIND:.kind,NS:.metadata.namespace,NAME:.metadata.name' ;;
+            pods)
+                # ns name phase node containers labels (k=v, comma-separated)
+                kubectl get pods -A --request-timeout=10s -o go-template='{{range .items}}{{.metadata.namespace}}{{"\t"}}{{.metadata.name}}{{"\t"}}{{.status.phase}}{{"\t"}}{{or .spec.nodeName "-"}}{{"\t"}}{{range $i, $c := .spec.containers}}{{if $i}},{{end}}{{$c.name}}{{end}}{{"\t"}}{{range $k, $v := .metadata.labels}}{{$k}}={{$v}},{{end}}{{"\n"}}{{end}}' ;;
+            nodes)
+                kubectl get nodes --request-timeout=10s -o go-template='{{range .items}}{{.metadata.name}}{{"\t"}}{{range $k, $v := .metadata.labels}}{{$k}}={{$v}},{{end}}{{"\n"}}{{end}}' ;;
+        esac > "$file" 2>/dev/null
+    fi
+    cat "$file"
+}
+
+# Plural, lowercase type (what kubectl takes) and the singular for sentences.
+_quiz_kind_awk='function plural(k) { k = tolower(k); if (k ~ /ss$/) return k "es"; return k "s" }
+function single(k) { return tolower(k) }'
+
+# quiz_source NAME: rows "ns|name|x|y", objects of the user's namespaces
+# first; system ones only when there is nothing else.
+quiz_source() {
+    local rows user
+    rows=$(_quiz_source_all "$1")
+    user=$(printf '%s\n' "$rows" | awk -F'|' 'NF && ($1 == "-" || $1 !~ /^(kube-|local-path-storage$|gmp-|gke-managed-|gke-gmp-)/)')
+    if [[ -n "$user" ]]; then printf '%s\n' "$user"; else printf '%s\n' "$rows" | grep .; fi
+    return 0
+}
+
+_quiz_source_all() {
+    case "$1" in
+        none)     echo "-|-|-|-" ;;
+        ns_kind)  _quiz_gen_data objs | awk "$_quiz_kind_awk"' { print $2 "|-|" plural($1) "|" single($1) }' | sort -u ;;
+        kind_any) _quiz_gen_data objs | awk "$_quiz_kind_awk"' { print "-|-|" plural($1) "|" single($1) }' | sort -u ;;
+        obj)      _quiz_gen_data objs | awk "$_quiz_kind_awk"' $3 != "kube-root-ca.crt" { print $2 "|" $3 "|" plural($1) "|" single($1) }' ;;
+        ns_pods)  _quiz_gen_data pods | awk -F'\t' '{ print $1 "|-|pods|pod" }' | sort -u ;;
+        pod)      _quiz_gen_data pods | awk -F'\t' '{ print $1 "|" $2 "|-|-" }' ;;
+        pod_single) _quiz_gen_data pods | awk -F'\t' '$3 == "Running" && $5 !~ /,/ { print $1 "|" $2 "|-|-" }' ;;
+        pod_multi)  _quiz_gen_data pods | awk -F'\t' '$3 == "Running" && $5 ~ /,/ { n = split($5, c, ","); for (i = 1; i <= n; i++) print $1 "|" $2 "|" c[i] "|-" }' ;;
+        pod_label)
+            # Hash labels are set by controllers and change with each revision.
+            _quiz_gen_data pods | awk -F'\t' '{ n = split($6, l, ","); for (i = 1; i <= n; i++)
+                if (l[i] != "" && l[i] !~ /(hash|revision|uid)=/ && length(l[i]) <= 60) print $1 "|-|" l[i] "|-" }' | sort -u ;;
+        phase)    _quiz_gen_data pods | awk -F'\t' '$3 != "" { print "-|-|" $3 "|-" }' | sort -u ;;
+        node)     _quiz_gen_data nodes | awk -F'\t' '{ print "-|" $1 "|-|-" }' ;;
+        node_label)
+            _quiz_gen_data nodes | awk -F'\t' '{ n = split($2, l, ","); for (i = 1; i <= n; i++)
+                if (l[i] ~ /^(kubernetes\.io\/(os|arch)|topology\.kubernetes\.io\/zone|node\.kubernetes\.io\/instance-type|cloud\.google\.com\/gke-nodepool|node-role\.kubernetes\.io\/[a-z-]+)=/) print "-|-|" l[i] "|-" }' | sort -u ;;
+        deploy)   _quiz_gen_data objs | awk '$1 == "Deployment" { print $2 "|" $3 "|deployments|deployment" }' ;;
+        rollable) _quiz_gen_data objs | awk "$_quiz_kind_awk"' $1 ~ /^(Deployment|StatefulSet|DaemonSet)$/ { print $2 "|" $3 "|" plural($1) "|" single($1) }' ;;
+        svc)      _quiz_gen_data objs | awk '$1 == "Service" { print $2 "|" $3 "|services|service" }' ;;
+        metrics_ns) [[ -n "$(_quiz_data metrics)" ]] && quiz_source ns_pods ;;
+    esac
+    return 0
+}
+
+# Park-Miller step: one $RANDOM from the caller gives every draw a question
+# needs, and --seed stays reproducible.
+_quiz_lcg() { echo $(( ($1 * 48271 + 11) % 2147483647 )); }
+
+# quiz_generate FAMILY_LINE RAND: "id|ro|question|answer|why", or 1 when the
+# cluster has nothing to ask about.
+quiz_generate() {
+    local id level src choices question answer why rows n row ns name x y r c="" cl="" nch idx pick
+    IFS='|' read -r id level src choices question answer why <<< "$1"
+    rows=$(quiz_source "$src")
+    [[ -z "$rows" ]] && return 1
+    r=$(_quiz_lcg "${2:-1}")
+    n=$(printf '%s\n' "$rows" | wc -l | tr -d ' ')
+    row=$(printf '%s\n' "$rows" | sed -n "$(( r % n + 1 ))p")
+    IFS='|' read -r ns name x y <<< "$row"
+    if [[ "$choices" != "-" ]]; then
+        r=$(_quiz_lcg "$r")
+        nch=$(printf '%s' "$choices" | awk -F';' '{ print NF }')
+        idx=$(( r % nch + 1 ))
+        pick=$(printf '%s' "$choices" | cut -d';' -f"$idx")
+        c="${pick%%=*}"; cl="${pick#*=}"
+        kli_tv cl "quiz.$id.c$idx" "$cl"
+    fi
+    kli_tv question "quiz.$id.q" "$question"
+    kli_tv why "quiz.$id.why" "$why"
+    local v
+    for v in question answer; do
+        local t="${!v}"
+        t="${t//\{ns\}/$ns}"; t="${t//\{name\}/$name}"; t="${t//\{x\}/$x}"; t="${t//\{y\}/$y}"
+        t="${t//\{cl\}/$cl}"; t="${t//\{c\}/$c}"
+        printf -v "$v" '%s' "$t"
+    done
+    printf '%s|ro|%s|%s|%s\n' "$id" "$question" "$answer" "$why"
+}
+
+# Level of a fixed template: filters, sorting, previous logs and RBAC are
+# medium; mutating ones too (they also need care); the rest is easy.
+quiz_template_level() {
+    case "$1" in
+        get-pods-not-running|logs-previous|logs-container|get-events-sorted|explain-strategy|can-i-delete) echo 2 ;;
+        scale-deploy|rollout-restart|rollout-undo|delete-pod|cordon-node|trigger-cronjob) echo 2 ;;
+        *) echo 1 ;;
+    esac
+}
+
+# Every source of questions, "T|template" or "F|family", with its level.
+quiz_pool() {
+    quiz_templates | while IFS= read -r t; do
+        [[ -z "$t" ]] && continue
+        printf '%s\tT|%s\n' "$(quiz_template_level "${t%%|*}")" "$t"
+    done
+    quiz_families | awk -F'|' '{ print $2 "\tF|" $0 }'
+}
+
+# quiz_pick LEVEL RAND: one question of that level (or the nearest lower one
+# that the cluster can fill), never one already asked this session.
+quiz_pick() {
+    local level="$1" r="$2" l line kind body q key pass
+    for pass in 1 2; do
+    for (( l = level; l >= 1; l-- )); do
+        while IFS= read -r line; do
+            kind="${line%%|*}"; body="${line#*|}"
+            r=$(_quiz_lcg "$r")
+            if [[ "$kind" == "T" ]]; then
+                q=$(quiz_instantiate "$body" "$r") || continue
+            else
+                q=$(quiz_generate "$body" "$r") || continue
+            fi
+            key=$(printf '%s' "$q" | cut -d'|' -f4)
+            grep -qxF -- "$key" "$QUIZ_TMP/asked" 2>/dev/null && continue
+            # A kind of question comes back only once the others are used up.
+            if (( pass == 1 )) && grep -qxF -- "${q%%|*}" "$QUIZ_TMP/asked-ids" 2>/dev/null; then continue; fi
+            printf '%s\n' "$key" >> "$QUIZ_TMP/asked"
+            printf '%s\n' "${q%%|*}" >> "$QUIZ_TMP/asked-ids"
+            printf '%s\n' "$q"
+            return 0
+        done < <(quiz_pool | awk -F'\t' -v l="$l" -v only="$ONLY" -v mut="$ALLOW_MUT" '
+                { split($2, f, "|"); id = f[2]; mode = (f[1] == "T") ? f[3] : "ro" }
+                (only != "" && id == only) || (only == "" && $1 == l && (mut == 1 || mode == "ro")) { print $2 }' |
+                 awk -v s="$r" 'BEGIN { srand(s % 32768) } { printf "%09d\t%s\n", rand() * 1e9, $0 }' | sort | cut -f2-)
+        [[ -n "$ONLY" && $pass -eq 2 ]] && return 1
+    done
+    done
+    return 1
+}
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+COUNT=10; SEED=""; ONLY=""; RO_ONLY=0; MODE="quiz"; LEVEL=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --count)     COUNT="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        --seed)      SEED="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        --only)      ONLY="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        --read-only) RO_ONLY=1; shift ;;
+        --level)     LEVEL="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        --plain)     MODE="plain"; shift ;;
+        --list)      MODE="list"; shift ;;
+        --normalize) quiz_normalize "${2:-}"; exit 0 ;;
+        --check)
+            if [[ $# -lt 3 ]]; then
+                echo "Usage: kli-quiz --check 'EXPECTED' 'ANSWER'" >&2; exit 2
+            fi
+            if quiz_check "$2" "$3"; then
+                echo "equivalent"
+                echo "  $(quiz_normalize "$3")"
+                exit 0
+            fi
+            echo "different"
+            echo "  expected: $(quiz_normalize "${2%% ;; *}")"
+            echo "  answer:   $(quiz_normalize "$3")"
+            exit 1 ;;
+        -h|--help)
+            echo "Usage: kli quiz [--count N] [--level 1-3] [--seed S] [--only ID] [--read-only] [--plain]"
+            echo "       Nothing is run: kli only checks what you type."
+            echo "       kli quiz --list"
+            echo "       kli quiz --check 'EXPECTED' 'ANSWER'"
+            exit 0 ;;
+        -n|--namespace) shift; [[ $# -gt 0 ]] && shift ;;
+        *) shift ;;
+    esac
+done
+
+if [[ "$MODE" == "list" ]]; then
+    # ID <TAB> MODE <TAB> LEVEL <TAB> QUESTION (generated ones with placeholders)
+    quiz_templates | while IFS='|' read -r id mode _ q _; do
+        printf '%s\t%s\t%s\t%s\n' "$id" "$mode" "$(quiz_template_level "$id")" "$q"
+    done
+    quiz_families | awk -F'|' '{ printf "%s\tro\t%s\t%s\n", $1, $2, $5 }'
+    exit 0
+fi
+[[ -z "$LEVEL" || "$LEVEL" =~ ^[123]$ ]] || { echo "kli-quiz: --level takes 1, 2 or 3" >&2; exit 2; }
+[[ "$COUNT" =~ ^[0-9]+$ && "$COUNT" -gt 0 ]] || COUNT=10
+
+# On a terminal the session runs inside the kli frame (fzf); piped answers
+# (tests, scripts) keep the line-by-line prompt below.
+FRAMED=0
+if [[ "$MODE" == "quiz" && -t 0 && -t 1 ]] && command -v fzf >/dev/null 2>&1; then FRAMED=1; fi
+
+if ! kubectl get ns --request-timeout=5s >/dev/null 2>&1; then
+    echo -e "${R}${ICON_ERR}${NC} Cluster unreachable ${D}(context: $(kli_context))${NC}: the quiz needs a live cluster."
+    (( FRAMED )) && kli_pause
+    exit 0
+fi
+
+QUIZ_TMP=$(mktemp -d) || exit 1
+trap 'rm -rf "$QUIZ_TMP"' EXIT
+[[ -n "$SEED" && "$SEED" =~ ^[0-9]+$ ]] && RANDOM=$SEED
+
+# Mutating questions never reach prod or a read-only context.
+ALLOW_MUT=1
+if (( RO_ONLY )) || kli_is_prod || kli_is_readonly; then ALLOW_MUT=0; fi
+
+: > "$QUIZ_TMP/asked"
+
+# Plain: the whole session at once. Without --level the levels climb from 1
+# to 3 over the session, the way a player who answers well would see them.
+if [[ "$MODE" == "plain" ]]; then
+    N=0; TRIES=0
+    while (( N < COUNT && TRIES < COUNT * 3 )); do
+        TRIES=$((TRIES + 1))
+        l="${LEVEL:-$(( 1 + N * 3 / COUNT ))}"
+        # Drawn here, not inside $(...): a subshell does not follow --seed.
+        rand=$RANDOM
+        q=$(quiz_pick "$l" "$rand") || { [[ -n "$ONLY" ]] && break; continue; }
+        # ID <TAB> MODE <TAB> QUESTION <TAB> EXPECTED
+        printf '%s\n' "$q" | awk -F'|' '{ e = $4; sub(/ ;; .*/, "", e); printf "%s\t%s\t%s\t%s\n", $1, $2, $3, e }'
+        N=$((N + 1))
+    done
+    exit 0
+fi
+
+kli_tv T_QUESTION quiz.question "Question"
+kli_tv T_LEVEL quiz.level "level"
+kli_tv T_MUT quiz.mutating "changes the cluster"
+kli_tv T_RO quiz.readonly "read-only"
+
+# Framed: two fzf screens per question, laid out like a terminal: a card at
+# the top (progress, level, the question), the answer typed at the bottom.
+# The second screen keeps the card and gives the verdict, the expected
+# command and its breakdown, and waits for enter. A score screen with every
+# question ends the session. Nothing typed is ever run: the reply is only
+# compared with quiz_check. No mouse: nothing to click here, and the terminal
+# keeps its own selection, so names in the question can be copied.
+if (( FRAMED )); then
+    kli_tv T_ANSWER quiz.answer "YOUR COMMAND"
+    kli_tv T_FOOT quiz.footer "enter: check • enter on empty: skip • esc: quit"
+    kli_tv T_NEXT quiz.next "enter: next question • esc: quit"
+    kli_tv T_TO_SCORE quiz.to_score "enter: see the score"
+    kli_tv T_DONE quiz.done "enter/esc: return"
+    kli_tv T_YOURS quiz.your_answer "Your answer"
+    kli_tv T_EXPECTED quiz.expected "Expected"
+    kli_tv T_V_OK quiz.verdict_ok "Correct"
+    kli_tv T_V_BAD quiz.verdict_wrong "Not quite"
+    kli_tv T_V_SKIP quiz.verdict_skipped "Skipped"
+    kli_tv T_SCORE quiz.score "Score"
+    # The terminal itself, not tput: inside $(...) tput falls back to 80.
+    COLS=$(stty size </dev/tty 2>/dev/null | awk '{ print $2 }')
+    [[ "$COLS" =~ ^[0-9]+$ ]] || COLS=100
+    # Frame padding and the list border eat about 14 columns.
+    WRAP=$(( COLS > 54 ? COLS - 14 : 40 ))
+    RULE="${D}$(printf '─%.0s' $(seq 1 $(( WRAP < 60 ? WRAP : 60 ))))${NC}"
+    INTRO="${D}$(kli_t quiz.intro 'Type the kubectl command for each situation. Nothing is run: kli only checks what you typed.')${NC}"
+    [[ -z "$LEVEL" ]] && INTRO="$INTRO"$'\n'"${D}$(kli_t quiz.levels 'Levels 1 to 3: two right answers in a row go up a level, a wrong one goes down.')${NC}"
+    MARKS=""
+    # Top of every screen: one mark per question asked, the current one, the
+    # ones left; then the question number, the level and the score.
+    quiz_card_top() {
+        local k bar="" lv=""
+        for (( k = ASKED + 1; k <= COUNT; k++ )); do
+            if (( k == I && ${1:-1} )); then bar="$bar ${CY}◆${NC}"; else bar="$bar ${D}·${NC}"; fi
+        done
+        for (( k = 1; k <= 3; k++ )); do
+            if (( k <= CUR )); then lv="$lv${CY}▰${NC}"; else lv="$lv${D}▱${NC}"; fi
+        done
+        bar="$MARKS$bar"
+        printf '%s\n' "${bar# }"
+        printf '%s\n' "${B}$T_QUESTION $I/$COUNT${NC}   ${D}$T_LEVEL${NC} $lv   ${D}$T_SCORE${NC} $SCORE/$ASKED   $kind_label"
+    }
+    # Screen without an input line: LIST, LIST-LABEL, BORDER-LABEL.
+    # Returns fzf's status: 0 on enter, 130 on esc.
+    quiz_show() {
+        printf '%s\n' "$1" | fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+            --layout=reverse-list --no-mouse --disabled --no-sort --wrap --no-input --info=hidden \
+            --pointer=' ' --color=fg+:7,bg+:-1 \
+            --list-label="$(kli_prod_tag) $2 " --border-label=" $3 " \
+            --bind='enter:accept' --bind='esc:abort' >/dev/null
+    }
+    LABEL="QUIZ · $(kli_context)"
+    SCORE=0; ASKED=0; I=0; CUR="${LEVEL:-1}"; STREAK=0; RECAP=""; NOQ=0
+    while (( I < COUNT )); do
+        rand=$RANDOM
+        if ! q=$(quiz_pick "$CUR" "$rand"); then
+            (( I == 0 )) && NOQ=1
+            break
+        fi
+        # Not a here-string: see the line-by-line loop below.
+        IFS='|' read -r id mode question answer why < <(printf '%s\n' "$q")
+        I=$((I + 1))
+        first="${answer%% ;; *}"
+        if [[ "$mode" == "mut" ]]; then kind_label="${Y}$T_MUT${NC}"; else kind_label="${D}$T_RO${NC}"; fi
+        # The question in bold, each wrapped line on its own.
+        big=$(printf '%s' "$question" | fold -s -w "$WRAP" | while IFS= read -r l || [[ -n "$l" ]]; do printf '%s\n' "${B}$l${NC}"; done)
+        card="$(quiz_card_top)"$'\n\n'"$big"$'\n\n'"$RULE"
+        (( ASKED == 0 )) && card="$card"$'\n'"$INTRO"
+        reply=$(printf '%s\n' "$card" | fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+            --layout=reverse-list --no-mouse --disabled --no-sort --wrap --info=hidden \
+            --pointer=' ' --color=fg+:7,bg+:-1 \
+            --list-label="$(kli_prod_tag) $LABEL " \
+            --input-label=" $T_ANSWER " --prompt='$ ' \
+            --border-label=" $T_FOOT " \
+            --bind='enter:print-query' --bind='esc:abort')
+        (( $? == 0 )) || { I=$((I - 1)); break; }
+        case "$reply" in
+            q|quit|exit) I=$((I - 1)); break ;;
+        esac
+        ASKED=$((ASKED + 1))
+        up=""
+        if [[ -z "${reply// /}" ]]; then
+            verdict="${Y}${ICON_INFO} $T_V_SKIP${NC}"; mark="${Y}${ICON_INFO}${NC}"
+            STREAK=0
+        elif ! quiz_check "$answer" "$reply"; then
+            verdict="${R}${ICON_ERR} $T_V_BAD${NC}"; mark="${R}${ICON_ERR}${NC}"
+            STREAK=0
+            if [[ -z "$LEVEL" ]] && (( CUR > 1 )); then CUR=$((CUR - 1)); fi
+        else
+            verdict="${G}${ICON_OK} $T_V_OK${NC}"; mark="${G}${ICON_OK}${NC}"
+            SCORE=$((SCORE + 1)); STREAK=$((STREAK + 1))
+            if [[ -z "$LEVEL" ]] && (( STREAK >= 2 && CUR < 3 )); then
+                CUR=$((CUR + 1)); STREAK=0
+                up="${CY}↑ $(kli_t quiz.level_up 'Next level:') $CUR${NC}"
+            fi
+        fi
+        MARKS="$MARKS $mark"
+        RECAP="$RECAP$mark  ${D}$I.${NC} $question"$'\n'
+        shown_reply="$reply"; shown_first="$first"
+        # Missed: what is wrong in red in the answer, the fix in green in the
+        # expected command.
+        if [[ "$mark" == "${R}${ICON_ERR}${NC}" ]]; then
+            shown_reply=$(quiz_mark "$reply" "$first" "$R" "$NC")
+            shown_first=$(quiz_mark "$first" "$reply" "$G" "$NC$B")
+        fi
+        res="$(quiz_card_top 0)"$'\n\n'"${D}$question${NC}"$'\n\n'"$RULE"$'\n'"$verdict"
+        [[ -n "$up" ]] && res="$res   $up"
+        res="$res"$'\n\n'
+        if [[ -n "${reply// /}" ]]; then
+            res="$res${D}$T_YOURS${NC}"$'\n'"  \$ $shown_reply"$'\n\n'
+        fi
+        res="$res${D}$T_EXPECTED${NC}"$'\n'"  \$ ${B}$shown_first${NC}"$'\n\n'"  ${D}$why${NC}"
+        # The breakdown only when the command was missed: a right one needs none.
+        if [[ "$mark" != "${G}${ICON_OK}${NC}" ]]; then
+            res="$res"$'\n\n'"$(bash "$SCRIPT_DIR/kli-engine" explain-line "$first" 2>/dev/null)"
+        fi
+        foot="$T_NEXT"; (( I >= COUNT )) && foot="$T_TO_SCORE"
+        quiz_show "$res" "$LABEL" "$foot" || break
+    done
+    if (( NOQ )); then
+        quiz_show "${ICON_INFO} $(kli_t quiz.none 'No question fits this cluster (nothing to ask about, or unknown --only id).')" \
+            "$LABEL" "$T_DONE"
+    else
+        quiz_show "${MARKS# }"$'\n'"${B}$T_SCORE: $SCORE/$ASKED${NC}   ${D}$T_LEVEL${NC} $CUR"$'\n\n'"$RULE"$'\n'"${RECAP:-${D}-${NC}}" \
+            "$LABEL" "$T_DONE"
+    fi
+    exit 0
+fi
+
+kli_clear
+[[ -t 1 ]] && draw_logo "$VERSION"
+draw_status_bar "quiz · $(kli_context)"
+echo -e "\n  ${D}$(kli_t quiz.intro 'Type the kubectl command for each situation. Nothing is run: kli only checks what you typed.')${NC}"
+echo -e "  ${D}$(kli_t quiz.keys 'enter: skip • q: quit')${NC}"
+if [[ -z "$LEVEL" ]]; then
+    echo -e "  ${D}$(kli_t quiz.levels 'Levels 1 to 3: two right answers in a row go up a level, a wrong one goes down.')${NC}"
+fi
+
+# Answers come from fd 3 so that a piped quiz (tests) keeps its own stdin.
+exec 3<&0
+SCORE=0; ASKED=0; I=0; CUR="${LEVEL:-1}"; STREAK=0
+while (( I < COUNT )); do
+    rand=$RANDOM
+    if ! q=$(quiz_pick "$CUR" "$rand"); then
+        (( I == 0 )) && echo -e "\n  ${ICON_INFO} $(kli_t quiz.none 'No question fits this cluster (nothing to ask about, or unknown --only id).')"
+        break
+    fi
+    # Not a here-string: bash draws from the $RANDOM generator to name its
+    # temporary file, and --seed would no longer give the plain-mode session.
+    IFS='|' read -r id mode question answer why < <(printf '%s\n' "$q")
+    I=$((I + 1))
+    first="${answer%% ;; *}"
+    echo -e "\n${B}$T_QUESTION $I/$COUNT${NC} ${D}[$T_LEVEL $CUR · $id · $([[ "$mode" == "mut" ]] && echo "$T_MUT" || echo "$T_RO")]${NC}"
+    echo -e "  $question"
+    if [[ -t 0 ]]; then
+        IFS= read -e -r -p "  > " reply <&3 || break
+    else
+        echo -n "  > "
+        IFS= read -r reply <&3 || break
+        echo "$reply"
+    fi
+    case "$reply" in
+        q|quit|exit) break ;;
+    esac
+    ASKED=$((ASKED + 1))
+    if [[ -z "${reply// /}" ]]; then
+        echo -e "  ${Y}${ICON_INFO}${NC} $(kli_t quiz.skipped 'Skipped. Expected:') ${B}$first${NC}"
+        echo -e "  ${D}$why${NC}"
+        STREAK=0
+        continue
+    fi
+    if ! quiz_check "$answer" "$reply"; then
+        echo -e "  ${R}${ICON_ERR}${NC} $(kli_t quiz.wrong 'Not quite. Expected:') ${B}$first${NC}"
+        echo -e "  ${D}$why${NC}\n"
+        bash "$SCRIPT_DIR/kli-engine" explain-line "$first"
+        STREAK=0
+        if [[ -z "$LEVEL" ]] && (( CUR > 1 )); then CUR=$((CUR - 1)); fi
+        continue
+    fi
+    SCORE=$((SCORE + 1)); STREAK=$((STREAK + 1))
+    echo -e "  ${G}${ICON_OK}${NC} $(kli_t quiz.right 'Correct.') ${D}$why${NC}"
+    if [[ -z "$LEVEL" ]] && (( STREAK >= 2 && CUR < 3 )); then
+        CUR=$((CUR + 1)); STREAK=0
+        echo -e "  ${CY}↑ $(kli_t quiz.level_up 'Next level:') $CUR${NC}"
+    fi
+done
+
+echo -e "\n${D}────────────────────────────────────────────${NC}"
+echo -e "  ${B}$(kli_t quiz.score Score): $SCORE/$ASKED${NC}"
+exit 0

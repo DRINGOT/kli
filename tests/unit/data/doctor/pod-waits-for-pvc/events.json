@@ -1,0 +1,40 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "count": 5,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:54Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": "waits-for-pvc",
+        "namespace": "pvc-pending",
+        "resourceVersion": "1209",
+        "uid": "a2f233a1-7dfe-4ea7-9eec-f833de2f099e"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:16:02Z",
+      "message": "0/3 nodes are available: pod has unbound immediate PersistentVolumeClaims. not found",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:54Z",
+        "name": "waits-for-pvc.18f1c791a0cb12d5",
+        "namespace": "pvc-pending",
+        "resourceVersion": "2818",
+        "uid": "31f32b0d-21f3-4793-9b77-810bd7573fc5"
+      },
+      "reason": "FailedScheduling",
+      "reportingComponent": "default-scheduler",
+      "reportingInstance": "",
+      "source": {
+        "component": "default-scheduler"
+      },
+      "type": "Warning"
+    }
+  ],
+  "kind": "List",
+  "metadata": {
+    "resourceVersion": ""
+  }
+}

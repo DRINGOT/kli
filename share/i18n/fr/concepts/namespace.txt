@@ -1,0 +1,8 @@
+Namespace (ns) · v1
+
+Un espace nommé dans un cluster : les noms sont uniques par namespace,
+et le RBAC, les quotas et les network policies s'appliquent en général
+par namespace. Les nœuds et les PersistentVolumes n'ont pas de namespace.
+
+À regarder : kubectl -n <namespace> ; le supprimer supprime tout ce qu'il contient.
+Docs: https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/

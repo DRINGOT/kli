@@ -1,0 +1,15 @@
+id=pvc-pending-storageclass-missing
+title=PVC Pending: StorageClass {storageclass} does not exist
+priority=60
+match_kind=pvc
+match_status=^Pending$
+match_event=^ProvisioningFailed$
+match_event_message=storageclass\.storage\.k8s\.io "[^"]+" not found
+summary=PersistentVolumeClaim {pvc} asks for StorageClass {storageclass}, which is not defined in this cluster, so nothing provisions the volume.
+cause=Typo in spec.storageClassName, or a class name copied from another cluster / cloud
+cause=The StorageClass was deleted or its CSI driver is not installed
+cause=storageClassName cannot be changed on an existing claim: the PVC has to be recreated with a valid class
+command=kubectl get storageclass
+command=kubectl describe pvc {pvc} -n {ns}
+command=kubectl get pvc {pvc} -n {ns} -o jsonpath='{.spec.storageClassName}'
+learn_more=https://kubernetes.io/docs/concepts/storage/storage-classes/

@@ -1,0 +1,8 @@
+CronJob (cj) · batch/v1
+
+cron形式のスケジュールでJobを作成します。実行ごとに別のJobとなり、
+それぞれ独自のPodを持ちます。concurrencyPolicyは次の実行時刻に前回の実行が
+まだ続いている場合の動作を決め、suspendはスケジュールを一時停止します。
+
+確認: SCHEDULE、SUSPEND、LAST SCHEDULE。
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/

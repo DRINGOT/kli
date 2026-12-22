@@ -1,0 +1,30 @@
+[
+  {
+    "id": "1234567890123456789",
+    "name": "systemevent-1767261720000-5f0a1b2c3d4e5-6f7a8b9c-0d1e2f3a",
+    "kind": "compute#operation",
+    "operationType": "compute.instances.preempted",
+    "status": "DONE",
+    "statusMessage": "Instance was preempted.",
+    "user": "system",
+    "progress": 100,
+    "insertTime": "2026-01-01T02:01:58.000-08:00",
+    "startTime": "2026-01-01T02:01:58.000-08:00",
+    "endTime": "2026-01-01T02:01:58.000-08:00",
+    "zone": "https://www.googleapis.com/compute/v1/projects/proj/zones/europe-west4-a",
+    "targetLink": "https://www.googleapis.com/compute/v1/projects/proj/zones/europe-west4-a/instances/gke-cl-pool-b-1a2b3c4d-x7k9",
+    "targetId": "9876543210987654321"
+  },
+  {
+    "id": "1234567890123456790",
+    "name": "systemevent-1767175320000-5f0a1b2c3d4e5-11111111-22222222",
+    "kind": "compute#operation",
+    "operationType": "compute.instances.preempted",
+    "status": "DONE",
+    "statusMessage": "Instance was preempted.",
+    "user": "system",
+    "insertTime": "2025-12-31T02:02:00.000-08:00",
+    "zone": "https://www.googleapis.com/compute/v1/projects/proj/zones/europe-west4-a",
+    "targetLink": "https://www.googleapis.com/compute/v1/projects/proj/zones/europe-west4-a/instances/gke-cl-pool-b-1a2b3c4d-old1"
+  }
+]

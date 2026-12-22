@@ -1,0 +1,16 @@
+configerror          bad-probe                                        0/1   Running                      0                30m
+configerror          missing-key                                      0/1   CreateContainerConfigError   0                30m
+crashloop            crasher-77989d98f6-fdjdw                         0/1   CrashLoopBackOff             10 (3m55s ago)   30m
+failed-job           broken-k8d6r                                     0/1   Error                        0                30m
+failed-job           done-no-ttl-trqs7                                0/1   Completed                    0                30m
+imagepull            badimage                                         0/1   ImagePullBackOff             0                30m
+multi-container      duo                                              2/2   Running                      0                30m
+multi-container      init-fails                                       0/1   Init:CrashLoopBackOff        10 (4m16s ago)   30m
+oom                  hog-9df447bd4-jkrr4                              0/1   CrashLoopBackOff             10 (4m30s ago)   30m
+pending              toobig                                           0/1   Pending                      0                30m
+pending              wrong-selector                                   0/1   Pending                      0                30m
+pvc-pending          uses-data                                        1/1   Running                      0                30m
+pvc-pending          waits-for-pvc                                    0/1   Pending                      0                30m
+shells               alpine                                           1/1   Running                      0                30m
+shells               debian                                           1/1   Running                      0                30m
+shells               distroless                                       1/1   Running                      0                30m

@@ -1,0 +1,6 @@
+title=GKE: Artifact Registry / GCRのpullが拒否された (ノードのサービスアカウントにartifactregistry.readerがない)
+summary=Artifact Registryが {image} のpullを拒否しました。GKEでは、kubeletはPodのIDではなく、ノードプールのサービスアカウントでpullします。
+cause=ノードのサービスアカウントに、リポジトリ (またはそのプロジェクト) に対するroles/artifactregistry.readerがない
+cause=イメージが別のプロジェクトにあり、プロジェクト間のIAMバインディングがない
+cause=ノードプールが制限付きのアクセススコープで作成されている (devstorage.read_only / cloud-platformがない)
+cause=リポジトリまたはイメージのパスが誤っている (Artifact Registryはこれも権限エラーとして報告する)

@@ -1,0 +1,37 @@
+# Krew plugin manifest: `kubectl krew install kli` then `kubectl kli`.
+# Release checklist:
+#   1. tag vX.Y.Z, 2. set `version`, `uri`, 3. sha256 of the tag archive:
+#      curl -sL <uri> | shasum -a 256
+#   4. validate: kubectl krew install --manifest=packaging/krew/kli.yaml --archive=<local archive>
+apiVersion: krew.googlecontainertools.github.io/v1alpha2
+kind: Plugin
+metadata:
+  name: kli
+spec:
+  version: v1.0.0
+  homepage: https://github.com/DRINGOT/kli
+  shortDescription: Interactive TUI that teaches kubectl and guards prod
+  description: |
+    KLI is an fzf-based terminal UI for Kubernetes. Every action shows the
+    real kubectl command it runs, errors come with a diagnosis (kli doctor),
+    and production contexts are protected: red banner, typed confirmation,
+    read-only mode, diff before any mutation and an audit log.
+    An optional GKE layer adds node pools, Workload Identity, Gateway/NEG,
+    Cloud Logging and cost insight.
+  caveats: |
+    Requires bash, fzf >= 0.59 and curl on PATH. jq, openssl and gcloud are
+    optional and unlock richer output, certificate expiry and the GKE module.
+  platforms:
+    - selector:
+        matchExpressions:
+          - key: os
+            operator: In
+            values: [darwin, linux]
+      uri: https://github.com/DRINGOT/kli/archive/refs/tags/v1.0.0.tar.gz
+      # Placeholder: the v1.0.0 tag does not exist yet.
+      sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+      files:
+        - from: "kli-*/*"
+          to: "."
+      # The archive root is kli-<version>/; the launcher is libexec/kli.
+      bin: libexec/kli

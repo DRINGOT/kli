@@ -1,0 +1,8 @@
+Namespace (ns) · v1
+
+A named scope inside one cluster: names are unique per namespace,
+and RBAC, quotas and network policies are usually applied per
+namespace. Nodes and PersistentVolumes are not namespaced.
+
+Look at: kubectl -n <namespace>; deleting it deletes everything inside.
+Docs: https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/

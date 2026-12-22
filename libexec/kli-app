@@ -1,0 +1,409 @@
+#!/usr/bin/env bash
+# kli-app - application view: everything that belongs to one workload, on one screen
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+
+APP_RO_CRD="rollouts.argoproj.io"
+APP_ROUTE_CRD="httproutes.gateway.networking.k8s.io"
+# Secrets and ConfigMaps are not in this list on purpose: -o json would pull
+# their data. Their names come from the jsonpath call below.
+APP_CORE_KINDS="deployments.apps,statefulsets.apps,daemonsets.apps,pods,services,ingresses.networking.k8s.io,horizontalpodautoscalers.autoscaling,poddisruptionbudgets.policy,persistentvolumeclaims,serviceaccounts"
+# One row per object: KIND NAME HOSTNAMES PARENTS BACKENDS (the last three
+# only exist on HTTPRoutes). No .data is ever addressed.
+APP_NAMES_JSONPATH='{range .items[*]}{.kind}{"\t"}{.metadata.name}{"\t"}{.spec.hostnames[*]}{"\t"}{.spec.parentRefs[*].name}{"\t"}{.spec.rules[*].backendRefs[*].name}{"\n"}{end}'
+
+app_usage() {
+    cat <<USAGE
+Usage: kli-app <kind>/<name> [-n NAMESPACE] [--plain]
+
+Everything that belongs to one application in its namespace: the workload, its
+pods, Services, Ingresses, HTTPRoutes, HPA, PDB, ConfigMaps, Secrets, PVCs and
+ServiceAccount. Relations are read from selectors and references, not names.
+
+  <kind>   deployment, statefulset, daemonset, rollout (Argo), pod, service
+           (a pod resolves to its owning workload, a service to the workloads
+           it selects)
+  -n NS    namespace (default: the namespace of the current context)
+  --plain  TSV on stdout: ROLE KIND NAME STATUS DETAIL (default when piped)
+
+A ConfigMap, Secret, PVC or ServiceAccount that is referenced but does not
+exist is reported as MISSING. Secret data is never read.
+USAGE
+}
+
+# app_kind WORD -> API kind of a supported root, empty when not supported.
+app_kind() {
+    local k
+    k=$(printf '%s' "${1%%.*}" | tr '[:upper:]' '[:lower:]')
+    case "$k" in
+        deploy|deployment|deployments)   printf 'Deployment' ;;
+        sts|statefulset|statefulsets)    printf 'StatefulSet' ;;
+        ds|daemonset|daemonsets)         printf 'DaemonSet' ;;
+        ro|rollout|rollouts)             printf 'Rollout' ;;
+        po|pod|pods)                     printf 'Pod' ;;
+        svc|service|services)            printf 'Service' ;;
+    esac
+}
+
+# app_resource KIND -> resource name for kubectl / kli --resource.
+app_resource() {
+    case "$1" in
+        Deployment)              printf 'deployments' ;;
+        StatefulSet)             printf 'statefulsets' ;;
+        DaemonSet)               printf 'daemonsets' ;;
+        Rollout)                 printf '%s' "$APP_RO_CRD" ;;
+        Pod)                     printf 'pods' ;;
+        Service)                 printf 'services' ;;
+        Ingress)                 printf 'ingresses' ;;
+        HTTPRoute)               printf '%s' "$APP_ROUTE_CRD" ;;
+        HorizontalPodAutoscaler) printf 'horizontalpodautoscalers' ;;
+        PodDisruptionBudget)     printf 'poddisruptionbudgets' ;;
+        ConfigMap)               printf 'configmaps' ;;
+        Secret)                  printf 'secrets' ;;
+        PersistentVolumeClaim)   printf 'persistentvolumeclaims' ;;
+        ServiceAccount)          printf 'serviceaccounts' ;;
+        *)                       printf '%s' "$1" | tr '[:upper:]' '[:lower:]' ;;
+    esac
+}
+
+# stdin: the core kinds as one JSON List. Output: "@root KIND NAME" lines (or
+# one "@error CODE"), then TSV rows ROLE KIND NAME STATUS DETAIL.
+#   $kind/$name  root as asked      $extra   rows of APP_NAMES_JSONPATH
+#   $denied      kinds of $extra that could not be listed (no permission)
+# shellcheck disable=SC2016
+APP_JQ='
+def dash: if . == null or . == "" then "-" else tostring end;
+def has_name($n): any(.[]; . == $n);
+# A selector matches when it is not empty and every pair is in the labels.
+def matches($sel; $labels):
+    ($sel // {}) as $s | ($labels // {}) as $l
+    | ($s | length) > 0 and all($s | to_entries[]; $l[.key] == .value);
+def ctrl: first((.metadata.ownerReferences // [])[] | select(.controller == true)) // null;
+def pod_status:
+    if .metadata.deletionTimestamp then "Terminating"
+    else (first((.status.containerStatuses // [])[] | .state.waiting.reason // empty) // .status.phase // "Unknown") end;
+def pod_detail:
+    (.status.containerStatuses // []) as $cs
+    | "ready \([$cs[] | select(.ready)] | length)/\(.spec.containers | length), restarts \([$cs[].restartCount] | add // 0)"
+      + (if .spec.nodeName then ", node \(.spec.nodeName)" else "" end);
+def rollout_services:
+    [(.spec.strategy // {}) | (.canary.stableService, .canary.canaryService, .blueGreen.activeService, .blueGreen.previewService) // empty];
+def config_refs:
+    [ ((.containers // []) + (.initContainers // []))[]
+      | ( (.env // [])[] | (.valueFrom // {})
+          | (.configMapKeyRef // empty | ["ConfigMap", .name, "env", (.optional // false)]),
+            (.secretKeyRef // empty | ["Secret", .name, "env", (.optional // false)]) ),
+        ( (.envFrom // [])[]
+          | (.configMapRef // empty | ["ConfigMap", .name, "envFrom", (.optional // false)]),
+            (.secretRef // empty | ["Secret", .name, "envFrom", (.optional // false)]) ) ]
+    + [ (.volumes // [])[]
+        | (.configMap // empty | ["ConfigMap", .name, "volume", (.optional // false)]),
+          (.secret // empty | ["Secret", .secretName, "volume", (.optional // false)]),
+          ( (.projected.sources // [])[]
+            | (.configMap // empty | ["ConfigMap", .name, "projected volume", (.optional // false)]),
+              (.secret // empty | ["Secret", .name, "projected volume", (.optional // false)]) ) ]
+    + [ (.imagePullSecrets // [])[] | ["Secret", .name, "imagePullSecret", false] ]
+    | map(select(.[1] != null and .[1] != ""));
+
+(.items // []) as $items
+| ($extra | split("\n") | map(select(length > 0) | split("\t"))) as $x
+| ($denied | split(" ")) as $deny
+| def of($k): [$items[] | select(.kind == $k)];
+  def find($k; $n): first($items[] | select(.kind == $k and .metadata.name == $n)) // null;
+  find($kind; $name) as $root
+| if $root == null then "@error\tnotfound"
+  else
+    ( if $kind == "Pod" then
+          ($root | ctrl) as $o
+          | ( if $o == null then null
+              elif $o.kind == "ReplicaSet" then
+                  ((find("ReplicaSet"; $o.name) // {}) | ctrl) as $o2
+                  | if $o2 != null and ($o2.kind == "Deployment" or $o2.kind == "Rollout") then find($o2.kind; $o2.name) else null end
+              elif $o.kind == "StatefulSet" or $o.kind == "DaemonSet" then find($o.kind; $o.name)
+              else null end ) as $owner
+          | [$owner // $root]
+      elif $kind == "Service" then
+          [ (of("Deployment") + of("StatefulSet") + of("DaemonSet") + of("Rollout"))[]
+            | select(matches($root.spec.selector; .spec.template.metadata.labels)
+                     or (.kind == "Rollout" and (rollout_services | has_name($name)))) ]
+      else [$root] end ) as $roots
+    | if ($roots | length) == 0 then "@error\tnoworkload"
+      else
+        ($roots[] | "@root\t\(.kind)\t\(.metadata.name)"),
+        ( [ $roots[] as $w
+            | $w.kind as $wk
+            | (if $wk == "Pod" then $w.metadata.labels else $w.spec.template.metadata.labels end // {}) as $L
+            | (if $wk == "Pod" then $w.spec else $w.spec.template.spec end // {}) as $ps
+            | (if $wk == "Rollout" then ($w | rollout_services) else [] end) as $named
+            | [ of("Service")[] | select(matches(.spec.selector; $L) or (.metadata.name as $n | $named | has_name($n))) ] as $svcs
+            | ([$svcs[].metadata.name] + $named | unique) as $svcnames
+            | ($ps | config_refs) as $refs
+            | ( [$ps.volumes[]?.persistentVolumeClaim.claimName // empty]
+                + ( if $wk == "StatefulSet" then
+                        [ ($w.spec.volumeClaimTemplates // [])[].metadata.name as $t
+                          | of("PersistentVolumeClaim")[].metadata.name
+                          | select(startswith("\($t)-\($w.metadata.name)-")
+                                   and (ltrimstr("\($t)-\($w.metadata.name)-") | test("^[0-9]+$"))) ]
+                    else [] end )
+                | unique ) as $claims
+            | ($ps.serviceAccountName // "default") as $sa
+
+            | ( [ 1, "WORKLOAD", $wk, $w.metadata.name,
+                  ( if $wk == "Pod" then ($w | pod_status)
+                    elif $wk == "DaemonSet" then "\($w.status.numberReady // 0)/\($w.status.desiredNumberScheduled // 0)"
+                    else "\($w.status.readyReplicas // 0)/\($w.spec.replicas // 1)" end ),
+                  ( ( if $wk == "Pod" then
+                          ($w | pod_detail) + ", " + (($w | ctrl) as $o | if $o then "owned by \($o.kind)/\($o.name)" else "bare pod" end)
+                      else "ready/desired, " + ([$ps.containers[]?.image] | unique | join(",")) end )
+                    + ( if ($w.spec.selector.matchExpressions // [] | length) > 0 then
+                            " (selector uses matchExpressions: not supported, pods matched on matchLabels only)"
+                        else "" end ) ) ] ),
+
+              ( select($wk != "Pod")
+                | of("Pod")[] | select(matches($w.spec.selector.matchLabels; .metadata.labels))
+                | [2, "PODS", "Pod", .metadata.name, pod_status, pod_detail] ),
+
+              ( $svcs[]
+                | [ 3, "SERVICE", "Service", .metadata.name, (.spec.type // "ClusterIP"),
+                    ( "\(.spec.clusterIP | dash) "
+                      + ( [ .spec.ports[]?
+                            | "\(.port)/\(.protocol // "TCP")"
+                              + (if .targetPort != null and .targetPort != .port then "→\(.targetPort)" else "" end) ]
+                          | join(",") | dash ) ) ] ),
+              ( $named[] as $n | select(find("Service"; $n) == null)
+                | [3, "SERVICE", "Service", $n, "MISSING", "named in the Rollout strategy"] ),
+
+              ( of("Ingress")[]
+                | select( [ .spec.defaultBackend.service.name, .spec.rules[]?.http.paths[]?.backend.service.name ]
+                          | any(.[]; . as $b | $b != null and ($svcnames | has_name($b))) )
+                | [ 4, "INGRESS", "Ingress", .metadata.name,
+                    ((.status.loadBalancer.ingress // [])[0] // {} | .ip // .hostname | dash),
+                    ( "hosts: " + ([.spec.rules[]? | .host // "*"] | unique | join(",") | if . == "" then "*" else . end)
+                      + (if .spec.ingressClassName then ", class: \(.spec.ingressClassName)" else "" end) ) ] ),
+
+              ( $x[] | select(.[0] == "HTTPRoute")
+                | select((.[4] // "") | split(" ") | any(.[]; . as $b | $svcnames | has_name($b)))
+                | [ 5, "HTTPROUTE", "HTTPRoute", .[1], "-",
+                    "hosts: \(.[2] // "" | if . == "" then "*" else gsub(" "; ",") end), gateway: \(.[3] // "" | gsub(" "; ",") | dash)" ] ),
+
+              ( of("HorizontalPodAutoscaler")[]
+                | select(.spec.scaleTargetRef.kind == $wk and .spec.scaleTargetRef.name == $w.metadata.name)
+                | [ 6, "HPA", "HorizontalPodAutoscaler", .metadata.name, "\(.status.currentReplicas // 0) replicas",
+                    "min \(.spec.minReplicas // 1), max \(.spec.maxReplicas), desired \(.status.desiredReplicas // 0)" ] ),
+
+              ( of("PodDisruptionBudget")[] | select(matches(.spec.selector.matchLabels; $L))
+                | [ 7, "PDB", "PodDisruptionBudget", .metadata.name, "allowed \(.status.disruptionsAllowed // 0)",
+                    ( ( if .spec.minAvailable != null then "minAvailable \(.spec.minAvailable)"
+                        elif .spec.maxUnavailable != null then "maxUnavailable \(.spec.maxUnavailable)" else "-" end )
+                      + ", healthy \(.status.currentHealthy // 0)/\(.status.expectedPods // 0)" ) ] ),
+
+              ( $refs | group_by(.[0:2])[]
+                | .[0][0] as $k | .[0][1] as $n
+                | [ 8, "CONFIG", $k, $n,
+                    ( if ($deny | has_name($k)) then "UNKNOWN"
+                      elif any($x[]; .[0] == $k and .[1] == $n) then "OK" else "MISSING" end ),
+                    ( ([.[][2]] | unique | join(", "))
+                      + (if all(.[]; .[3] == true) then " (optional)" else "" end)
+                      + (if ($deny | has_name($k)) then " (no permission to list)" else "" end) ) ] ),
+
+              ( $claims[] as $c | find("PersistentVolumeClaim"; $c) as $p
+                | if $p == null then [9, "STORAGE", "PersistentVolumeClaim", $c, "MISSING", "referenced by a volume"]
+                  else [ 9, "STORAGE", "PersistentVolumeClaim", $c, ($p.status.phase | dash),
+                         ( "\($p.status.capacity.storage // $p.spec.resources.requests.storage | dash)"
+                           + (if $p.spec.storageClassName then ", class: \($p.spec.storageClassName)" else "" end) ) ] end ),
+
+              [ 10, "ACCOUNT", "ServiceAccount", $sa,
+                (if find("ServiceAccount"; $sa) != null then "OK" else "MISSING" end),
+                (if $ps.serviceAccountName then "serviceAccountName" else "default account of the namespace" end) ]
+          ]
+          # Several workloads behind one Service share objects: one row each.
+          | reduce .[] as $r ([]; if any(.[]; .[1:4] == $r[1:4]) then . else . + [$r] end)
+          | sort_by(.[0])[] | .[1:] | map(gsub("[\t\n]"; " ")) | join("\t") )
+      end
+  end
+'
+
+# app_collect KIND NAME NS: fills APP_ROOTS ("Kind<TAB>name" lines) and
+# APP_ROWS (TSV, no header). On failure prints one line and returns 1.
+# kubectl calls: CRD probes (cached), the core kinds (1), names of
+# ConfigMaps/Secrets and HTTPRoutes (1).
+app_collect() {
+    local kind="$1" name="$2" ns="$3" kinds="$APP_CORE_KINDS" names="configmaps,secrets"
+    local err core rc extra denied="" out code
+    # A ReplicaSet only matters to walk from a pod up to its Deployment.
+    [[ "$kind" == "Pod" ]] && kinds="$kinds,replicasets.apps"
+    # A pod or a Service may lead to a Rollout; asking for a kind the cluster
+    # does not have fails the whole call, hence the probe.
+    if [[ "$kind" == "Rollout" ]] || { [[ "$kind" == "Pod" || "$kind" == "Service" ]] && kli_has_crd "$APP_RO_CRD"; }; then
+        kinds="$kinds,$APP_RO_CRD"
+    fi
+    kli_has_crd "$APP_ROUTE_CRD" && names="$names,$APP_ROUTE_CRD"
+
+    err=$(mktemp) || return 1
+    core=$(kubectl get "$kinds" -n "$ns" -o json --request-timeout=30s 2>"$err" < /dev/null)
+    rc=$?
+    if [[ $rc -ne 0 ]] && ! printf '%s' "$core" | jq -e '.items | length > 0' >/dev/null 2>&1; then
+        if grep -q "doesn't have a resource type" "$err"; then
+            echo "kli-app: Argo Rollouts ($APP_RO_CRD) is not installed on $(kli_context)." >&2
+        elif grep -qi "forbidden" "$err"; then
+            echo "kli-app: no permission to list workloads in namespace $ns on $(kli_context)." >&2
+        else
+            echo "kli-app: cluster unreachable (context: $(kli_context))." >&2
+        fi
+        rm -f "$err"
+        return 1
+    fi
+    if [[ $rc -ne 0 ]]; then
+        echo "kli-app: some kinds could not be listed in $ns (no permission?): the view may be incomplete." >&2
+    fi
+
+    extra=$(kubectl get "$names" -n "$ns" -o jsonpath="$APP_NAMES_JSONPATH" --request-timeout=30s 2>"$err" < /dev/null)
+    # Without the right to list them, "not in the list" does not mean missing.
+    grep -q 'resource "configmaps"' "$err" && denied="ConfigMap"
+    grep -q 'resource "secrets"' "$err" && denied="$denied Secret"
+    rm -f "$err"
+
+    out=$(printf '%s' "$core" | jq -r --arg kind "$kind" --arg name "$name" \
+        --arg extra "$extra" --arg denied "$denied" "$APP_JQ" 2>/dev/null)
+    if [[ -z "$out" ]]; then
+        echo "kli-app: could not read the objects of namespace $ns." >&2
+        return 1
+    fi
+    if [[ "$out" == "@error"* ]]; then
+        code="${out#*$'\t'}"
+        if [[ "$code" == "noworkload" ]]; then
+            echo "kli-app: service $name in namespace $ns selects no workload." >&2
+        else
+            echo "kli-app: $(app_resource "$kind" | cut -d. -f1)/$name not found in namespace $ns on $(kli_context)." >&2
+        fi
+        return 1
+    fi
+    APP_ROOTS=$(printf '%s\n' "$out" | sed -n 's/^@root	//p')
+    APP_ROWS=$(printf '%s\n' "$out" | grep -v '^@root	')
+}
+
+# Title: the resolved workload, so a pod, its Service and its Deployment all
+# name the same application. Several workloads behind a Service: the Service.
+app_title() {
+    local kind="$1" name="$2" ns="$3"
+    if [[ $(printf '%s\n' "$APP_ROOTS" | grep -c .) -eq 1 ]]; then
+        kind="${APP_ROOTS%%	*}"; name="${APP_ROOTS#*	}"
+    fi
+    printf '%s/%s/%s' "$ns" "$(app_resource "$kind" | cut -d. -f1)" "$name"
+}
+
+# stdin: TSV rows -> aligned, coloured rows. Names are never cut: the row is
+# parsed back to find the object.
+app_format() {
+    awk -F'\t' -v cy="$CY" -v r="$RBOLD" -v y="$Y" -v d="$D" -v nc="$NC" -v head="${1:-0}" '
+    { role[NR] = $1; kind[NR] = $2; name[NR] = $3; st[NR] = $4; det[NR] = $5
+      if (length($3) > w) w = length($3); if (length($4) > sw) sw = length($4) }
+    END {
+        if (w < 20) w = 20
+        if (sw < 12) sw = 12
+        if (head == 1) { printf "  %-10s %-24s %-" w "s  %-" sw "s  %s\n", "ROLE", "KIND", "NAME", "STATUS", "DETAIL"; exit }
+        for (i = 1; i <= NR; i++) {
+            c = ""
+            if (st[i] == "MISSING") c = r; else if (st[i] == "UNKNOWN") c = y
+            printf "  %s%-10s%s %-24s %-" w "s  %s%-" sw "s%s  %s%s%s\n", \
+                cy, role[i], nc, kind[i], name[i], c, st[i], (c != "" ? nc : ""), d, det[i], nc
+        }
+    }'
+}
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+PLAIN=0; FORCE_TUI=0; MODE=""; NS=""; POS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) app_usage; exit 0 ;;
+        --plain) PLAIN=1; shift ;;
+        --tui) FORCE_TUI=1; shift ;;   # tests: keep the screen when stdout is captured
+        --list|--preview) MODE="$1"; shift ;;
+        -n|--namespace) NS="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        -*) echo "kli-app: unknown option $1 (see kli-app --help)" >&2; exit 2 ;;
+        *) POS+=("$1"); shift ;;
+    esac
+done
+
+if [[ "$MODE" == "--preview" ]]; then
+    # Row fields: KIND NAME STATUS; the namespace is passed by the screen.
+    P_KIND="${POS[0]:-}"; P_NAME="${POS[1]:-}"; P_ST="${POS[2]:-}"
+    if [[ "$P_ST" == "MISSING" ]]; then
+        printf '\n  %s%s%s %s/%s is referenced by the workload but does not exist in %s.\n' \
+            "$RBOLD" "$ICON_ERR" "$NC" "$P_KIND" "$P_NAME" "$NS"
+        printf '  %sPods that need it stay in CreateContainerConfigError or ContainerCreating.%s\n' "$D" "$NC"
+        exit 0
+    fi
+    exec bash "$SCRIPT_DIR/kli-engine" preview "$(app_resource "$P_KIND")" "$P_NAME" "$NS"
+fi
+
+# Accept "kind/name" and "kind name".
+ROOT="${POS[0]:-}"
+[[ "$ROOT" != */* && -n "${POS[1]:-}" ]] && ROOT="$ROOT/${POS[1]}"
+if [[ "$ROOT" != */* || -z "${ROOT%%/*}" || -z "${ROOT#*/}" ]]; then
+    echo "kli-app: expected <kind>/<name>, e.g. kli-app deployment/web -n shop (see kli-app --help)" >&2
+    exit 2
+fi
+KIND=$(app_kind "${ROOT%%/*}"); NAME="${ROOT#*/}"
+if [[ -z "$KIND" ]]; then
+    echo "kli-app: unsupported kind '${ROOT%%/*}' (deployment, statefulset, daemonset, rollout, pod, service)" >&2
+    exit 2
+fi
+if ! has_jq; then
+    echo "kli-app: jq is required for the application view (relations are read from the objects' JSON)." >&2
+    exit 1
+fi
+[[ -z "$NS" ]] && NS=$(kubectl config view --minify -o 'jsonpath={..namespace}' 2>/dev/null)
+NS="${NS:-default}"
+
+if [[ "$MODE" == "--list" ]]; then
+    app_collect "$KIND" "$NAME" "$NS" 2>/dev/null || exit 0
+    printf '%s\n' "$APP_ROWS" | app_format
+    exit 0
+fi
+
+if [[ $PLAIN -eq 1 ]] || [[ $FORCE_TUI -ne 1 && ! -t 1 ]]; then
+    app_collect "$KIND" "$NAME" "$NS" || exit 1
+    printf '# app of %s on %s\n' "$(app_title "$KIND" "$NAME" "$NS")" "$(kli_context)"
+    printf 'ROLE\tKIND\tNAME\tSTATUS\tDETAIL\n'
+    printf '%s\n' "$APP_ROWS"
+    exit 0
+fi
+
+kli_loading "Reading the application of $ROOT in $NS"
+app_collect "$KIND" "$NAME" "$NS" || exit 1
+kli_clear
+SELF=$(printf '%q %q -n %q' "$SCRIPT_DIR/kli-app" "$ROOT" "$NS")
+# shellcheck disable=SC2086
+SEL=$(printf '%s\n' "$APP_ROWS" | app_format | fzf \
+    --expect="$(kli_obj_keys)" \
+    "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+    --no-sort \
+    --header-label=" APPLICATION — $(app_title "$KIND" "$NAME" "$NS") " \
+    --input-label=" Search " \
+    --header="$(printf '%s\n' "$APP_ROWS" | app_format 1)" \
+    --border-label=" esc: return • enter: actions • $(kli_obj_keys_hint) • ctrl+r: reload " \
+    --preview-window=down:45%:border-top:wrap \
+    --preview "bash $(printf '%q -n %q' "$SCRIPT_DIR/kli-app" "$NS") --preview {2} {3} {4}" \
+    --bind "ctrl-r:reload(bash $SELF --list)")
+# --expect: line 1 is the key (empty for enter), line 2 the row.
+KEY=$(printf '%s\n' "$SEL" | sed -n '1p')
+SEL=$(printf '%s\n' "$SEL" | sed -n '2p')
+[[ -z "$SEL" ]] && exit 0
+
+SEL_KIND=$(printf '%s' "$SEL" | awk '{print $2}')
+SEL_NAME=$(printf '%s' "$SEL" | awk '{print $3}')
+SEL_ST=$(printf '%s' "$SEL" | awk '{print $4}')
+[[ -z "$SEL_KIND" || -z "$SEL_NAME" ]] && exit 0
+RES=$(app_resource "$SEL_KIND")
+if [[ "$SEL_ST" == "MISSING" ]]; then
+    echo -e "\n  ${R}${ICON_ERR}${NC} $SEL_KIND ${B}$SEL_NAME${NC} is referenced but does not exist in $NS: nothing to open."
+    sleep 2
+    exec "$SCRIPT_DIR/kli-app" "$ROOT" -n "$NS"
+fi
+if kli_obj_key_run "$KEY" "$NS" "$RES" "$SEL_NAME"; then
+    exec "$SCRIPT_DIR/kli-app" "$ROOT" -n "$NS"
+fi
+exec "$SCRIPT_DIR/kli" -n "$NS" --resource "$RES" --instance "$SEL_NAME" --back "kli-app:$ROOT:-n:$NS"

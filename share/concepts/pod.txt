@@ -1,0 +1,9 @@
+Pod (po) · v1
+
+The smallest unit Kubernetes runs: one or more containers that share
+a network address and volumes, scheduled together on one node.
+Pods are disposable. A controller (Deployment, StatefulSet, Job...)
+usually creates and replaces them; you rarely create one by hand.
+
+Look at: STATUS, RESTARTS, then describe + logs when it is not Running.
+Docs: https://kubernetes.io/docs/concepts/workloads/pods/

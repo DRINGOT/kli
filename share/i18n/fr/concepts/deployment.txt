@@ -1,0 +1,9 @@
+Deployment (deploy) · apps/v1
+
+Déclare une application sans état : un modèle de pod et un nombre de
+réplicas. Modifier le modèle lance une mise à jour progressive via un
+nouveau ReplicaSet ; les révisions précédentes sont gardées pour
+pouvoir revenir en arrière.
+
+À regarder : READY, UP-TO-DATE, AVAILABLE ; kubectl rollout status/undo.
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/

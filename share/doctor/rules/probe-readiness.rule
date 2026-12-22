@@ -1,0 +1,16 @@
+id=probe-readiness
+title=Readiness probe failing: the pod runs but receives no traffic
+priority=45
+match_kind=pod
+match_condition=^Ready=False
+match_event=^Unhealthy$
+match_event_message=^Readiness probe failed
+summary=Container {container} is running but its readiness probe fails, so the pod is removed from Service endpoints.
+cause=The application is not listening on the probed port or path (wrong port, wrong path, bound to localhost)
+cause=The application is still starting or depends on something that is down
+cause=Probe timeout or period too strict for the real response time
+command=kubectl describe pod {pod} -n {ns}
+command=kubectl get pod {pod} -n {ns} -o jsonpath='{range .spec.containers[*]}{.name}{"\t"}{.readinessProbe}{"\n"}{end}'
+command=kubectl logs {pod} -n {ns} -c {container} --tail=100
+command=kubectl get events -n {ns} --field-selector involvedObject.name={pod}
+learn_more=https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/

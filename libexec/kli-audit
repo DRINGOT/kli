@@ -1,0 +1,390 @@
+#!/usr/bin/env bash
+# kli-audit - Audit log browser and personal cheat sheet
+#
+# Usage: kli-audit [--plain] [-n NAMESPACE] [--file LOG]
+#        kli-audit --cheatsheet [--export FILE.md] [--file LOG]
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=kli-ui
+source "$SCRIPT_DIR/kli-ui" || exit 1
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.0")
+
+# --- ANONYMIZER (F26) ---
+# Default-deny: a token is kept only when it is known kubectl vocabulary
+# (verb, built-in resource type, flag name, enumerated flag value). Anything
+# else becomes a placeholder, so a name can never leak through a command
+# shape this table does not know.
+# shellcheck disable=SC2016
+AUDIT_AWK='
+function canon(t,   l) { l = tolower(t); return (l in ALIAS) ? ALIAS[l] : "" }
+function typed(t,   c) { c = canon(t); return c == "" ? "<resource>" : c }
+function typename(t,   p) {
+    p = index(t, "/")
+    return typed(substr(t, 1, p - 1)) "/<name>"
+}
+function typelist(t,   n, a, i, out) {
+    n = split(t, a, ","); out = ""
+    for (i = 1; i <= n; i++) out = out (i > 1 ? "," : "") typed(a[i])
+    return out
+}
+function longname(verb, f) {
+    if (f == "-n") return "--namespace"
+    if (f == "-o") return "--output"
+    if (f == "-c") return "--container"
+    if (f == "-l") return "--selector"
+    if (f == "-k") return "--kustomize"
+    if (f == "-L") return "--label-columns"
+    if (f == "-r") return "--replicas"
+    if (f == "-f") return verb == "logs" ? "--follow" : "--filename"
+    if (f == "-p") return verb == "logs" ? "--previous" : "--patch"
+    return f
+}
+function takes(verb, f) {
+    f = longname(verb, f)
+    return (f in VALFLAG)
+}
+function fieldsel(v,   n, a, i, out, m) {
+    n = split(v, a, ","); out = ""
+    for (i = 1; i <= n; i++) {
+        m = match(a[i], /(!=|==|=)/)
+        if (m && substr(a[i], 1, RSTART - 1) ~ /^[A-Za-z.]+$/)
+            out = out (i > 1 ? "," : "") substr(a[i], 1, RSTART - 1) substr(a[i], RSTART, RLENGTH) "<value>"
+        else
+            out = out (i > 1 ? "," : "") "<field>=<value>"
+    }
+    return out
+}
+function flagval(name, v) {
+    if (name == "--namespace") return "<namespace>"
+    if (name == "--context" || name == "--cluster") return "<context>"
+    if (name == "--container" || name == "--target") return "<container>"
+    if (name == "--selector") return "<selector>"
+    if (name ~ /^--(replicas|tail|to-revision|revision|grace-period|current-replicas|max|min|cpu-percent|port|target-port|node-port|max-log-requests|limit-bytes)$/) return "<n>"
+    if (name ~ /^--(since|timeout|request-timeout|pod-running-timeout)$/) return "<duration>"
+    if (name ~ /^--(filename|kustomize|kubeconfig|patch-file|from-file|from-env-file)$/) return "<file>"
+    if (name == "--patch") return "<patch>"
+    if (name == "--image") return "<image>"
+    if (name == "--output") {
+        if (v ~ /^(yaml|json|wide|name)$/) return v
+        if (v ~ /^jsonpath=/) return "jsonpath=<template>"
+        if (v ~ /^custom-columns=/) return "custom-columns=<spec>"
+        return "<format>"
+    }
+    if (name == "--type") return (v ~ /^(merge|json|strategic)$/) ? v : "<type>"
+    if (name == "--dry-run") return (v ~ /^(client|server|none)$/) ? v : "<mode>"
+    if (name == "--restart") return (v ~ /^(Never|OnFailure|Always)$/) ? v : "<policy>"
+    if (name == "--cascade") return (v ~ /^(background|foreground|orphan)$/) ? v : "<mode>"
+    if (name == "--sort-by") return (v ~ /^[{}.A-Za-z_]+$/) ? v : "<field>"
+    if (name == "--field-selector") return fieldsel(v)
+    if (name == "--from") return (v ~ /^cronjob\//) ? "cronjob/<cronjob>" : "<source>"
+    if (name == "--schedule") return "<schedule>"
+    if (name == "--from-literal") return "<key>=<value>"
+    if (name == "--tcp") return "<port>:<target-port>"
+    if (name == "--label-columns") return "<label>"
+    return "<value>"
+}
+function positional(verb, idx, t, sub1,   c) {
+    if (verb ~ /^(get|describe|delete|edit|scale|patch|label|annotate|autoscale|expose|wait)$/) {
+        if (idx == 1) {
+            if (index(t, "/")) return typename(t)
+            return typelist(t)
+        }
+        if (verb == "label" || verb == "annotate") return (t ~ /[=-]/) ? "<key>=<value>" : "<name>"
+        return "<name>"
+    }
+    if (verb == "logs" || verb == "exec") {
+        if (idx > 1) return "<container>"
+        if (index(t, "/")) { c = canon(substr(t, 1, index(t, "/") - 1)); return c == "pods" ? "<pod>" : typename(t) }
+        return "<pod>"
+    }
+    if (verb == "debug") return (t ~ /^node\//) ? "node/<node>" : "<pod>"
+    if (verb == "rollout") {
+        if (idx == 1) return (t ~ /^(status|history|restart|undo|pause|resume)$/) ? t : "<subcommand>"
+        if (index(t, "/")) return typename(t)
+        return idx == 2 ? typed(t) : "<name>"
+    }
+    if (verb == "port-forward") {
+        if (idx > 1) return "<local-port>:<remote-port>"
+        if (index(t, "/")) { c = canon(substr(t, 1, index(t, "/") - 1)); return c == "pods" ? "<pod>" : typename(t) }
+        return "<pod>"
+    }
+    if (verb == "top") {
+        if (idx == 1) { c = canon(t); return (c == "pods" || c == "nodes") ? c : "<resource>" }
+        return sub1 == "nodes" ? "<node>" : "<pod>"
+    }
+    if (verb == "explain") {
+        c = t; sub(/\..*/, "", c)
+        if (canon(c) != "" && t ~ /^[A-Za-z.]+$/) { sub(/^[^.]*/, canon(c), t); return t }
+        return "<resource>"
+    }
+    if (verb == "create") {
+        if (idx == 1) return (t ~ /^(deployment|service|ingress|configmap|secret|job|cronjob|namespace|serviceaccount|role|rolebinding|clusterrole|clusterrolebinding|quota|priorityclass|poddisruptionbudget|token)$/) ? t : "<kind>"
+        if (idx == 2 && sub1 == "secret") return (t ~ /^(generic|tls|docker-registry)$/) ? t : "<type>"
+        if (idx == 2 && sub1 == "service") return (t ~ /^(clusterip|nodeport|loadbalancer|externalname)$/) ? t : "<type>"
+        return "<name>"
+    }
+    if (verb ~ /^(cordon|uncordon|drain)$/) return "<node>"
+    if (verb == "cp") return idx == 1 ? "<source>" : "<destination>"
+    if (verb == "config") {
+        if (idx == 1) return (t ~ /^(current-context|get-contexts|use-context|view|set-context|get-clusters|get-users|rename-context|delete-context)$/) ? t : "<subcommand>"
+        return "<context>"
+    }
+    if (verb == "auth") {
+        if (idx == 1) return (t ~ /^(can-i|whoami|reconcile)$/) ? t : "<subcommand>"
+        if (idx == 2) return (t ~ /^(get|list|watch|create|update|patch|delete|deletecollection|use|bind|escalate|impersonate|\*)$/) ? t : "<verb>"
+        if (idx == 3) return index(t, "/") ? typename(t) : typed(t)
+        return "<arg>"
+    }
+    if (verb == "taint") {
+        if (idx == 1) return typed(t)
+        return (t ~ /[:=-]/) ? "<taint>" : "<node>"
+    }
+    if (verb == "set") {
+        if (idx == 1) return (t ~ /^(image|env|resources|selector|serviceaccount|subject)$/) ? t : "<subcommand>"
+        if (index(t, "=")) return "<key>=<value>"
+        if (index(t, "/")) return typename(t)
+        return idx == 2 ? typed(t) : "<name>"
+    }
+    if (verb == "run") return "<pod>"
+    return "<arg>"
+}
+# Splits a kli_cmdline-quoted line into TOK[1..n] (single quotes, backslash).
+function split_words(s,   n, i, c, w, inw, q) {
+    n = 0; w = ""; inw = 0; q = 0
+    for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (q) { if (c == "\047") q = 0; else w = w c; continue }
+        if (c == "\047") { q = 1; inw = 1; continue }
+        if (c == "\\") { i++; w = w substr(s, i, 1); inw = 1; continue }
+        if (c == " " || c == "\t") { if (inw) { TOK[++n] = w; w = ""; inw = 0 } continue }
+        w = w c; inw = 1
+    }
+    if (inw) TOK[++n] = w
+    return n
+}
+function anonymize(cmd,   n, i, t, out, verb, idx, sub1, name, rest, eq) {
+    n = split_words(cmd)
+    if (n < 2 || TOK[1] !~ /(^|\/)kubectl$/) return ""
+    out = "kubectl"; verb = ""; idx = 0; sub1 = ""
+    for (i = 2; i <= n; i++) {
+        t = TOK[i]
+        if (t == "--") {
+            rest = ""
+            for (i++; i <= n; i++) rest = rest (rest == "" ? "" : " ") TOK[i]
+            out = out " -- " ((rest ~ /^(sh|bash|ash|\/bin\/sh|\/bin\/bash|env)$/) ? rest : "<command>")
+            break
+        }
+        if (t ~ /^--[A-Za-z][A-Za-z0-9-]*=/) {
+            eq = index(t, "=")
+            name = substr(t, 1, eq - 1)
+            out = out " " name "=" flagval(name, substr(t, eq + 1))
+            continue
+        }
+        if (t ~ /^-[noclL]./ && t !~ /^--/) {
+            name = substr(t, 1, 2)
+            out = out " " name " " flagval(longname(verb, name), substr(t, 3))
+            continue
+        }
+        if (t ~ /^-/) {
+            if (t !~ /^--?[A-Za-z][A-Za-z0-9-]*$/) { out = out " <flag>"; continue }
+            if (takes(verb, t) && i < n) { i++; out = out " " t " " flagval(longname(verb, t), TOK[i]); continue }
+            out = out " " t
+            continue
+        }
+        if (verb == "") {
+            verb = (t in VERBS) ? t : "<command>"
+            out = out " " verb
+            continue
+        }
+        idx++
+        t = positional(verb, idx, t, sub1)
+        if (idx == 1) sub1 = t
+        out = out " " t
+    }
+    VERB = verb
+    return out
+}
+BEGIN {
+    n = split("po pod pods=pods;rs replicaset replicasets=replicasets;deploy deployment deployments=deployments;" \
+        "sts statefulset statefulsets=statefulsets;ds daemonset daemonsets=daemonsets;svc service services=services;" \
+        "ing ingress ingresses=ingresses;cm configmap configmaps=configmaps;secret secrets=secrets;" \
+        "pvc persistentvolumeclaim persistentvolumeclaims=persistentvolumeclaims;pv persistentvolume persistentvolumes=persistentvolumes;" \
+        "hpa horizontalpodautoscaler horizontalpodautoscalers=horizontalpodautoscalers;pdb poddisruptionbudget poddisruptionbudgets=poddisruptionbudgets;" \
+        "job jobs=jobs;cj cronjob cronjobs=cronjobs;ns namespace namespaces=namespaces;no node nodes=nodes;" \
+        "ev event events=events;sa serviceaccount serviceaccounts=serviceaccounts;ep endpoints=endpoints;" \
+        "endpointslice endpointslices=endpointslices;netpol networkpolicy networkpolicies=networkpolicies;" \
+        "sc storageclass storageclasses=storageclasses;crd crds customresourcedefinition customresourcedefinitions=customresourcedefinitions;" \
+        "quota resourcequota resourcequotas=resourcequotas;limits limitrange limitranges=limitranges;" \
+        "role roles=roles;rolebinding rolebindings=rolebindings;clusterrole clusterroles=clusterroles;" \
+        "clusterrolebinding clusterrolebindings=clusterrolebindings;ingressclass ingressclasses=ingressclasses;" \
+        "pc priorityclass priorityclasses=priorityclasses;lease leases=leases;all=all", grp, ";")
+    for (i = 1; i <= n; i++) {
+        split(grp[i], kv, "=")
+        m = split(kv[1], names, " ")
+        for (j = 1; j <= m; j++) ALIAS[names[j]] = kv[2]
+    }
+    n = split("get describe logs exec debug port-forward edit delete top explain rollout scale apply create replace diff patch " \
+        "cordon uncordon drain cp config auth label annotate taint set run expose autoscale wait api-resources api-versions cluster-info version", v, " ")
+    for (i = 1; i <= n; i++) VERBS[v[i]] = 1
+    n = split("namespace output container selector tail since since-time replicas type image target field-selector sort-by from " \
+        "context kubeconfig timeout grace-period schedule port tcp rule from-literal from-file from-env-file request-timeout " \
+        "to-revision revision current-replicas copy-to profile for patch patch-file filename kustomize restart class address " \
+        "pod-running-timeout api-version as overrides cascade subresource name max min cpu-percent target-port field-manager " \
+        "default-backend annotation env labels label-columns external-name node-port clusterip max-log-requests limit-bytes user cluster", f, " ")
+    for (i = 1; i <= n; i++) VALFLAG["--" f[i]] = 1
+}
+'
+
+# stdin: one command line per line. stdout: the anonymized line, or an empty
+# line for anything that is not a kubectl command.
+audit_anonymize() {
+    awk "$AUDIT_AWK"'{ print anonymize($0) }'
+}
+
+# audit_cheatsheet LOGFILE: markdown on stdout.
+audit_cheatsheet() {
+    local file="$1" rows total
+    rows=$(awk -F'\t' "$AUDIT_AWK"'
+        NF >= 5 {
+            a = anonymize($5)
+            if (a == "") next
+            count[a]++; verb[a] = VERB; vtotal[VERB]++
+        }
+        END { for (a in count) printf "%d\t%s\t%d\t%s\n", vtotal[verb[a]], verb[a], count[a], a }
+    ' "$file" 2>/dev/null | sort -t "$(printf '\t')" -k1,1nr -k2,2 -k3,3nr -k4,4)
+    echo "# kubectl cheat sheet"
+    echo
+    if [[ -z "$rows" ]]; then
+        echo "No kubectl command recorded yet. Use KLI for a while, then run this again."
+        return 0
+    fi
+    total=$(printf '%s\n' "$rows" | awk -F'\t' '{ s += $3 } END { print s + 0 }')
+    echo "Built by KLI from the $total kubectl commands in your audit log."
+    echo "Real names are replaced by placeholders; counts show how often you ran each form."
+    printf '%s\n' "$rows" | awk -F'\t' '
+        $2 != last { printf "\n## %s (%d)\n\n", $2, $1; last = $2 }
+        { printf "- `%s` (%dx)\n", $4, $3 }'
+}
+
+# --- BROWSER (F05) ---
+# One row per entry, newest first: LINE_NO <TAB> rendered columns.
+audit_list() {
+    local file="$1" ns="$2"
+    awk -F'\t' -v ns="$ns" -v g="$G" -v r="$R" -v d="$D" -v cy="$CY" -v nc="$NC" '
+        NF >= 5 && (ns == "" || $3 == ns) {
+            t = $1; sub(/T/, " ", t); sub(/Z$/, "", t)
+            rc = ($4 == "0") ? g sprintf("%-3s", $4) nc : r sprintf("%-3s", $4) nc
+            row[++n] = sprintf("%d\t%s%s%s  %-28s %s%-18s%s %s  %s", NR, d, t, nc, substr($2, 1, 28), cy, substr($3, 1, 18), nc, rc, $5)
+        }
+        END { for (i = n; i >= 1; i--) print row[i] }' "$file" 2>/dev/null
+}
+
+audit_field() { awk -F'\t' -v n="$2" -v f="$3" 'NR == n { print $f; exit }' "$1" 2>/dev/null; }
+
+audit_preview() {
+    local file="$1" n="$2" cmd rc
+    cmd=$(audit_field "$file" "$n" 5)
+    [[ -z "$cmd" ]] && return 0
+    rc=$(audit_field "$file" "$n" 4)
+    echo -e "${B}$(audit_field "$file" "$n" 1)${NC}"
+    echo -e "${D}context:${NC}   $(audit_field "$file" "$n" 2)"
+    echo -e "${D}namespace:${NC} $(audit_field "$file" "$n" 3)"
+    if [[ "$rc" == "0" ]]; then
+        echo -e "${D}exit code:${NC} ${G}$rc${NC}"
+    else
+        echo -e "${D}exit code:${NC} ${R}$rc${NC}"
+    fi
+    echo -e "\n${B}$cmd${NC}\n"
+    bash "$SCRIPT_DIR/kli-engine" explain-line "$cmd"
+}
+
+audit_copy() {
+    local cmd
+    cmd=$(audit_field "$1" "$2" 5)
+    if command -v pbcopy >/dev/null 2>&1; then printf '%s' "$cmd" | pbcopy
+    elif command -v wl-copy >/dev/null 2>&1; then printf '%s' "$cmd" | wl-copy
+    elif command -v xclip >/dev/null 2>&1; then printf '%s' "$cmd" | xclip -selection clipboard
+    else return 1
+    fi
+}
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+MODE="browse"; PLAIN=0; EXPORT=""; FILE=""; NS=""; ARG=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --plain)       PLAIN=1; shift ;;
+        --cheatsheet)  MODE="cheatsheet"; shift ;;
+        --export)      EXPORT="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        --file)        FILE="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        -n|--namespace) NS="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        --list)        MODE="list"; shift ;;
+        --preview)     MODE="preview"; ARG="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        --copy)        MODE="copy"; ARG="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        -h|--help)
+            echo "Usage: kli audit [--plain] [-n namespace]"
+            echo "       kli cheatsheet [--export file.md]"
+            exit 0 ;;
+        *) shift ;;
+    esac
+done
+[[ -z "$FILE" ]] && FILE=$(kli_audit_file)
+[[ -t 1 ]] || PLAIN=1
+
+case "$MODE" in
+    list)    audit_list "$FILE" "$NS"; exit 0 ;;
+    preview) audit_preview "$FILE" "$ARG"; exit 0 ;;
+    copy)    audit_copy "$FILE" "$ARG"; exit $? ;;
+    cheatsheet)
+        if [[ -n "$EXPORT" ]]; then
+            if ! audit_cheatsheet "$FILE" > "$EXPORT" 2>/dev/null; then
+                echo "kli: cannot write $EXPORT" >&2; exit 1
+            fi
+            echo -e "${G}${ICON_OK}${NC} Cheat sheet written to ${B}$EXPORT${NC}"
+        elif (( PLAIN )); then
+            audit_cheatsheet "$FILE"
+        else
+            audit_cheatsheet "$FILE" | kli_view "CHEAT SHEET"
+        fi
+        exit 0 ;;
+esac
+
+if [[ ! -s "$FILE" ]]; then
+    # stdout stays empty in plain mode so scripts can count lines.
+    if (( PLAIN )); then
+        echo "kli: no command recorded yet (audit log: $FILE)" >&2
+    else
+        echo -e "${ICON_INFO} No command recorded yet ${D}(audit log: $FILE)${NC}"
+    fi
+    exit 0
+fi
+
+if (( PLAIN )); then
+    if [[ -n "$NS" ]]; then
+        awk -F'\t' -v ns="$NS" '$3 == ns' "$FILE"
+    else
+        cat "$FILE"
+    fi
+    exit 0
+fi
+
+kli_check_fzf || exit 1
+QF=$(printf '%q' "$FILE")
+HEADER=$(printf '%-19s  %-28s %-18s %-3s  %s' "TIME (UTC)" "CONTEXT" "NAMESPACE" "RC" "COMMAND")
+while true; do
+    kli_clear; draw_logo "$VERSION"; draw_status_bar "audit log"
+    SEL=$(audit_list "$FILE" "$NS" | fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+        --delimiter="$(printf '\t')" --with-nth=2.. \
+        --header="$HEADER" \
+        --header-label=" AUDIT LOG · $FILE " --input-label=" Filter " \
+        --border-label=" esc: return • enter: full command • ctrl-y: copy command " \
+        --preview-window=down:45%:border-top:wrap \
+        --preview "bash $SCRIPT_DIR/kli-audit --file $QF --preview {1}" \
+        --bind "ctrl-y:execute-silent(bash $SCRIPT_DIR/kli-audit --file $QF --copy {1})+change-border-label( command copied to the clipboard )")
+    STATUS=$?
+    [[ $STATUS -ne 0 || -z "$SEL" ]] && exit 0
+    kli_clear; draw_status_bar "audit log"
+    echo
+    audit_preview "$FILE" "${SEL%%$'\t'*}"
+    kli_pause
+done

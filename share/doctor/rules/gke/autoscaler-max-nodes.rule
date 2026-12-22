@@ -1,0 +1,16 @@
+# ASSUMPTION: NotTriggerScaleUp message fragments from memory of the autoscaler
+# ("max node group size reached", "max cluster cpu/memory limit reached").
+id=gke-autoscaler-max-nodes
+title=GKE autoscaler: no scale-up, the node pool is already at its maximum size
+priority=88
+match_kind=pod
+match_event=^NotTriggerScaleUp$
+match_event_message=max node group size reached|max cluster (cpu|memory) limit reached|max total nodes
+summary=The pod would fit on a new node, but the autoscaler may not add one: a node pool or cluster limit is reached.
+cause=The node pool that fits the pod is at its autoscaling --max-nodes
+cause=Node auto-provisioning hit its cluster-wide CPU / memory limits
+cause=The autoscaling maximum is per zone and the eligible zone is already full
+command=kubectl get nodes -L cloud.google.com/gke-nodepool,topology.kubernetes.io/zone
+command=kubectl get events -n {ns} --field-selector involvedObject.name={pod}
+command=gcloud container node-pools list --cluster {cluster} --location {location} --project {project} --format='table(name,autoscaling.enabled,autoscaling.minNodeCount,autoscaling.maxNodeCount,autoscaling.totalMaxNodeCount)'
+learn_more=https://cloud.google.com/kubernetes-engine/docs/troubleshooting/cluster-autoscaler-scale-up

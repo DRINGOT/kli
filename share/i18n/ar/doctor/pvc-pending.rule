@@ -1,0 +1,5 @@
+title=PVC Pending: الطلب غير مربوط بوحدة تخزين
+summary=الـ PersistentVolumeClaim {pvc} ليس لديه وحدة تخزين بعد. تبقى الـ Pods التي تركبه في حالة Pending.
+cause=لا يوجد StorageClass (أو لا يوجد StorageClass افتراضي) يستطيع تجهيز وحدة التخزين
+cause=المجهز (provisioner) يفشل: الحصة، المنطقة (zone)، حجم أو وضع وصول غير مدعوم
+cause=لا يوجد PersistentVolume مجهز مسبقا يطابق الطلب

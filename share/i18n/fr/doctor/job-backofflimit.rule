@@ -1,0 +1,5 @@
+title=Job en échec : BackoffLimitExceeded (toutes les tentatives ont échoué)
+summary=Le Job {job} est marqué Failed : ses pods ont échoué plus souvent que spec.backoffLimit ne l'autorise. La raison est dans les logs du pod en échec.
+cause=La commande du job sort en erreur (erreur applicative, mauvais arguments, entrée manquante) : lisez les logs du pod
+cause=Une dépendance (base de données, API, bucket) était injoignable pendant le job
+cause=backoffLimit est trop bas pour une tâche aux échecs passagers

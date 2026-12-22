@@ -1,0 +1,333 @@
+#!/usr/bin/env bash
+# kli-compare - the same workload in two contexts, side by side (read-only)
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+
+COMPARE_TIMEOUT="${KLI_COMPARE_TIMEOUT:-10}"
+
+compare_usage() {
+    cat <<'EOF'
+Usage: kli-compare <kind>/<name> [-n NS] --with CONTEXT [--with-namespace NS2] [--plain]
+
+Compare a workload of the current context (left) with the same workload in
+CONTEXT (right). Read-only: only `kubectl get` is run, the other cluster is
+reached with `kubectl --context CONTEXT`, the kubeconfig is never modified.
+
+  <kind>               deployments, statefulsets, daemonsets, rollouts
+                       (also: deploy, sts, ds, rollout)
+  -n, --namespace NS   namespace on the left (default: the context's namespace)
+  --with CONTEXT       context of the right side (picked from a list on a terminal)
+  --with-namespace NS2 namespace on the right (default: same as the left)
+  --plain              TSV: FIELD LEFT RIGHT STATUS (same, differs, left-only, right-only)
+
+Compared: replicas, update strategy, app.kubernetes.io/version label, service
+account, node selector, tolerations count and, per container: image, CPU/memory
+requests and limits, env vars (references are shown, secrets never resolved),
+envFrom sources.
+Exit: 0 report printed (with or without differences), 1 an object could not be
+read, 2 usage.
+EOF
+}
+
+# compare_kind ALIAS -> canonical resource name, fails on anything else.
+compare_kind() {
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+        deploy|deployment|deployments|deployment.apps|deployments.apps) echo deployments ;;
+        sts|statefulset|statefulsets|statefulset.apps|statefulsets.apps) echo statefulsets ;;
+        ds|daemonset|daemonsets|daemonset.apps|daemonsets.apps) echo daemonsets ;;
+        ro|rollout|rollouts|rollout.argoproj.io|rollouts.argoproj.io) echo rollouts.argoproj.io ;;
+        *) return 1 ;;
+    esac
+}
+
+# compare_why STDERR KIND NAME NS -> one line saying why the object is unreadable.
+compare_why() {
+    case "$1" in
+        *"(NotFound)"*) printf '%s/%s not found in namespace %s' "$2" "$3" "$4" ;;
+        *"doesn't have a resource type"*) printf 'resource type %s does not exist on this cluster' "$2" ;;
+        *"context was not found"*|*"context"*"does not exist"*) printf 'unknown context' ;;
+        *"(Forbidden)"*) printf 'no permission to get %s in namespace %s' "$2" "$4" ;;
+        *"(Unauthorized)"*|*"must be logged in"*) printf 'not authenticated on this cluster' ;;
+        *) printf 'cluster unreachable (no answer within %ss)' "$COMPARE_TIMEOUT" ;;
+    esac
+}
+
+# Secret values are never read: an env var that points to a secret is shown as
+# the reference itself.
+# shellcheck disable=SC2016
+COMPARE_JQ='
+def clean: tostring | gsub("[\t\r\n]+"; " ");
+def kv: to_entries | map("\(.key)=\(.value)");
+def strategy:
+  (.spec.strategy // .spec.updateStrategy // {}) as $s
+  | if $s.type then
+      $s.type + (($s.rollingUpdate // {}) | kv | if length > 0 then " (" + join(", ") + ")" else "" end)
+    elif $s.canary then "canary (\($s.canary.steps // [] | length) steps)"
+    elif $s.blueGreen then "blueGreen"
+    else "-" end;
+def envval:
+  if .valueFrom.secretKeyRef then "<from secret \(.valueFrom.secretKeyRef.name)/\(.valueFrom.secretKeyRef.key)>"
+  elif .valueFrom.configMapKeyRef then "<from configmap \(.valueFrom.configMapKeyRef.name)/\(.valueFrom.configMapKeyRef.key)>"
+  elif .valueFrom.fieldRef then "<fieldRef \(.valueFrom.fieldRef.fieldPath)>"
+  elif .valueFrom.resourceFieldRef then "<resourceFieldRef \(.valueFrom.resourceFieldRef.resource)>"
+  elif .valueFrom then "<from \(.valueFrom | keys | join(","))>"
+  elif (.value // "") == "" then "\"\""
+  else .value end;
+def envfrom:
+  (if .configMapRef then "configmap/\(.configMapRef.name)"
+   elif .secretRef then "secret/\(.secretRef.name)"
+   else "?" end) + (if (.prefix // "") != "" then " (prefix \(.prefix))" else "" end);
+# Rows are [sort key, field, value]. The key keeps both sides in one order.
+def crows($label; $o):
+  . as $c | "\($label)[\($c.name)]" as $p
+  | [[$o, $c.name, 0], "\($p).image", ($c.image // "-")],
+    [[$o, $c.name, 1], "\($p).requests.cpu", ($c.resources.requests.cpu // "-")],
+    [[$o, $c.name, 2], "\($p).requests.memory", ($c.resources.requests.memory // "-")],
+    [[$o, $c.name, 3], "\($p).limits.cpu", ($c.resources.limits.cpu // "-")],
+    [[$o, $c.name, 4], "\($p).limits.memory", ($c.resources.limits.memory // "-")],
+    (($c.env // [])[] | [[$o, $c.name, 5, .name], "\($p).env.\(.name)", envval]),
+    (if ($c.envFrom // []) | length > 0
+     then [[$o, $c.name, 6], "\($p).envFrom", ($c.envFrom | map(envfrom) | join(", "))]
+     else empty end);
+def rows:
+  (.spec.template.spec // {}) as $p
+  # DaemonSets have no replicas.
+  | (if .spec.replicas != null then [[0], "replicas", .spec.replicas] else empty end),
+    [[1], "strategy", strategy],
+    [[2], "label app.kubernetes.io/version", (.metadata.labels["app.kubernetes.io/version"] // "-")],
+    [[3], "serviceAccount", ($p.serviceAccountName // "default")],
+    [[4], "nodeSelector", (($p.nodeSelector // {}) | kv | if length > 0 then join(", ") else "-" end)],
+    [[5], "tolerations", ($p.tolerations // [] | length)],
+    # A Rollout may reference a Deployment instead of carrying a pod template.
+    (if .spec.workloadRef then [[6], "workloadRef", "\(.spec.workloadRef.kind)/\(.spec.workloadRef.name)"] else empty end),
+    (($p.containers // [])[] | crows("container"; 10)),
+    (($p.initContainers // [])[] | crows("init"; 11));
+reduce (
+    ($l[0] | rows | {f: .[1], k: .[0], l: (.[2] | clean)}),
+    ($r[0] | rows | {f: .[1], k: .[0], r: (.[2] | clean)})
+  ) as $x ({}; .[$x.f] += $x)
+| [.[]] | sort_by(.k) | .[]
+| [ (.f | clean), (.l // "-"), (.r // "-"),
+    (if has("l") | not then "right-only"
+     elif has("r") | not then "left-only"
+     elif .l == .r then "same"
+     else "differs" end) ]
+| join("\t")
+'
+
+# compare_rows LEFT_JSON RIGHT_JSON -> TSV rows FIELD LEFT RIGHT STATUS.
+compare_rows() {
+    jq -r --slurpfile l "$1" --slurpfile r "$2" -n "$COMPARE_JQ"
+}
+
+# stdin: TSV rows -> aligned, coloured rows. Identical rows are dimmed; the
+# marker column says the same thing without relying on colour.
+compare_format() {
+    awk -F'\t' -v fw="$1" -v vw="$2" -v y="$Y" -v c="$CY" -v d="$D" -v nc="$NC" '
+    function cut(s, w) { return length(s) > w ? substr(s, 1, w - 2) ".." : s }
+    {
+        if ($4 == "same") { m = "=="; col = d }
+        else if ($4 == "differs") { m = "!="; col = y }
+        else if ($4 == "left-only") { m = "<-"; col = c }
+        else { m = "->"; col = c }
+        printf "%s  %s  %-" fw "s  %-" vw "s  %s%s\n", col, m, cut($1, fw), cut($2, vw), cut($3, vw), nc
+    }'
+}
+
+compare_title() {
+    if [[ "$1" == "diff" ]]; then
+        printf ' COMPARE %s — DIFFERENCES ONLY ' "$2"
+    else
+        printf ' COMPARE %s — ALL FIELDS ' "$2"
+    fi
+}
+
+# --- fzf callbacks -----------------------------------------------------------
+# The screen keeps its state in a private directory: mode (diff|all), the rows
+# of each mode as TSV (preview) and formatted (list).
+if [[ "${1:-}" == "--toggle" ]]; then
+    DIR="${2:-}"
+    [[ -d "$DIR" ]] || exit 0
+    MODE=$(cat "$DIR/mode" 2>/dev/null)
+    if [[ "$MODE" == "diff" ]]; then MODE="all"; else MODE="diff"; fi
+    printf '%s\n' "$MODE" > "$DIR/mode"
+    printf 'reload(cat %s/%s.txt)+change-header-label(%s)+first' \
+        "$DIR" "$MODE" "$(compare_title "$MODE" "$(cat "$DIR/target" 2>/dev/null)")"
+    exit 0
+fi
+
+if [[ "${1:-}" == "--preview" ]]; then
+    DIR="${2:-}"; IDX="${3:-0}"
+    [[ -d "$DIR" && "$IDX" =~ ^[0-9]+$ ]] || exit 0
+    MODE=$(cat "$DIR/mode" 2>/dev/null)
+    sed -n "$((IDX + 1))p" "$DIR/${MODE:-all}.tsv" | awk -F'\t' -v b="$B" -v d="$D" -v nc="$NC" \
+        -v lc="$(cat "$DIR/left.ctx")" -v rc="$(cat "$DIR/right.ctx")" '{
+        printf "%s%s%s  %s%s%s\n\n", b, $1, nc, d, $4, nc
+        printf "%sleft   %s%s\n   %s\n\n", d, lc, nc, $2
+        printf "%sright  %s%s\n   %s\n", d, rc, nc, $3
+    }'
+    printf '\n%s%s %s%s\n%s%s %s%s\n' "$D" "$ICON_ARROW" "$(cat "$DIR/left.cmd")" "$NC" \
+        "$D" "$ICON_ARROW" "$(cat "$DIR/right.cmd")" "$NC"
+    exit 0
+fi
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+# --- arguments ---------------------------------------------------------------
+PLAIN=0; NS=""; WITH=""; WITH_NS=""; POS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) compare_usage; exit 0 ;;
+        --plain) PLAIN=1; shift ;;
+        -n|--namespace) NS="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        --namespace=*) NS="${1#*=}"; shift ;;
+        --with) WITH="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        --with=*) WITH="${1#*=}"; shift ;;
+        --with-namespace) WITH_NS="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        --with-namespace=*) WITH_NS="${1#*=}"; shift ;;
+        -*) echo "kli-compare: unknown option '$1' (see kli-compare --help)" >&2; exit 2 ;;
+        *) POS+=("$1"); shift ;;
+    esac
+done
+
+# "kind/name" or "kind name".
+TARGET="${POS[0]:-}"
+[[ ${#POS[@]} -ge 2 && "$TARGET" != */* ]] && TARGET="$TARGET/${POS[1]}"
+if [[ "$TARGET" != */* || -z "${TARGET%%/*}" || -z "${TARGET#*/}" ]]; then
+    echo "kli-compare: expected <kind>/<name> (see kli-compare --help)" >&2
+    exit 2
+fi
+NAME="${TARGET#*/}"
+if ! KIND=$(compare_kind "${TARGET%%/*}"); then
+    echo "kli-compare: unsupported kind '${TARGET%%/*}' (deployments, statefulsets, daemonsets, rollouts)" >&2
+    exit 2
+fi
+
+INTERACTIVE=1
+[[ $PLAIN -eq 1 || ! -t 1 ]] && INTERACTIVE=0
+
+# One clear line, and a pause when a menu is about to redraw over it.
+compare_die() {
+    echo "kli-compare: $2" >&2
+    [[ $INTERACTIVE -eq 1 && -t 0 ]] && kli_pause
+    exit "$1"
+}
+
+if [[ -z "$WITH" && $INTERACTIVE -eq 0 ]]; then
+    echo "kli-compare: --with CONTEXT is required (see: kubectl config get-contexts)" >&2
+    exit 2
+fi
+if ! has_jq; then
+    compare_die 1 "jq is required to compare workloads (install jq)"
+fi
+
+LCTX=$(kli_context)
+CONTEXTS=$(kubectl config get-contexts -o name 2>/dev/null)
+
+if [[ -z "$WITH" ]]; then
+    OTHERS=$(printf '%s\n' "$CONTEXTS" | grep -v -x -F -e "$LCTX" -e "")
+    [[ -z "$OTHERS" ]] && compare_die 1 "no other context in the kubeconfig to compare with"
+    # shellcheck disable=SC2086
+    WITH=$(printf '%s\n' "$OTHERS" | fzf \
+        "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+        --header-label=" COMPARE ${KIND%%.*}/$NAME " \
+        --input-label=" Search " \
+        --header="Compare with which context? (left: $LCTX)" \
+        --border-label=" esc: return • enter: compare (read-only, the current context is not changed) ")
+    [[ -z "$WITH" ]] && exit 0
+fi
+
+if ! printf '%s\n' "$CONTEXTS" | grep -q -x -F -e "$WITH"; then
+    compare_die 1 "right side: unknown context '$WITH' (see: kubectl config get-contexts)"
+fi
+
+if [[ -z "$NS" ]]; then
+    NS=$(kubectl config view --minify -o jsonpath='{..namespace}' 2>/dev/null)
+    NS="${NS:-default}"
+fi
+WITH_NS="${WITH_NS:-$NS}"
+if [[ "$WITH" == "$LCTX" && "$WITH_NS" == "$NS" ]]; then
+    compare_die 2 "both sides are $LCTX $NS/$KIND/$NAME: pass another --with or --with-namespace"
+fi
+
+# --- read both sides ---------------------------------------------------------
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/kli-compare.XXXXXX") || exit 1
+trap 'rm -rf "$WORK"' EXIT
+trap 'exit 130' INT TERM HUP
+
+LEFT_CMD=(kubectl get "$KIND" "$NAME" -n "$NS" -o json "--request-timeout=${COMPARE_TIMEOUT}s")
+RIGHT_CMD=(kubectl --context "$WITH" get "$KIND" "$NAME" -n "$WITH_NS" -o json "--request-timeout=${COMPARE_TIMEOUT}s")
+
+[[ $INTERACTIVE -eq 1 ]] && kli_loading "Reading $KIND/$NAME on $LCTX and $WITH"
+# Both clusters are asked at once: the slower one sets the wait.
+"${LEFT_CMD[@]}" > "$WORK/left.json" 2> "$WORK/left.err" &
+LPID=$!
+"${RIGHT_CMD[@]}" > "$WORK/right.json" 2> "$WORK/right.err" &
+RPID=$!
+wait "$LPID"; LRC=$?
+wait "$RPID"; RRC=$?
+kli_audit "$LRC" "${LEFT_CMD[*]}" 2>/dev/null
+kli_audit "$RRC" "${RIGHT_CMD[*]}" 2>/dev/null
+
+if [[ $LRC -ne 0 || ! -s "$WORK/left.json" ]]; then
+    compare_die 1 "left side ($LCTX): $(compare_why "$(cat "$WORK/left.err")" "$KIND" "$NAME" "$NS")"
+fi
+if [[ $RRC -ne 0 || ! -s "$WORK/right.json" ]]; then
+    compare_die 1 "right side ($WITH): $(compare_why "$(cat "$WORK/right.err")" "$KIND" "$NAME" "$WITH_NS")"
+fi
+
+if ! compare_rows "$WORK/left.json" "$WORK/right.json" > "$WORK/all.tsv" 2>/dev/null; then
+    compare_die 1 "could not parse the objects returned by kubectl"
+fi
+awk -F'\t' '$4 != "same"' "$WORK/all.tsv" > "$WORK/diff.tsv"
+NDIFF=$(grep -c . "$WORK/diff.tsv")
+
+if [[ $INTERACTIVE -eq 0 ]]; then
+    printf '# left: %s %s/%s/%s\n' "$LCTX" "$NS" "$KIND" "$NAME"
+    printf '# right: %s %s/%s/%s\n' "$WITH" "$WITH_NS" "$KIND" "$NAME"
+    printf 'FIELD\tLEFT\tRIGHT\tSTATUS\n'
+    cat "$WORK/all.tsv"
+    printf '# %s difference(s)\n' "$NDIFF"
+    exit 0
+fi
+
+# --- interactive -------------------------------------------------------------
+FW=$(awk -F'\t' 'length($1) > w { w = length($1) } END { print (w < 12 ? 12 : (w > 44 ? 44 : w)) }' "$WORK/all.tsv")
+# Frame, padding, pointer and the marker column take 24 cells.
+VW=$(( ($(kli_cols) - FW - 24) / 2 ))
+(( VW < 16 )) && VW=16
+compare_format "$FW" "$VW" < "$WORK/all.tsv" > "$WORK/all.txt"
+compare_format "$FW" "$VW" < "$WORK/diff.tsv" > "$WORK/diff.txt"
+MODE="diff"; [[ "$NDIFF" -eq 0 ]] && MODE="all"
+printf '%s\n' "$MODE" > "$WORK/mode"
+printf '%s\n' "${KIND%%.*}/$NAME" > "$WORK/target"
+printf '%s\n' "$LCTX" > "$WORK/left.ctx"
+printf '%s\n' "$WITH" > "$WORK/right.ctx"
+printf '%s\n' "${LEFT_CMD[*]}" > "$WORK/left.cmd"
+printf '%s\n' "${RIGHT_CMD[*]}" > "$WORK/right.cmd"
+
+LTAG=""; RTAG=""
+kli_is_prod "$LCTX" && LTAG=" ${ICON_WARN} PROD"
+kli_is_prod "$WITH" && RTAG=" ${ICON_WARN} PROD"
+if [[ "$NDIFF" -eq 0 ]]; then SUMMARY="identical on the compared fields"; else SUMMARY="$NDIFF difference(s)"; fi
+# The full context names sit on their own lines: a column header would cut them.
+HEADER=$(
+    printf '  left   %s%s  %s/%s/%s\n' "$LCTX" "$LTAG" "$NS" "$KIND" "$NAME"
+    printf '  right  %s%s  %s/%s/%s\n' "$WITH" "$RTAG" "$WITH_NS" "$KIND" "$NAME"
+    printf '  %s · != differs · <- left only · -> right only · == same\n' "$SUMMARY"
+    printf "      %-${FW}s  %-${VW}s  %-${VW}s" FIELD LEFT RIGHT
+)
+
+# shellcheck disable=SC2086
+fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+    --no-sort \
+    --header-label="$(compare_title "$MODE" "${KIND%%.*}/$NAME")" \
+    --input-label=" Search " \
+    --header="$HEADER" \
+    --border-label=" esc: return • ctrl+a: differences only / all fields • read-only " \
+    --preview-window=down:10:border-top:wrap \
+    --preview "bash $SCRIPT_DIR/kli-compare --preview $WORK {n}" \
+    --bind "ctrl-a:transform(bash $SCRIPT_DIR/kli-compare --toggle $WORK)" \
+    --bind "enter:ignore" < "$WORK/$MODE.txt" > /dev/null
+exit 0

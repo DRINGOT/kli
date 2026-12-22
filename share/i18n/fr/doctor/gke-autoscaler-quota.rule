@@ -1,0 +1,5 @@
+title=Autoscaler GKE : scale-up échoué, quota Compute Engine dépassé
+summary=L'autoscaler du cluster a voulu ajouter un nœud pour ce pod mais le projet a atteint un quota Compute Engine.
+cause=Le quota régional de CPU, d'adresses IP utilisées ou de disques persistants est épuisé
+cause=Le quota de la famille de machines (GPU, C3, N2D...) est trop bas
+cause=Un autre cluster ou une autre équipe du même projet consomme le quota

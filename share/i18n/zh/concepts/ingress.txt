@@ -1,0 +1,8 @@
+Ingress (ing) · networking.k8s.io/v1
+
+从集群外部到 Service 的 HTTP(S) 路由规则：主机、路径和 TLS。
+它本身不起作用：集群中必须运行一个 Ingress 控制器，
+并监视属于其类的 Ingress 对象。
+
+关注：CLASS、HOSTS、ADDRESS（为空 = 没有控制器接管它）。
+Docs: https://kubernetes.io/docs/concepts/services-networking/ingress/

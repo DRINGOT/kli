@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# kli-debug - Ephemeral debug container on a pod, or debug pod on a node
+
+[[ -n "${KLI_SOURCE_ONLY:-}" && -n "${SCRIPT_DIR:-}" ]] || SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+
+DEBUG_WAIT_SECONDS=90
+
+# Image references end up on a command line: accept the registry/repo:tag@digest
+# alphabet only.
+debug_valid_image() {
+    [[ -n "$1" && "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._:/@-]*$ ]]
+}
+
+# Predictable name so the session can be found again (logs, attach).
+debug_container_name() {
+    printf 'kli-debug-%05d' "$(( (RANDOM * 32768 + RANDOM) % 100000 ))"
+}
+
+# Container rows (kli-logs --containers, header stripped) on stdin.
+# Prints the --target to use: the requested container, else the only regular
+# one. Empty when it is not running: process-namespace sharing needs a live
+# target, and kubectl would hang waiting for it.
+debug_pick_target() {
+    awk -F'\t' -v want="${1:-}" '
+        $1 ~ /^(init|ephemeral):/ { next }
+        { n++; name[n] = $1; state[$1] = $2 }
+        END {
+            t = want
+            if (t == "" && n == 1) t = name[1]
+            if (t != "" && state[t] == "running") print t
+        }'
+}
+
+# "Creating debugging pod node-debugger-x-abcde with container debugger on node x."
+debug_node_pod_name() {
+    sed -nE 's/.*[Cc]reating debugging pod ([a-z0-9.-]+) .*/\1/p' | head -n 1
+}
+
+[[ -n "${KLI_SOURCE_ONLY:-}" ]] && return 0 2>/dev/null
+
+NAMESPACE=""; POD=""; NODE=""; TARGET=""; IMAGE=""; EMBEDDED=0; COMMAND=""; HAS_COMMAND=0; QUERY=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -n|--namespace) NAMESPACE="${2:-}"; shift 2 ;;
+        --pod)          POD="${2:-}"; shift 2 ;;
+        --node)         NODE="${2:-}"; shift 2 ;;
+        --target)       TARGET="${2:-}"; shift 2 ;;
+        --image)        IMAGE="${2:-}"; shift 2 ;;
+        --command)      COMMAND="${2:-}"; HAS_COMMAND=1; shift 2 ;;
+        --embedded)     EMBEDDED=1; shift ;;
+        -*) shift ;;
+        *)  QUERY="$1"; shift ;;
+    esac
+done
+
+# Both forms create something in the cluster.
+kli_guard_mutation debug || exit 3
+
+if [[ -z "$NAMESPACE" ]]; then
+    NAMESPACE=$(kubectl config view --minify -o 'jsonpath={..namespace}' 2>/dev/null)
+    NAMESPACE="${NAMESPACE:-default}"
+fi
+IMAGE="${IMAGE:-${KLI_CFG_debug_image:-busybox}}"
+if ! debug_valid_image "$IMAGE"; then
+    echo "kli-debug: invalid image '$IMAGE' (check --image or debug_image in $KLI_CONFIG_DIR/config)" >&2
+    exit 2
+fi
+TARGET="${TARGET#init:}"; TARGET="${TARGET#ephemeral:}"
+
+INTERACTIVE=0; [[ -t 0 && -t 1 ]] && INTERACTIVE=1
+
+finish() {
+    local rc="${1:-0}"
+    if [[ "$EMBEDDED" == "1" || "$INTERACTIVE" == "0" ]]; then
+        exit "$rc"
+    fi
+    kli_pause
+    exec "$SCRIPT_DIR/kli"
+}
+
+trap 'exit 130' INT TERM
+
+# --- SELECT TARGET ---
+if [[ -z "$POD" && -z "$NODE" ]]; then
+    if [[ "$INTERACTIVE" == "0" ]]; then
+        echo "kli-debug: --pod or --node is required when not running in a terminal" >&2; exit 2
+    fi
+    kli_check_fzf || exit 1
+    LIST=$(
+        kubectl get pods -n "$NAMESPACE" --no-headers 2>/dev/null | \
+            awk '$3 != "Completed" && $3 != "Succeeded" { printf "%-5s %-55s %-26s %s\n", "pod", $1, $3, $2 }'
+        kubectl get nodes --no-headers 2>/dev/null | awk '{ printf "%-5s %-55s %-26s %s\n", "node", $1, $2, $3 }'
+    )
+    if [[ -z "$LIST" ]]; then
+        echo -e "\n  ${Y}${ICON_WARN}${NC} No pods in ${B}$NAMESPACE${NC} and no readable nodes."
+        exit 0
+    fi
+    SEL=$(printf '%s\n' "$LIST" | smart_color | fzf \
+        "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+        --header-label=" DEBUG · $NAMESPACE · image: $IMAGE " --input-label=" Pod or node " \
+        --header "$(printf '%-5s %-55s %s' KIND NAME STATUS)" \
+        --query "$QUERY" \
+        --preview-window=down:8:border-top \
+        --preview "bash $SCRIPT_DIR/kli-engine preview {1} {2} $NAMESPACE")
+    [[ -z "$SEL" ]] && exit 0
+    # shellcheck disable=SC2086
+    set -- $SEL
+    if [[ "$1" == "node" ]]; then NODE="$2"; else POD="$2"; fi
+fi
+
+[[ "$INTERACTIVE" == "1" ]] && { kli_clear; draw_status_bar "debug · ${POD:-node/$NODE}"; echo; }
+
+# wait_for_jsonpath SECONDS JSONPATH kubectl-get-args...: polls until non-empty.
+wait_for_jsonpath() {
+    local left="$1" path="$2" out
+    shift 2
+    while (( left > 0 )); do
+        out=$(kubectl get "$@" -o "jsonpath=$path" 2>/dev/null)
+        [[ -n "$out" ]] && { printf '%s' "$out"; return 0; }
+        sleep 1
+        left=$((left - 1))
+    done
+    return 1
+}
+
+# --- NODE ---
+if [[ -n "$NODE" ]]; then
+    echo -e "${BL}${ICON_INFO}${NC} Starts a pod on ${B}$NODE${NC} in the host namespaces (network, PID, IPC); the node filesystem is at ${B}/host${NC}."
+    echo -e "  ${D}The pod is created in namespace $NAMESPACE and is not removed by kubectl when the session ends.${NC}\n"
+    if kli_is_prod; then
+        kli_confirm "nodes/$NODE" "Start a debug pod on node $NODE?" || finish 1
+        echo
+    fi
+    BASE=(kubectl debug "node/$NODE" -n "$NAMESPACE" "--image=$IMAGE" --profile=general)
+    OUT_FILE=$(mktemp) || exit 1
+    trap 'rm -f "$OUT_FILE"' EXIT
+    if [[ "$HAS_COMMAND" == "1" ]]; then
+        # No attach: a short command can finish before kubectl attaches and
+        # its output would be lost. Run detached, wait, then read the logs.
+        kli_run "${BASE[@]}" -- sh -c "$COMMAND" > "$OUT_FILE" 2>&1
+        RC=$?
+        DPOD=$(debug_node_pod_name < "$OUT_FILE")
+        if [[ $RC -ne 0 || -z "$DPOD" ]]; then
+            grep -v '^$' "$OUT_FILE" >&2
+            [[ $RC -eq 0 ]] && RC=1
+            finish "$RC"
+        fi
+        grep -E 'Executing:' "$OUT_FILE"
+        PHASE=$(wait_for_jsonpath "$DEBUG_WAIT_SECONDS" '{.status.containerStatuses[0].state.terminated.exitCode}' pod "$DPOD" -n "$NAMESPACE") || {
+            echo "kli-debug: debug pod $DPOD did not finish within ${DEBUG_WAIT_SECONDS}s (kubectl logs $DPOD -n $NAMESPACE)" >&2
+            finish 1
+        }
+        kubectl logs "$DPOD" -n "$NAMESPACE" 2>/dev/null
+        kubectl delete pod "$DPOD" -n "$NAMESPACE" --wait=false >/dev/null 2>&1 && \
+            echo -e "${D}Debug pod $DPOD removed.${NC}" >&2
+        finish "$PHASE"
+    fi
+    TTY_FLAG=(-i); [[ -t 0 ]] && TTY_FLAG=(-it)
+    trap ':' INT
+    # tee keeps the session on screen while capturing the pod name kubectl prints.
+    kli_run "${BASE[@]}" "${TTY_FLAG[@]}" 2> >(tee "$OUT_FILE" >&2)
+    RC=$?
+    trap 'exit 130' INT
+    DPOD=$(debug_node_pod_name < "$OUT_FILE")
+    if [[ -n "$DPOD" ]] && kubectl get pod "$DPOD" -n "$NAMESPACE" >/dev/null 2>&1; then
+        echo -e "\n${Y}${ICON_WARN}${NC} Debug pod ${B}$DPOD${NC} still exists in ${B}$NAMESPACE${NC}."
+        if [[ "$INTERACTIVE" == "1" ]] && kli_confirm "pods/$DPOD" "Delete it?"; then
+            echo
+            kli_run kubectl delete pod "$DPOD" -n "$NAMESPACE" --wait=false
+        else
+            echo -e "  ${D}Remove it with: kubectl delete pod $DPOD -n $NAMESPACE${NC}"
+        fi
+    fi
+    finish "$RC"
+fi
+
+# --- POD ---
+C_ROWS=$(bash "$SCRIPT_DIR/kli-logs" --containers "$POD" -n "$NAMESPACE" 2>/dev/null | tail -n +2)
+if [[ -z "$C_ROWS" ]]; then
+    echo -e "${R}${ICON_ERR}${NC} Pod ${B}$POD${NC} not found in ${B}$NAMESPACE${NC} (or not readable)." >&2
+    finish 1
+fi
+REGULAR=$(printf '%s\n' "$C_ROWS" | awk -F'\t' '$1 !~ /^(init|ephemeral):/' | grep -c .)
+if [[ -z "$TARGET" && "$REGULAR" -gt 1 && "$INTERACTIVE" == "1" ]]; then
+    kli_check_fzf || exit 1
+    T_SEL=$(printf '%s\n' "$C_ROWS" | awk -F'\t' '$1 !~ /^(init|ephemeral):/ { printf "%-36s %-34s restarts: %s\n", $1, $2, $3 }' | smart_color | fzf \
+        "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+        --header-label=" POD: $POD " --input-label=" Target container " \
+        --header "$(printf '%-36s %s' CONTAINER STATE)" \
+        --border-label=" esc: return • the debug container shares this container's processes ")
+    [[ -z "$T_SEL" ]] && exit 0
+    TARGET=$(printf '%s' "$T_SEL" | awk '{print $1}')
+fi
+if [[ -n "$TARGET" ]] && ! printf '%s\n' "$C_ROWS" | awk -F'\t' -v t="$TARGET" '$1 == t { f = 1 } END { exit !f }'; then
+    echo -e "${R}${ICON_ERR}${NC} Pod ${B}$POD${NC} has no container named ${B}$TARGET${NC}." >&2
+    finish 2
+fi
+WANTED="$TARGET"
+TARGET=$(printf '%s\n' "$C_ROWS" | debug_pick_target "$WANTED")
+NAME=$(debug_container_name)
+
+echo -e "${BL}${ICON_INFO}${NC} Adds an ephemeral container (${B}$IMAGE${NC}) to ${B}$POD${NC}: the pod is not restarted."
+if [[ -n "$TARGET" ]]; then
+    echo -e "  ${D}--target=$TARGET shares its process namespace: ps shows its processes, /proc/1/root is its filesystem.${NC}"
+elif [[ -n "$WANTED" ]]; then
+    echo -e "  ${Y}${ICON_WARN}${NC} Container $WANTED is not running: starting without --target (network and volumes only, no process view)."
+fi
+echo -e "  ${D}Ephemeral containers cannot be removed: $NAME stays in the pod spec until the pod is deleted.${NC}\n"
+
+if kli_is_prod; then
+    kli_confirm "pods/$POD" "Add a debug container to $POD?" || finish 1
+    echo
+fi
+
+BASE=(kubectl debug "$POD" -n "$NAMESPACE" "--image=$IMAGE" -c "$NAME" --profile=general)
+[[ -n "$TARGET" ]] && BASE+=("--target=$TARGET")
+
+if [[ "$HAS_COMMAND" == "1" ]]; then
+    # Detached, then logs: see the node branch for why not --attach.
+    kli_run "${BASE[@]}" -q -- sh -c "$COMMAND"
+    RC=$?
+    [[ $RC -ne 0 ]] && finish "$RC"
+    CODE=$(wait_for_jsonpath "$DEBUG_WAIT_SECONDS" \
+        "{.status.ephemeralContainerStatuses[?(@.name==\"$NAME\")].state.terminated.exitCode}" pod "$POD" -n "$NAMESPACE") || {
+        echo "kli-debug: $NAME did not finish within ${DEBUG_WAIT_SECONDS}s (kubectl logs $POD -n $NAMESPACE -c $NAME)" >&2
+        finish 1
+    }
+    kubectl logs "$POD" -n "$NAMESPACE" -c "$NAME" 2>/dev/null
+    finish "$CODE"
+fi
+
+TTY_FLAG=(-i); [[ -t 0 ]] && TTY_FLAG=(-it)
+trap ':' INT
+kli_run "${BASE[@]}" "${TTY_FLAG[@]}"
+RC=$?
+finish "$RC"

@@ -36,3 +36,5 @@ Temporary Items
 # Test outputs
 test-output/
 *.log
+tests/.kubeconfig
+tests/.kubeconfig-lab

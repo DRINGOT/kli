@@ -1,10 +1,4 @@
-# KLI - Kubernetes CLI Interface
-
-![Version](https://img.shields.io/badge/version-0.2.0-blue.svg)
-![License](https://img.shields.io/badge/license-GPLv3-green.svg)
-![Shell](https://img.shields.io/badge/shell-bash-orange.svg)
-
-**KLI** is an interactive terminal interface for Kubernetes built on `fzf`. Navigate your cluster, inspect resources, stream logs, exec into containers and monitor live metrics — all from a keyboard-driven UI.
+# kli
 
 ```
   _  ___      _____
@@ -14,202 +8,252 @@
  |_|\_\_____||_____|
 ```
 
-## Prerequisites
+**The Kubernetes terminal UI that teaches you kubectl, and operates GKE without breaking prod.**
 
-### Required
-- `kubectl` — Kubernetes CLI
-- `fzf` — Fuzzy finder (**>= 0.36** required for live refresh)
-- `curl` — Used for live data refresh (built-in on macOS)
+[![CI](https://github.com/DRINGOT/kli/actions/workflows/ci.yml/badge.svg)](https://github.com/DRINGOT/kli/actions/workflows/ci.yml)
+![License: GPL v3](https://img.shields.io/badge/license-GPLv3-green.svg)
+![bash 3.2+](https://img.shields.io/badge/bash-3.2%2B-orange.svg)
 
-### Optional
-- `jq` — Node resource requests / limits breakdown
-- **Metrics Server** — Required for `kli top` and `kli nodes`
+kli is a keyboard-driven interface for Kubernetes, built on `fzf` and plain bash. Find an object,
+act on it, see the exact `kubectl` command it ran, and get a diagnosis when something breaks.
 
-## Installation
+![kli demo: the home menu, Cluster Health, Doctor and its suggested command, then a switch to a prod context where a delete is refused](docs/kli-demo.gif)
 
-### Homebrew (Recommended)
+- **Safe in prod.** Red frame on prod contexts, typed confirmation, read-only mode, a diff before
+  changes, ArgoCD awareness and an audit log.
+- **Teaches as it works.** Every action prints the real command. Learn mode explains each flag;
+  quizzes and break/fix labs run on your own cluster or on a local kind cluster.
+- **GKE aware.** Works on any cluster. On GKE it adds node pools, Workload Identity checks,
+  Gateway/NEG health, Cloud Logging and cost estimates from the public price list.
+
+## Install
 
 ```bash
-brew tap DRINGOT/tap
+# Homebrew
 brew install DRINGOT/tap/kli
+
+# kubectl plugin (krew)
+kubectl krew install --manifest-url https://raw.githubusercontent.com/DRINGOT/kli/main/packaging/krew/kli.yaml
+
+# From source
+git clone https://github.com/DRINGOT/kli.git && cd kli
+./install.sh                    # /usr/local/libexec/kli, linked as /usr/local/bin/kli
+./install.sh --prefix ~/.local  # without sudo
 ```
 
-### Quick Install
+Shell completion (bash or zsh), after Homebrew or `install.sh`:
 
 ```bash
-git clone https://github.com/DRINGOT/kli.git
-cd kli
-./install.sh
+echo 'source "$(dirname "$(command -v kli)")/kli-completion"' >> ~/.zshrc   # or ~/.bashrc
 ```
 
-### Shell Completion
+| Requires | Optional |
+|---|---|
+| `bash` ≥ 3.2 (macOS stock bash works), `kubectl`, `fzf` ≥ 0.59, `curl` | `jq` (richer output, needed by a few screens), `openssl` (certificates), `gcloud` (GKE), `kind` + `docker` (labs), Metrics Server (usage and waste) |
+
+kli checks the `fzf` version at startup and says how to upgrade.
+
+## Quick start
 
 ```bash
-echo 'source /usr/local/bin/kli-completion' >> ~/.zshrc
-# or for bash:
-echo 'source /usr/local/bin/kli-completion' >> ~/.bashrc
+kli                 # home menu
+kli search api      # find anything named *api*, in every namespace, then act on it
+kli health          # everything broken, on one screen
+kli doctor          # why is this workload failing?
+kli --readonly      # look, don't touch
+kli --learn         # explain each command before running it
+kli --help          # every command, option and key on one page (also Help in the menu)
 ```
 
-### Manual Installation
+Press `?` on any screen for its keys. `esc` goes back, `ctrl+c` quits.
+
+## What it does
+
+### Find and act
+
+| Command | |
+|---|---|
+| `kli search [query]` | One list of pods, workloads (Argo Rollouts included), services, ingresses, HTTPRoutes, jobs, HPAs, PVCs and ConfigMaps across namespaces. Favorites (`ctrl+f`) and recently opened objects come first; `tab` selects several rows for one action on all of them. Direct keys: `ctrl+l` logs, `ctrl+d` describe, `ctrl+x` doctor, `ctrl+y` YAML, `ctrl+s` shell |
+| `kli app <kind>/<name>` | Everything behind one workload: pods, Services, Ingresses, HTTPRoutes, HPA, PDB, ConfigMaps, Secrets, PVCs, ServiceAccount. Missing references are flagged |
+| `kli` | Explorer: namespace → action → resource → object |
+| `kli find`, `kli ctx`, `kli ns` | Search one resource type, switch context, switch namespace |
+| `kli kubeconfig` | Contexts file by file (the files of `KUBECONFIG`), unused clusters and users. Rename, set the default namespace, delete (with what only it used), merge a file, raw edit with a masked diff and validation, restore. Every change is backed up to `~/.local/state/kli/kubeconfig-backups` first; credentials are never shown or logged. Before a merge, users that run a local program (exec plugin, auth-provider) are listed with their command |
+| `kli restart`, `kli cp`, `kli apply` | Rolling restart of a workload, copy files to or from a pod, apply a manifest (diff first) |
+| `kli lang` | Interface language (also in the menu: Session › Language) |
+
+After an action you come back to the same object, so describe, logs and doctor chain without re-selecting.
+
+### Diagnose
+
+| Command | |
+|---|---|
+| `kli health` | Pods not running (with the real reason), restarts, failed jobs, pending PVCs, unhealthy nodes, recent warnings |
+| `kli doctor [kind/name]` | Collects status, events and previous logs, ranks likely causes, proposes the next commands. Rules are plain files: add yours in `~/.config/kli/doctor/rules/` |
+| `kli changes <kind>/<name>` | What changed, newest first: rollout revisions and what each one changed, ConfigMap and Secret updates, scaling, events |
+| `kli compare <kind>/<name> --with <context>` | The same workload in another context, side by side: images, replicas, resources, environment. Read-only on both sides |
+| `kli logs`, `kli exec`, `kli debug`, `kli pf` | Logs of a whole workload, shells, ephemeral debug containers, port-forwards |
+| `kli events`, `kli top`, `kli nodes`, `kli restarts` | Live warnings, pod usage, node usage with safe cordon/drain, restart ranking |
+
+### Platform
+
+| Command | |
+|---|---|
+| `kli jobs`, `kli hpa`, `kli storage`, `kli certs` | Jobs and CronJobs, autoscalers, PVCs, TLS certificates by days left |
+| `kli secret <name>` | Keys of a Secret with values masked; reveal or copy one value on demand. Every reveal is audited, never its value |
+| `kli argo`, `kli rollouts`, `kli crd` | ArgoCD applications, Argo Rollouts, a generic CRD browser |
+
+### Cost
+
+| Command | |
+|---|---|
+| `kli cost` | Monthly estimate per workload, per namespace (`--by namespace`) or per pod label (`--by label:team`). `-l key=value` narrows it down; `--trend` compares with the snapshot kli kept a week earlier |
+| `kli cost --update-prices [--currency EUR]` | Downloads list prices for your region from the public Cloud Billing catalog (needs `gcloud` and `jq`) |
+| `kli waste`, `kli rightsize`, `kli idle` | Requests vs usage, suggested requests as a patch for Git (never applied), unused resources |
+
+Amounts are estimates from list prices: no discounts, cluster fee, storage, network or GPUs.
+Unknown prices show as `n/a`, never as a guess.
+
+### GKE
+
+Enabled when the cluster is GKE and `gcloud` is authenticated. Every `gcloud` call is read-only,
+except two, which ask first: `get-credentials`, and `kli cost --update-prices --enable-api`, which
+enables the Cloud Billing API on the quota project.
+
+`kli gke clusters | pools | wi | gateway | logs | spot | upgrade | ips`: cluster discovery, node
+pools, Workload Identity chain check with the fix for each broken hop, Gateway and NEG health,
+Cloud Logging (deleted pods included), spot preemptions, upgrades and deprecated APIs, pod IP usage.
+
+### Learn
+
+| Command | |
+|---|---|
+| `kli --learn` | Breaks each command down flag by flag before running it |
+| `kli quiz` | Questions generated from your live cluster: a real object combined with a drawn option (output format, selector, field selector, sort, `--tail`, `--since`, jsonpath, custom columns, `explain`…), so sessions rarely repeat. Three levels: two right answers in a row go up, a wrong one goes down (`--level` fixes it). Equivalent forms are accepted. **Nothing is ever run**: kli only checks what you type |
+| `kli lab` | 102 break/fix scenarios (35 easy, 39 medium, 28 hard; the list goes easy first, and each label is checked against a measured score) on a dedicated local kind cluster, with hints and solutions. Hard ones mix faults: two at once, one hidden behind another, RBAC apiGroups, immutable selectors, subPath, quotas that need a LimitRange. Add more with `kli lab install <path\|git-url>` |
+| `kli gen`, `kli cheatsheet` | Manifest wizard for 24 kinds, from Deployment to RBAC and quotas (writes YAML, never applies), your most-used commands from the audit log |
+
+`kli quiz`: a question built from the live cluster. Nothing is run: kli compares what you typed, and
+shows what differs.
+
+![kli quiz: a right answer, then a wrong one with the difference in red and green, then the score](docs/kli-quiz.gif)
+
+`kli lab`: start a scenario from the menu, find the cause with Health and Doctor, fix it, check it.
+
+![kli lab: start configmap-missing, Health and Doctor find the missing ConfigMap, kubectl creates it, kli lab check says solved](docs/kli-lab.gif)
+
+### Languages
+
+The interface speaks English, French, Spanish, simplified Chinese, Japanese and Arabic. kli follows
+your locale (`LANG`, `LC_ALL`, `LC_MESSAGES`); force one with `kli lang fr` (Session › Language in the menu), `lang=fr` in the config, or `KLI_LANG=fr` for one run.
+Menus, key help, confirmations, doctor diagnoses and concept cards are translated. kubectl commands,
+resource names and statuses, `--plain` output and the audit log stay in English: they are what you
+type and what scripts read. Chinese, Japanese and Arabic were machine-assisted and await a native
+review; Arabic is experimental, because most terminals and fzf do not lay out right-to-left text.
+Translations live in `share/i18n/<lang>/`; `tests/i18n-ids.sh` lists every text to translate.
+
+## Prod safety
+
+| | |
+|---|---|
+| **Prod guard** | Contexts matching `prod_patterns` (default `*prod*`) get a red frame and a `PROD` label on every screen |
+| **Read-only** | `kli --readonly` or `readonly_contexts=`: mutating actions disappear and are refused when called directly (exit 3) |
+| **Confirmation** | On prod, destructive actions require typing the resource name (the object count for batch actions) |
+| **Diff first** | `edit`, `scale` and `rollout undo` show what will change before asking |
+| **ArgoCD** | A live change to a managed object warns that the next sync reverts it, and requires typing `override` |
+| **Audit log** | Every command kli runs is appended to `~/.local/state/kli/audit.log`, secrets masked. `kli audit` browses it |
+| **Session timeout** | Optional: after `prod_session_minutes` on prod, kli proposes switching back to `safe_context` |
+
+## Scripting
+
+Most screens have `--plain`: stable, uncoloured TSV with a header.
 
 ```bash
-sudo cp kli kli-ctx kli-ns kli-engine kli-ui \
-        kli-top kli-node kli-find kli-completion VERSION \
-        /usr/local/bin/
-sudo chmod +x /usr/local/bin/kli{,-ctx,-ns,-engine,-top,-node,-find}
+kli health --plain | awk -F'\t' '$1=="PODS"'
+kli cost --plain --by label:team
+kli compare deploy/api -n shop --with staging --plain
 ```
 
-## Usage
-
-### Interactive Mode
+One action without the UI. Guards and confirmations still apply:
 
 ```bash
-kli
+kli -n shop --resource deployments --instance api --action scale --replicas 3
+kli --readonly -n shop --resource deployments --instance api --action delete   # refused, exit 3
 ```
 
-Opens the home menu. Use `ctrl+h` at any time to display the help page.
+## Configuration
 
-### Direct Commands
+`~/.config/kli/config`, plain `key=value`, parsed and never executed. Every key is documented in
+[docs/examples/config](docs/examples/config).
+
+```ini
+prod_patterns=*prod*,*-live
+readonly_contexts=audit-*
+safe_context=staging
+currency=EUR
+cost_label=team
+clock=on
+lang=fr
+```
+
+**Custom actions**: drop `*.action` files in `~/.config/kli/actions.d/`. They appear in the action
+menu of matching resources and follow the same guards as built-in actions. `{name}`, `{ns}` and
+`{resource}` are shell-quoted when substituted: write them bare, not inside quotes.
+
+```ini
+name=images
+description=List the container images of this workload
+resource=deployments
+command=kubectl get deployment {name} -n {ns} -o jsonpath={.spec.template.spec.containers[*].image}
+mutating=false
+```
+
+| Path | |
+|---|---|
+| `~/.config/kli/` | `config`, `actions.d/`, `doctor/rules/`, `pricing/` overrides, `favorites` |
+| `~/.local/state/kli/` | `audit.log`, downloaded prices, cost history, recent objects, short-lived caches, lab cluster. Private (mode 700) |
+
+`XDG_CONFIG_HOME` and `XDG_STATE_HOME` are honored.
+
+## Repository layout
+
+```
+kli             launcher (link to libexec/kli)
+libexec/        one bash script per module; kli-ui and kli-lib are the shared libraries
+share/          read-only data: doctor rules, concept cards, labs, scenario packs, pricing tables
+completions/    bash and zsh completion
+packaging/      Homebrew formula and krew manifest
+tests/          shellcheck, bats unit tests, integration tests against kind
+docs/           annotated configuration examples, demo GIFs
+```
+
+## Development
 
 ```bash
-kli ctx              # Switch cluster context
-kli ns               # Switch active namespace
-kli top              # Live pod CPU/MEM usage (all namespaces)
-kli nodes            # Cluster node resource overview
-kli find             # Search resources across all namespaces
-kli find deployments # Search a specific resource type directly
+tests/kind/up.sh                    # kind cluster "kli-test" + metrics-server + fixtures
+export KUBECONFIG=$PWD/tests/.kubeconfig
+tests/run.sh lint                   # shellcheck, severity warning
+tests/run.sh unit                   # bats, no cluster needed
+tests/run.sh integration            # bats against kind
+tests/fixtures/apply.sh             # refresh the fixtures, e.g. the 5-day certificate on a cluster older than that
+tests/kind/down.sh
+unset KUBECONFIG                    # back to your own clusters
 ```
 
-### Options
-
-```
-kli [options] [command]
-
-OPTIONS:
-  -n, --namespace <ns>   Set initial namespace
-  --explorer             Jump directly to resource explorer
-  --pod <name>           Jump to action menu for a specific pod
-  --resource <type>      Pre-select resource type (use with --instance)
-  --instance <name>      Pre-select resource instance
-  -h, --help             Show help
-  -v, --version          Show version
-```
-
-## Features
-
-### Home Menu
-Central hub with live preview describing each module. Press `ctrl+h` for full help.
-
-```
-HOME
- ├── COMMAND EXPLORER   →  namespace → action → resource → instance
- ├── FINDER             →  resource type picker → all-namespaces search
- ├── SWITCH CONTEXT     →  browse & switch kubectl contexts
- ├── SWITCH NAMESPACE   →  change active namespace
- ├── TOP NODES          →  cluster node resource overview
- └── TOP RESOURCES      →  live pod CPU/MEM ranking
-```
-
-### Command Explorer
-Full `kubectl` workflow in a guided fzf interface:
-
-| Action | Description |
-|---|---|
-| `get` | List and filter resources |
-| `describe` | Full details, events & conditions |
-| `logs` | Stream container logs |
-| `exec` | Open a shell inside a container |
-| `port-forward` | Forward a local port to a pod / service |
-| `edit` | Edit resource YAML in your editor |
-| `top` | Live CPU & Memory metrics |
-| `delete` | Delete a resource (with confirmation) |
-| `scale` | Adjust replica count |
-| `rollout` | Manage deployment rollouts (restart, status, history, undo) |
-| `events` | Recent namespace events |
-| `explain` | API documentation |
-
-### Top Resources (`kli top`)
-Live pod CPU/MEM ranking across all namespaces. **Auto-refreshes every 15s** with a countdown spinner.
-
-| Key | Action |
-|---|---|
-| `tab` / `ctrl+t` | Toggle sort CPU ↔ MEM |
-| `enter` | Jump to pod action menu |
-| `ctrl+n` | Switch to node view |
-
-### Top Nodes (`kli nodes`)
-Cluster-level node dashboard with ASCII CPU/RAM bars showing used vs. allocatable. Drill into pods per node. **Auto-refreshes every 15s**.
-
-| Key | Action |
-|---|---|
-| `enter` | View pods on selected node |
-| `ctrl+p` | Switch to pod top view |
-
-### Finder (`kli find`)
-Cross-namespace resource search with an interactive resource type picker.
-
-| Key | Action |
-|---|---|
-| `enter` | Jump to action menu for selected resource |
-| `esc` | Change resource type |
-
-### Smart Colorization
-
-| Color | Status |
-|---|---|
-| Green | Running, Active, Ready, Succeeded, Bound |
-| Yellow | Pending, ContainerCreating, Terminating |
-| Red | Failed, Error, CrashLoopBackOff, OOMKilled, ImagePullBackOff |
-
-## Global Keyboard Shortcuts
-
-| Key | Action |
-|---|---|
-| `esc` | Return to previous screen |
-| `ctrl+c` | Quit kli |
-| `ctrl+h` | Open help page (from home menu) |
-
-## Architecture
-
-| File | Role |
-|---|---|
-| `kli` | Main entry point, home menu, explorer flow |
-| `kli-ctx` | Context switcher |
-| `kli-ns` | Namespace switcher |
-| `kli-engine` | kubectl action engine with preview & colorization |
-| `kli-ui` | Shared UI library (colors, symbols, fzf options, logo) |
-| `kli-top` | Live pod resource usage dashboard |
-| `kli-node` | Cluster node resource overview |
-| `kli-find` | Cross-namespace resource finder |
-| `kli-completion` | Shell completion (bash / zsh) |
-| `VERSION` | Current version string |
+The test cluster has its own kubeconfig: your `~/.kube/config` is never touched. GKE features
+are tested against a fake `gcloud` (`tests/stubs/gcloud`) serving recorded JSON. Code must stay
+bash 3.2 compatible and pass `shellcheck -S warning`.
 
 ## Troubleshooting
 
-### Metrics not available
-
-```bash
-kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
-```
-
-### Cluster unreachable
-
-```bash
-kubectl cluster-info
-kubectl config current-context
-kli ctx   # switch context interactively
-```
-
-### fzf too old (live refresh not working)
-
-```bash
-brew upgrade fzf   # macOS
-```
+| Symptom | Fix |
+|---|---|
+| `fzf ... is too old` | `brew upgrade fzf`, or a release from https://github.com/junegunn/fzf/releases |
+| No metrics | Install [Metrics Server](https://github.com/kubernetes-sigs/metrics-server) |
+| Only `kind-kli-test` in the contexts | `KUBECONFIG` still points at the test cluster: `unset KUBECONFIG` |
+| No GKE entry in the home menu | `gcloud auth list` must show an active account, and the cluster must be GKE |
+| A mutating action is missing | The context is read-only (`--readonly` or `readonly_contexts`) |
+| `kli cost` shows `n/a` | No price for the region yet: `kli cost --update-prices` |
 
 ## License
 
-GNU General Public License v3.0 — see [LICENSE](LICENSE).
-
-## Author
-
-**Donovan Ringot** — [@DRINGOT](https://github.com/DRINGOT)
+[GPL-3.0](LICENSE) © Donovan Ringot

@@ -1,0 +1,5 @@
+title=ImagePullBackOff : l'image ne peut pas être récupérée
+summary=Le kubelet n'arrive pas à récupérer {image}. L'erreur exacte du registre est dans l'événement "Failed" du pod.
+cause=Faute de frappe dans le nom ou le tag de l'image, ou le tag n'existe pas
+cause=Registre privé sans imagePullSecret (ou avec un mauvais)
+cause=Le nœud n'arrive pas à joindre le registre (DNS, pare-feu, proxy, limite de débit)

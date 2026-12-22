@@ -1,0 +1,8 @@
+DaemonSet (ds) · apps/v1
+
+すべてのノード (またはセレクターに一致するすべてのノード) でPodを1つずつ
+実行します。ログ収集、監視、ネットワークプラグインなど、
+ノード単位のエージェントに使います。新しいノードにも自動でPodが配置されます。
+
+確認: DESIRED と READY の比較。kubectl drain には --ignore-daemonsets が必要です。
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/

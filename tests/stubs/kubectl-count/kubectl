@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Counting shim: logs every kubectl invocation to $KUBECTL_COUNT_LOG, then
+# runs the real binary. Used to measure calls per screen (F49).
+[[ -n "${KUBECTL_COUNT_LOG:-}" ]] && printf '%s\n' "$*" >> "$KUBECTL_COUNT_LOG"
+exec "${KUBECTL_REAL:?KUBECTL_REAL must point to the real kubectl}" "$@"

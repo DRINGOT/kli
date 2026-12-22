@@ -1,0 +1,6 @@
+title=GKE: descarga denegada en Artifact Registry / GCR (a la cuenta de servicio del nodo le falta artifactregistry.reader)
+summary=Artifact Registry rechazó la descarga de {image}. En GKE el kubelet descarga con la cuenta de servicio del node pool, no con la identidad del pod.
+cause=A la cuenta de servicio del nodo le falta roles/artifactregistry.reader en el repositorio (o en su proyecto)
+cause=La imagen está en otro proyecto y no existe ningún binding IAM entre proyectos
+cause=Node pool creado con access scopes restringidos (sin devstorage.read_only / cloud-platform)
+cause=El repositorio o la ruta de la imagen son incorrectos, algo que Artifact Registry también informa como error de permisos

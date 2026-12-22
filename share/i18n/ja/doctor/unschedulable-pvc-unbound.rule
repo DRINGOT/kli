@@ -1,0 +1,5 @@
+title=Unschedulable: PodがPVC {pvc} を待っているが、バインドされていない
+summary=PodはPersistentVolumeClaim {pvc} をマウントしており、そのClaimがボリュームにバインドされるまでスケジュールできません。Claimを診断するには: kli doctor pvc/{pvc} -n {ns}
+cause=PVC {pvc} がPending: そのStorageClassが存在しないか、プロビジョニングが失敗している
+cause=PVC {pvc} がnamespace {ns} に存在しない (claimNameのタイプミス)
+cause=Claimのサイズ、アクセスモード、StorageClassに一致するPersistentVolumeがない

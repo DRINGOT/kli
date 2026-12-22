@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# kli-apply - Apply Kubernetes manifests interactively
+
+SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "0.2.0")
+
+trap 'kli_clear; exit 0' SIGINT SIGTERM
+
+PRESELECT="${1:-}"
+
+# --- FIND MANIFESTS ---
+FILE_LIST=$(find . -maxdepth 4 \
+    \( -name "*.yaml" -o -name "*.yml" -o -name "*.json" \) \
+    ! -path "*/node_modules/*" ! -path "*/.git/*" ! -path "*/vendor/*" \
+    2>/dev/null | sed 's|^\./||' | sort)
+
+if [[ -z "$FILE_LIST" ]]; then
+    kli_clear; draw_logo "$VERSION"; draw_status_bar "apply"
+    echo -e "\n  ${Y}${ICON_WARN}${NC} No YAML/JSON files found in current directory tree."
+    exit 0
+fi
+
+# --- SELECT FILE ---
+SEL=$(echo "$FILE_LIST" | fzf \
+    "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+    --header-label=" APPLY — SELECT MANIFEST " \
+    --input-label=" File " \
+    --query "$PRESELECT" \
+    --preview "cat {}" \
+    --preview-window=right:65%:border-left)
+[[ -z "$SEL" ]] && exit 0
+
+# --- SELECT MODE ---
+MODES="  diff     — show what would change (kubectl diff)
+  dry-run  — validate against the API server, change nothing"
+kli_is_readonly || MODES="$MODES
+  apply    — review the diff, then apply to the cluster"
+MODE=$(printf '%s\n' "$MODES" | fzf \
+    "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+    --header-label=" APPLY · $(basename "$SEL") " \
+    --input-label=" Mode " | awk '{print $1}')
+[[ -z "$MODE" ]] && exit 0
+
+# --- EXECUTE ---
+kli_clear
+draw_status_bar "apply"
+echo
+
+case "$MODE" in
+    diff)
+        # kubectl diff exits 1 when differences exist: not a failure.
+        kli_run kubectl diff -f "$SEL"
+        ;;
+    dry-run)
+        kli_run kubectl apply -f "$SEL" --dry-run=server
+        ;;
+    apply)
+        kli_guard_mutation apply || exit 3
+        kubectl diff -f "$SEL" 2>&1 | sed 's/^/  /'
+        DIFF_RC=${PIPESTATUS[0]}
+        if [[ $DIFF_RC -eq 0 ]]; then
+            echo -e "  ${D}No difference with the live objects. Nothing to apply.${NC}"
+        elif [[ $DIFF_RC -gt 1 ]]; then
+            echo -e "\n  ${R}${ICON_ERR}${NC} kubectl diff failed: refusing to apply blind."
+        elif kli_confirm "$(basename "$SEL")" "Apply $SEL?"; then
+            echo
+            kli_run kubectl apply -f "$SEL"
+        fi
+        ;;
+esac
+
+kli_pause
+exec "$SCRIPT_DIR/kli"

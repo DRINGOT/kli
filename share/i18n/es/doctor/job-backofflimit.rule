@@ -1,0 +1,5 @@
+title=Job fallido: BackoffLimitExceeded (todos los reintentos fallaron)
+summary=El Job {job} está marcado como Failed: sus pods fallaron más veces de lo que permite spec.backoffLimit. El motivo está en los logs del pod fallido.
+cause=El comando del job termina con un código distinto de cero (error de la aplicación, argumentos incorrectos, falta una entrada): lee los logs del pod
+cause=Una dependencia (base de datos, API, bucket) no estaba accesible mientras se ejecutaba el job
+cause=backoffLimit es demasiado bajo para una tarea con fallos transitorios

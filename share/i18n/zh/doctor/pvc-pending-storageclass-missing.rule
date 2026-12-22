@@ -1,0 +1,5 @@
+title=PVC Pending：StorageClass {storageclass} 不存在
+summary=PersistentVolumeClaim {pvc} 请求 StorageClass {storageclass}，但此集群中未定义该类，因此没有任何组件为其制备卷。
+cause=spec.storageClassName 拼写错误，或类名是从其他集群 / 云复制来的
+cause=该 StorageClass 已被删除，或其 CSI 驱动未安装
+cause=已有申领的 storageClassName 无法更改：必须使用有效的类重新创建 PVC

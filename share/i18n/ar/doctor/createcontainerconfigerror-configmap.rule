@@ -1,0 +1,5 @@
+title=CreateContainerConfigError: الـ ConfigMap المشار إليه (أو أحد مفاتيحه) مفقود
+summary=تقرأ الحاوية {container} بيئتها من ConfigMap غير موجود في namespace {ns}، أو من مفتاح غير موجود فيه.
+cause=لم ينشأ الـ ConfigMap قط في namespace {ns} (لم ينشر بعد، namespace خاطئ، خطأ إملائي في اسمه)
+cause=الـ ConfigMap موجود لكن المفتاح المشار إليه في configMapKeyRef مفقود
+cause=أعيدت تسمية الـ ConfigMap أو حذف بينما لا يزال عبء العمل يشير إليه

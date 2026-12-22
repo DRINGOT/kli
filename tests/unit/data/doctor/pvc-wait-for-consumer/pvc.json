@@ -1,0 +1,32 @@
+{
+  "apiVersion": "v1",
+  "kind": "PersistentVolumeClaim",
+  "metadata": {
+    "annotations": {
+      "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\":\"v1\",\"kind\":\"PersistentVolumeClaim\",\"metadata\":{\"annotations\":{},\"name\":\"unused-claim\",\"namespace\":\"idle\"},\"spec\":{\"accessModes\":[\"ReadWriteOnce\"],\"resources\":{\"requests\":{\"storage\":\"32Mi\"}}}}\n"
+    },
+    "creationTimestamp": "2026-12-16T16:05:53Z",
+    "finalizers": [
+      "kubernetes.io/pvc-protection"
+    ],
+    "name": "unused-claim",
+    "namespace": "idle",
+    "resourceVersion": "1026",
+    "uid": "c908cb14-e890-441b-b5d6-adbde9c3a91f"
+  },
+  "spec": {
+    "accessModes": [
+      "ReadWriteOnce"
+    ],
+    "resources": {
+      "requests": {
+        "storage": "32Mi"
+      }
+    },
+    "storageClassName": "standard",
+    "volumeMode": "Filesystem"
+  },
+  "status": {
+    "phase": "Pending"
+  }
+}

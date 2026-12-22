@@ -1,0 +1,187 @@
+#!/usr/bin/env bash
+# kli-events - Live Warning events, filterable, auto-refreshed
+
+[[ -n "${KLI_SOURCE_ONLY:-}" && -n "${SCRIPT_DIR:-}" ]] || SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+# Shared helpers (obs_has_jq, obs_jump, duration parsing, jq defs) live in kli-health.
+_EV_SOURCE_ONLY="${KLI_SOURCE_ONLY:-}"
+KLI_SOURCE_ONLY=1
+# shellcheck source=kli-health
+source "$SCRIPT_DIR/kli-health" || exit 1
+KLI_SOURCE_ONLY="$_EV_SOURCE_ONLY"
+
+EVENTS_HEADER=$'LAST_SEEN\tNAMESPACE\tTYPE\tREASON\tOBJECT\tCOUNT\tMESSAGE'
+
+# Newest first. Events written through events.k8s.io carry eventTime/series
+# instead of lastTimestamp/count.
+EVENTS_JQ="$OBS_JQ_DEFS"'
+[ (.items // [])[]
+  | {e: ., s: (.lastTimestamp // .series.lastObservedTime // .eventTime // .metadata.creationTimestamp)} ]
+| sort_by(.s // "") | reverse | .[]
+| [ (.s // "-"), (.e.involvedObject.namespace // .e.metadata.namespace // "-"), (.e.type // "-"), (.e.reason // "-"),
+    ((.e.involvedObject.kind // "?") | ascii_downcase) + "/" + (.e.involvedObject.name // "?"),
+    (.e.count // .e.series.count // 1), (.e.message // "") ] | row
+'
+
+# events_rows SCOPE TYPES: SCOPE is ALL or a namespace, TYPES is warning|all.
+# One kubectl call.
+events_rows() {
+    local scope="$1" types="$2" args=(get events)
+    if [[ "$scope" == "ALL" ]]; then args+=(-A); else args+=(-n "$scope"); fi
+    [[ "$types" == "all" ]] || args+=(--field-selector type=Warning)
+    if obs_has_jq; then
+        kubectl "${args[@]}" -o json --request-timeout=30s 2>/dev/null | jq -r "$EVENTS_JQ" 2>/dev/null
+    else
+        # Degraded: relative LAST_SEEN as printed by kubectl, no count.
+        kubectl "${args[@]}" --sort-by=.lastTimestamp --no-headers 2>/dev/null | \
+            awk -v OFS='\t' -v scope="$scope" '
+            {
+                o = (scope == "ALL") ? 1 : 0
+                ns = o ? $1 : scope
+                msg = ""; for (i = 5 + o; i <= NF; i++) msg = msg (i > 5 + o ? " " : "") $i
+                line[NR] = $(1 + o) OFS ns OFS $(2 + o) OFS $(3 + o) OFS $(4 + o) OFS "-" OFS msg
+            }
+            END { for (i = NR; i >= 1; i--) print line[i] }'
+    fi
+}
+
+# Output: DISPLAY \t NS \t KIND/NAME \t MESSAGE (fzf shows field 1).
+events_render() {
+    awk -F'\t' -v OFS='\t' -v now="$(obs_now)" -v R="$R" -v G="$G" -v Y="$Y" -v D="$D" -v CY="$CY" -v NC="$NC" '
+    function cut(s, n) { return length(s) > n ? substr(s, 1, n - 2) ".." : s }
+    function ago(s) { return s < 0 ? "0s" : s < 60 ? s "s" : s < 3600 ? int(s / 60) "m" : s < 86400 ? int(s / 3600) "h" : int(s / 86400) "d" }
+    # ISO 8601 UTC to epoch without date(1): days-from-civil.
+    function epoch(t,   y, m, d, a) {
+        if (t !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/) return -1
+        y = substr(t, 1, 4) + 0; m = substr(t, 6, 2) + 0; d = substr(t, 9, 2) + 0
+        if (m <= 2) { y--; m += 12 }
+        a = 365 * y + int(y / 4) - int(y / 100) + int(y / 400) + int((153 * (m - 3) + 2) / 5) + d - 719469
+        return a * 86400 + substr(t, 12, 2) * 3600 + substr(t, 15, 2) * 60 + substr(t, 18, 2)
+    }
+    {
+        e = epoch($1); age = (e < 0) ? $1 : ago(now - e)
+        c = ($3 == "Warning") ? R : G
+        printf "  %-6s %-18s %s%-8s%s %-24s %s%-44s%s %s%4s%s  %s", age, cut($2, 18), c, $3, NC, cut($4, 24), CY, cut($5, 44), NC, D, ($6 == "-" ? "" : "x" $6), NC, $7
+        print "", $2, $5, $7
+        n++
+    }
+    END { if (!n) print "  " G "● No events." NC, "", "", "" }'
+}
+
+events_current_ns() {
+    local ns
+    ns=$(kubectl config view --minify -o 'jsonpath={..namespace}' 2>/dev/null)
+    printf '%s' "${ns:-default}"
+}
+
+# State file: scope, types, home namespace (one per line).
+events_state_read() {
+    { IFS= read -r ST_SCOPE; IFS= read -r ST_TYPES; IFS= read -r ST_HOME; } < "$1" 2>/dev/null
+    ST_SCOPE="${ST_SCOPE:-ALL}"; ST_TYPES="${ST_TYPES:-warning}"; ST_HOME="${ST_HOME:-default}"
+}
+
+events_title() {
+    local what="WARNING EVENTS" where="ALL NAMESPACES"
+    [[ "$2" == "all" ]] && what="ALL EVENTS"
+    [[ "$1" != "ALL" ]] && where="$1"
+    printf ' %s — %s ' "$what" "$where"
+}
+
+[[ -n "${KLI_SOURCE_ONLY:-}" ]] && return 0 2>/dev/null
+
+# --- INTERNAL SUB-MODES ---
+case "${1:-}" in
+    --list-state)
+        events_state_read "$2"
+        events_rows "$ST_SCOPE" "$ST_TYPES" | events_render
+        exit 0
+        ;;
+    --toggle)
+        # --toggle types|scope STATE_FILE: flips the state, prints the fzf actions.
+        events_state_read "$3"
+        if [[ "$2" == "types" ]]; then
+            [[ "$ST_TYPES" == "all" ]] && ST_TYPES="warning" || ST_TYPES="all"
+        else
+            [[ "$ST_SCOPE" == "ALL" ]] && ST_SCOPE="$ST_HOME" || ST_SCOPE="ALL"
+        fi
+        printf '%s\n%s\n%s\n' "$ST_SCOPE" "$ST_TYPES" "$ST_HOME" > "$3"
+        printf 'reload(bash %s/kli-events --list-state %s)+change-header-label(%s)' \
+            "$SCRIPT_DIR" "$3" "$(events_title "$ST_SCOPE" "$ST_TYPES")"
+        exit 0
+        ;;
+    --preview)
+        # --preview NS KIND/NAME MESSAGE
+        [[ -z "${3:-}" ]] && exit 0
+        echo -e "${B}$3${NC}  ${D}ns: $2${NC}"
+        printf '%s\n' "${4:-}"
+        exit 0
+        ;;
+esac
+
+# --- ARGUMENTS ---
+SCOPE=""; TYPES="warning"; OUT=""; QUERY=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --all-types) TYPES="all"; shift ;;
+        --plain)     OUT="plain"; shift ;;
+        --list)      OUT="list"; shift ;;
+        -n|--namespace) SCOPE="${2:-}"; shift 2 ;;
+        -A|--all-namespaces) SCOPE="ALL"; shift ;;
+        -*) shift ;;
+        *)  if [[ -z "$SCOPE" ]]; then SCOPE="$1"; else QUERY="$1"; fi; shift ;;
+    esac
+done
+SCOPE="${SCOPE:-ALL}"
+[[ -z "$OUT" && ! -t 1 ]] && OUT="plain"
+
+if [[ "$OUT" == "plain" ]]; then
+    printf '%s\n' "$EVENTS_HEADER"
+    obs_has_jq || echo "kli-events: jq not found, reduced detail (relative LAST_SEEN, no count)" >&2
+    events_rows "$SCOPE" "$TYPES"
+    exit 0
+elif [[ "$OUT" == "list" ]]; then
+    events_rows "$SCOPE" "$TYPES" | events_render
+    exit 0
+fi
+
+# --- INTERACTIVE ---
+kli_check_fzf || exit 1
+STATE=$(mktemp) || exit 1
+HOME_NS="$SCOPE"; [[ "$SCOPE" == "ALL" ]] && HOME_NS=$(events_current_ns)
+printf '%s\n%s\n%s\n' "$SCOPE" "$TYPES" "$HOME_NS" > "$STATE"
+
+RELOAD="bash $SCRIPT_DIR/kli-events --list-state $STATE"
+LIST=$($RELOAD)
+PORT="${KLI_LISTEN_PORT:-$(kli_free_port)}"
+BASE="$(kli_prod_tag) esc: return • enter: actions • ctrl+r: refresh • ctrl+t: warnings/all • ctrl+n: all ns/$HOME_NS"
+kli_refresh_loop "$PORT" "$BASE" "$RELOAD" &
+BG_PID=$!
+trap 'rm -f "$STATE"; kill "$BG_PID" 2>/dev/null' EXIT
+trap 'exit 130' INT TERM HUP
+
+HEADER=$(printf "  %-6s %-18s %-8s %-24s %-44s %4s  %s" "AGE" "NAMESPACE" "TYPE" "REASON" "OBJECT" "" "MESSAGE")
+SEL=$(printf '%s\n' "$LIST" | fzf \
+    "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+    --listen "$PORT" --no-sort --delimiter='\t' --with-nth=1 \
+    --header-label="$(events_title "$SCOPE" "$TYPES")" --input-label=" Filter " \
+    --header="$HEADER" \
+    --query "$QUERY" \
+    --border-label="$BASE " \
+    --preview-window=down:5:border-top:wrap \
+    --preview "bash $SCRIPT_DIR/kli-events --preview {2} {3} {4}" \
+    --bind "ctrl-r:reload($RELOAD)" \
+    --bind "ctrl-t:transform:bash $SCRIPT_DIR/kli-events --toggle types $STATE" \
+    --bind "ctrl-n:transform:bash $SCRIPT_DIR/kli-events --toggle scope $STATE" \
+    --bind "enter:transform:[[ -n {3} ]] && echo accept")
+[[ -z "$SEL" ]] && exit 0
+
+events_state_read "$STATE"
+BACK="kli-events:$ST_SCOPE"; [[ "$ST_TYPES" == "all" ]] && BACK="$BACK:--all-types"
+kill "$BG_PID" 2>/dev/null
+rm -f "$STATE"
+IFS=$'\t' read -r _ S_NS S_OBJ _ <<< "$SEL"
+obs_jump "$S_NS" "$S_OBJ" "$BACK"
+echo -e "\n  ${Y}${ICON_WARN}${NC} No action menu for ${B}$S_OBJ${NC}. Try: kubectl describe ${S_OBJ%%/*} ${S_OBJ#*/}"
+sleep 1.5
+SELF_ARGS=("$ST_SCOPE"); [[ "$ST_TYPES" == "all" ]] && SELF_ARGS+=(--all-types)
+exec "$SCRIPT_DIR/kli-events" "${SELF_ARGS[@]}"

@@ -1,0 +1,5 @@
+title=ImagePullBackOff: el registro rechazó las credenciales
+summary=El registro rechazó la descarga de {image}: credenciales ausentes o incorrectas.
+cause=No hay imagePullSecrets en el pod ni en su ServiceAccount {sa} (los registros también responden "access denied" para un repositorio que no existe: revisa la ruta de la imagen)
+cause=El pull secret existe pero contiene credenciales caducadas o incorrectas, o apunta a otro host de registro
+cause=El pull secret está en otro namespace (los secrets pertenecen a un namespace)

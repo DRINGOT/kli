@@ -1,0 +1,5 @@
+title=GKE Workload Identity：KSA 无权模拟该 Google 服务账号
+summary=ServiceAccount {sa} 带有指向某个 Google 服务账号的注解，但 IAM 拒绝了模拟。
+cause=Google 服务账号上缺少为 serviceAccount:{project}.svc.id.goog[{ns}/{sa}] 授予的 roles/iam.workloadIdentityUser 绑定
+cause=绑定中写的是另一个命名空间或 KSA（必须与 [namespace/ksa] 完全一致）
+cause=iam.gke.io/gcp-service-account 注解指向了不存在的服务账号

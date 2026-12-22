@@ -1,0 +1,172 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:53Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": "missing-key",
+        "namespace": "configerror",
+        "resourceVersion": "964",
+        "uid": "66214526-2d94-4adc-ae67-668233218a1b"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:53Z",
+      "message": "Successfully assigned configerror/missing-key to kli-test-worker2",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:53Z",
+        "name": "missing-key.18f1c7914cf27d3c",
+        "namespace": "configerror",
+        "resourceVersion": "966",
+        "uid": "1b2df614-f16b-44b5-bf26-a1e28588a423"
+      },
+      "reason": "Scheduled",
+      "reportingComponent": "default-scheduler",
+      "reportingInstance": "",
+      "source": {
+        "component": "default-scheduler"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:54Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "missing-key",
+        "namespace": "configerror",
+        "resourceVersion": "965",
+        "uid": "66214526-2d94-4adc-ae67-668233218a1b"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:54Z",
+      "message": "Pulling image \"registry.k8s.io/pause:3.9\"",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:54Z",
+        "name": "missing-key.18f1c7918ad8b8d1",
+        "namespace": "configerror",
+        "resourceVersion": "1148",
+        "uid": "d515ac17-432a-444b-a8a1-694aecbb9bdf"
+      },
+      "reason": "Pulling",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:56Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "missing-key",
+        "namespace": "configerror",
+        "resourceVersion": "965",
+        "uid": "66214526-2d94-4adc-ae67-668233218a1b"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:56Z",
+      "message": "Successfully pulled image \"registry.k8s.io/pause:3.9\" in 249ms (1.886s including waiting). Image size: 268051 bytes.",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:56Z",
+        "name": "missing-key.18f1c791fb479789",
+        "namespace": "configerror",
+        "resourceVersion": "1278",
+        "uid": "679282c2-204c-49e1-a64e-f04ba0832db7"
+      },
+      "reason": "Pulled",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 49,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:56Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "missing-key",
+        "namespace": "configerror",
+        "resourceVersion": "965",
+        "uid": "66214526-2d94-4adc-ae67-668233218a1b"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:16:02Z",
+      "message": "Error: configmap \"app-config\" not found",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:56Z",
+        "name": "missing-key.18f1c791fb4c67a2",
+        "namespace": "configerror",
+        "resourceVersion": "2816",
+        "uid": "e6cb6855-d4a1-4151-998e-bb1004d9908a"
+      },
+      "reason": "Failed",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Warning"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 48,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:56Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "missing-key",
+        "namespace": "configerror",
+        "resourceVersion": "965",
+        "uid": "66214526-2d94-4adc-ae67-668233218a1b"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:16:02Z",
+      "message": "Container image \"registry.k8s.io/pause:3.9\" already present on machine and can be accessed by the pod",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:56Z",
+        "name": "missing-key.18f1c791fbb16d73",
+        "namespace": "configerror",
+        "resourceVersion": "2815",
+        "uid": "e71dac2e-24d0-474c-805b-365babf87af3"
+      },
+      "reason": "Pulled",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Normal"
+    }
+  ],
+  "kind": "List",
+  "metadata": {
+    "resourceVersion": ""
+  }
+}

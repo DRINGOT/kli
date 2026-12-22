@@ -1,0 +1,9 @@
+Job	batch	broken		2026-12-16T16:05:53Z		1		FailureTarget=True=2026-12-16T16:06:03Z,Failed=True=2026-12-16T16:06:03Z,		false			2026-12-16T16:05:53Z
+Job	batch	done		2026-12-16T16:05:53Z	2026-12-16T16:08:02Z			SuccessCriteriaMet=True=2026-12-16T16:08:02Z,Complete=True=2026-12-16T16:08:02Z,		false			2026-12-16T16:05:53Z
+Job	batch	running		2026-12-16T15:00:00Z			1			false			2026-12-16T15:00:00Z
+Job	batch	report-1001	report	2026-12-15T03:00:00Z	2026-12-15T03:00:30Z			Complete=True=2026-12-15T03:00:30Z,		false			2026-12-15T03:00:00Z
+Job	batch	report-1002	report	2026-12-16T03:00:00Z		2		Failed=True=2026-12-16T03:05:00Z,		false			2026-12-16T03:00:00Z
+CronJob	batch	report							0 3 * * *	false	2026-12-16T03:00:00Z		2026-12-01T00:00:00Z
+CronJob	batch	paused							*/5 * * * *	true			2026-12-01T00:00:00Z
+CronJob	batch	paris							0 8 * * 1-5	false		Europe/Paris	2026-12-01T00:00:00Z
+CronJob	batch	named							0 8 * * MON	false			2026-12-01T00:00:00Z

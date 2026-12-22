@@ -1,0 +1,5 @@
+title=GKEオートスケーラー: スケールアップ失敗、Compute Engineのクォータ超過
+summary=Cluster AutoscalerはこのPodのためにノードを追加しようとしましたが、プロジェクトがCompute Engineのクォータに達しました。
+cause=リージョンのCPU、使用中IPアドレス、または永続ディスクのクォータを使い切っている
+cause=特定のマシンファミリー (GPU、C3、N2D...) のクォータが低すぎる
+cause=同じプロジェクトの別のクラスターやチームがクォータを消費している

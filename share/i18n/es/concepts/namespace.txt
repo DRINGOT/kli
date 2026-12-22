@@ -1,0 +1,8 @@
+Namespace (ns) · v1
+
+Un ámbito con nombre dentro de un clúster: los nombres son únicos por
+namespace, y RBAC, cuotas y network policies se suelen aplicar por
+namespace. Los Nodes y los PersistentVolumes no pertenecen a un namespace.
+
+Fíjate en: kubectl -n <namespace>; borrarlo borra todo lo que contiene.
+Docs: https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/

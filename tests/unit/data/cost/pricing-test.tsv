@@ -1,0 +1,6 @@
+# TEST DATA - FAKE PRICES. Round numbers made up for unit tests; not real GCP prices.
+family	ondemand_vcpu_hour	ondemand_gb_hour	spot_vcpu_hour	spot_gb_hour	currency	source_url	retrieved
+e2	0.10	0.01	0.02	0.002	EUR	test://fake-prices	2000-01-01
+n2	0.20	0.02	n/a	n/a	EUR	test://fake-prices	2000-01-01
+autopilot	0.50	0.05	0.10	0.01	EUR	test://fake-prices	2000-01-01
+default	1.00	0.10	0.50	0.05	EUR	test://fake-prices	2000-01-01

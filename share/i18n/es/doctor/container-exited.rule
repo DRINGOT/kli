@@ -1,0 +1,5 @@
+title=El contenedor terminó con un error (código de salida distinto de cero)
+summary=El contenedor {container} terminó con un código de salida distinto de cero. Lo que imprimió antes de salir es la mejor pista.
+cause=La aplicación falló (error no controlado, argumentos incorrectos, falta configuración): lee los logs
+cause=Una dependencia no estaba accesible cuando arrancó el proceso
+cause=El proceso recibió SIGTERM / SIGKILL (código de salida 143 / 137) durante un rollout, un desalojo o el apagado de un nodo

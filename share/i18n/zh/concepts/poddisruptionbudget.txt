@@ -1,0 +1,8 @@
+PodDisruptionBudget (pdb) · policy/v1 (Pod 干扰预算)
+
+限制在自愿干扰（例如节点腾空和升级）期间，
+一个应用同时不可用的 Pod 数量。
+它不能防止崩溃或节点故障。
+
+关注：ALLOWED DISRUPTIONS；为 0 时会阻塞 kubectl drain。
+Docs: https://kubernetes.io/docs/concepts/workloads/pods/disruptions/

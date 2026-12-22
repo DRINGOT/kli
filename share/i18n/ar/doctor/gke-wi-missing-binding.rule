@@ -1,0 +1,5 @@
+title=GKE Workload Identity: لا يحق للـ KSA انتحال حساب خدمة Google
+summary=الـ ServiceAccount {sa} يحمل annotation بحساب خدمة Google، لكن IAM يرفض الانتحال.
+cause=ربط roles/iam.workloadIdentityUser مفقود لـ serviceAccount:{project}.svc.id.goog[{ns}/{sa}] على حساب خدمة Google
+cause=الربط يسمي namespace أو KSA آخر (يجب أن يكون تطابقا تاما لـ [namespace/ksa])
+cause=الـ annotation iam.gke.io/gcp-service-account يشير إلى حساب خدمة غير موجود

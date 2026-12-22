@@ -1,0 +1,5 @@
+title=GKE：Pod IP 范围已耗尽（没有空闲的 Pod IP 可分配给新 Pod 或节点）
+summary=存放 Pod IP 的次要范围已满：新节点无法获得 Pod CIDR，或节点自身的范围已没有可用地址。
+cause=相对于节点数量，集群的 Pod 次要范围太小（默认每个节点预留一个 /24）
+cause=小节点上的 max-pods-per-node 保持为 110，浪费了每个节点的大部分地址范围
+cause=大量 Pod 重启后，某个节点上的沙箱 IP 泄漏（节点本地耗尽）

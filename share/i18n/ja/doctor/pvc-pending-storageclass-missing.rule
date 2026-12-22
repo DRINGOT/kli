@@ -1,0 +1,5 @@
+title=PVC Pending: StorageClass {storageclass} が存在しない
+summary=PersistentVolumeClaim {pvc} はStorageClass {storageclass} を要求していますが、このクラスターには定義されていないため、ボリュームをプロビジョニングするものがありません。
+cause=spec.storageClassNameのタイプミス、または別のクラスター / クラウドからコピーしたクラス名
+cause=StorageClassが削除された、またはそのCSIドライバーがインストールされていない
+cause=既存のClaimのstorageClassNameは変更できない: 有効なクラスでPVCを作り直す必要がある

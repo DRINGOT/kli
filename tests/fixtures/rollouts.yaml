@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: rollouts}
+---
+# CRD only: no controller runs, so status stays empty unless a test patches it.
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata: {name: canary-demo, namespace: rollouts}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: canary-demo}}
+  strategy:
+    canary:
+      steps:
+        - setWeight: 20
+        - pause: {}
+        - setWeight: 60
+  template:
+    metadata: {labels: {app: canary-demo}}
+    spec:
+      containers:
+        - name: app
+          image: registry.k8s.io/pause:3.9

@@ -1,0 +1,8 @@
+CronJob (cj) · batch/v1 (مهمة مجدولة)
+
+ينشئ Job وفق جدول cron. كل تشغيل هو Job منفصل له
+Pods خاصة به. يحدد concurrencyPolicy ما يحدث إذا كان تشغيل لا يزال
+نشطا عند الموعد التالي؛ و suspend يوقف الجدول مؤقتا.
+
+راقب: SCHEDULE، SUSPEND، LAST SCHEDULE.
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/

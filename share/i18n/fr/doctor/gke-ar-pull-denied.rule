@@ -1,0 +1,6 @@
+title=GKE : pull Artifact Registry / GCR refusé (le compte de service des nœuds n'a pas artifactregistry.reader)
+summary=Artifact Registry a refusé le pull de {image}. Sur GKE, le kubelet récupère les images avec le compte de service du node pool, pas avec l'identité du pod.
+cause=Le compte de service des nœuds n'a pas roles/artifactregistry.reader sur le dépôt (ou sur son projet)
+cause=L'image est dans un autre projet et aucune liaison IAM inter-projets n'existe
+cause=Node pool créé avec des scopes d'accès restreints (ni devstorage.read_only ni cloud-platform)
+cause=Le dépôt ou le chemin de l'image est faux, ce qu'Artifact Registry signale aussi comme une erreur de permission

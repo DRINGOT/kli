@@ -1,0 +1,8 @@
+Ingress (ing) · networking.k8s.io/v1 (مدخل HTTP)
+
+قواعد توجيه HTTP(S) من خارج الكتلة إلى الـ Services: المضيف،
+المسار و TLS. لا يفعل شيئا وحده: يجب أن يعمل ingress controller
+في الكتلة ويراقب كائنات Ingress من فئته.
+
+راقب: CLASS، HOSTS، ADDRESS (فارغ = لم يلتقطه أي controller).
+Docs: https://kubernetes.io/docs/concepts/services-networking/ingress/

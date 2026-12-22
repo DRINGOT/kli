@@ -1,0 +1,13 @@
+{
+  "_note": "handwritten",
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "type": "Warning",
+      "reason": "Failed",
+      "count": 4,
+      "message": "Error: failed to create containerd task: failed to create shim task: OCI runtime create failed: runc create failed: unable to start container process: exec: \"/app/server\": stat /app/server: no such file or directory: unknown"
+    }
+  ]
+}

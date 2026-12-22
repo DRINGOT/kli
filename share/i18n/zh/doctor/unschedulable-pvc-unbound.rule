@@ -1,0 +1,5 @@
+title=Unschedulable：Pod 正在等待尚未绑定的 PVC {pvc}
+summary=Pod 挂载了 PersistentVolumeClaim {pvc}，在该申领绑定到卷之前无法被调度。请诊断该申领：kli doctor pvc/{pvc} -n {ns}
+cause=PVC {pvc} 处于 Pending：其 StorageClass 不存在或制备失败
+cause=PVC {pvc} 在命名空间 {ns} 中不存在（claimName 拼写错误）
+cause=没有 PersistentVolume 与该申领的大小、访问模式或 StorageClass 匹配

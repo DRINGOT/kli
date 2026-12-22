@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Fake gcloud for tests. Serves recorded JSON from gcloud-fixtures/ and never
+# touches the network.
+#
+# Lookup: positional words before the first flag are joined with '-':
+#   gcloud container clusters list --project p  ->  container-clusters-list
+# Candidates, first match wins:
+#   $GCLOUD_STUB_SCENARIO/<key>.<project>.json, $GCLOUD_STUB_SCENARIO/<key>.json,
+#   <key>.<project>.json, <key>.json
+# Positional args after the command path (resource names) are appended to the
+# key when a matching fixture exists: <key>--<name>.json.
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gcloud-fixtures"
+[[ -n "${GCLOUD_STUB_LOG:-}" ]] && printf '%s\n' "gcloud $*" >> "$GCLOUD_STUB_LOG"
+
+words=(); project=""; format=""
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --project=*) project="${1#--project=}" ;;
+        --project)   project="${2:-}"; shift ;;
+        --format=*)  format="${1#--format=}" ;;
+        --format)    format="${2:-}"; shift ;;
+        --*=*) ;;
+        --filter|--location|--region|--zone|--limit|--freshness|--member|--role|--global|--sort-by|--cluster|--flatten)
+            [[ "$1" != "--global" ]] && shift ;;
+        -*) ;;
+        *) words+=("$1") ;;
+    esac
+    shift
+done
+
+joined=$(IFS=-; printf '%s' "${words[*]}")
+
+# Read-only by contract: any mutating verb is a test failure, except
+# get-credentials which is recorded but never executed.
+case " ${words[*]} " in
+    *" get-credentials "*)
+        echo "STUB: get-credentials not executed" >&2
+        exit 0 ;;
+    *" create "*|*" delete "*|*" update "*|*" add-iam-policy-binding "*|*" remove-iam-policy-binding "*|*" set-iam-policy "*|*" resize "*|*" upgrade "*|*" deploy "*)
+        echo "STUB: refusing mutating gcloud command: ${words[*]}" >&2
+        exit 97 ;;
+esac
+
+# Token for the pricing catalog tests: a fixed fake, never a credential.
+if [[ "$joined" == "auth-print-access-token" ]]; then
+    [[ "${GCLOUD_STUB_NO_AUTH:-0}" == "1" ]] && exit 1
+    echo "stub-token"; exit 0
+fi
+# The one mutation kli can ask for: recorded, optionally failing, never real.
+if [[ "$joined" == services-enable-* ]]; then
+    [[ -n "${GCLOUD_STUB_ENABLED_FILE:-}" && "${GCLOUD_STUB_ENABLE_RC:-0}" == "0" ]] && : > "$GCLOUD_STUB_ENABLED_FILE"
+    exit "${GCLOUD_STUB_ENABLE_RC:-0}"
+fi
+
+if [[ "$joined" == "auth-list" ]]; then
+    [[ "${GCLOUD_STUB_NO_AUTH:-0}" == "1" ]] && exit 0
+    case "$format" in
+        json) echo '[{"account":"tester@example.com","status":"ACTIVE"}]' ;;
+        *)    echo "tester@example.com" ;;
+    esac
+    exit 0
+fi
+
+try() { [[ -f "$1" ]] && { cat "$1"; exit 0; }; }
+
+n=${#words[@]}
+while (( n > 0 )); do
+    key=$(IFS=-; printf '%s' "${words[*]:0:$n}")
+    rest=$(IFS=-; printf '%s' "${words[*]:$n}")
+    for base in ${GCLOUD_STUB_SCENARIO:+"$DIR/$GCLOUD_STUB_SCENARIO"} "$DIR"; do
+        if [[ -n "$rest" ]]; then
+            [[ -n "$project" ]] && try "$base/$key--$rest.$project.json"
+            try "$base/$key--$rest.json"
+        fi
+        [[ -n "$project" ]] && try "$base/$key.$project.json"
+        [[ -z "$rest" ]] && try "$base/$key.json"
+    done
+    n=$((n - 1))
+done
+
+# A service account without a fixture does not exist: answer like gcloud does,
+# unless the scenario asks for a permission error instead.
+if [[ "$joined" == iam-service-accounts-describe* ]]; then
+    if [[ "${GCLOUD_STUB_IAM_DENIED:-0}" == "1" ]]; then
+        echo "ERROR: (gcloud.iam.service-accounts.describe) PERMISSION_DENIED: Permission 'iam.serviceAccounts.get' denied" >&2
+    else
+        echo "ERROR: (gcloud.iam.service-accounts.describe) NOT_FOUND: Unknown service account" >&2
+    fi
+    exit 1
+fi
+echo "STUB: no fixture for: gcloud ${words[*]} (project=${project:-none})" >&2
+exit 1

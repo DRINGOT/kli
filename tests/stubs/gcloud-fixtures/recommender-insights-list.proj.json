@@ -1,0 +1,27 @@
+[
+  {
+    "_ASSUMPTION": "Insight shape per recommender.googleapis.com v1 Insight; insight type google.container.DiagnosisInsight and the DEPRECATION_* subtype naming are taken from the GKE deprecation-insights docs and not verified against a live project.",
+    "name": "projects/111111111111/locations/europe-west4/insightTypes/google.container.DiagnosisInsight/insights/aaaa-1111",
+    "description": "Cluster is using deprecated APIs removed in Kubernetes v1.32: flowcontrol.apiserver.k8s.io/v1beta3 FlowSchema",
+    "insightSubtype": "DEPRECATION_K8S_1_32_FLOWCONTROL_V1BETA3",
+    "category": "RELIABILITY",
+    "severity": "HIGH",
+    "stateInfo": {"state": "ACTIVE"},
+    "lastRefreshTime": "2026-01-01T00:00:00Z",
+    "targetResources": ["//container.googleapis.com/projects/proj/locations/europe-west4/clusters/cl"]
+  },
+  {
+    "name": "projects/111111111111/locations/europe-west4/insightTypes/google.container.DiagnosisInsight/insights/bbbb-2222",
+    "description": "Deprecated API usage on another cluster",
+    "insightSubtype": "DEPRECATION_K8S_1_29_FLOWCONTROL_V1BETA2",
+    "stateInfo": {"state": "ACTIVE"},
+    "targetResources": ["//container.googleapis.com/projects/proj/locations/europe-west4/clusters/other"]
+  },
+  {
+    "name": "projects/111111111111/locations/europe-west4/insightTypes/google.container.DiagnosisInsight/insights/cccc-3333",
+    "description": "PDB blocks upgrades",
+    "insightSubtype": "PDB_UNPROTECTED_WORKLOAD",
+    "stateInfo": {"state": "ACTIVE"},
+    "targetResources": ["//container.googleapis.com/projects/proj/locations/europe-west4/clusters/cl"]
+  }
+]

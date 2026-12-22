@@ -1,0 +1,5 @@
+title=Evicted: el kubelet desalojó el pod porque el nodo se quedó sin recursos
+summary=El nodo estaba bajo presión de memoria, disco o PID y el kubelet desalojó este pod. Un pod desalojado no se reinicia en su sitio; su controlador crea uno nuevo.
+cause=El pod usa más memoria o almacenamiento efímero del que solicita, en un nodo bajo presión
+cause=El pod superó su límite de ephemeral-storage (logs, emptyDir, capa escribible)
+cause=El nodo es demasiado pequeño o está sobrecomprometido para las cargas programadas en él

@@ -1,0 +1,8 @@
+PersistentVolumeClaim (pvc) · v1
+
+ワークロードによるストレージの要求: サイズ、アクセスモード、
+StorageClass。クラスターはこれをPersistentVolumeにバインドします (多くは
+要求時にプロビジョニング)。Podがマウントするのはボリュームではなくこの要求です。
+
+確認: STATUS が Bound か Pending か。PendingのClaimはそのPodを止めます。
+Docs: https://kubernetes.io/docs/concepts/storage/persistent-volumes/

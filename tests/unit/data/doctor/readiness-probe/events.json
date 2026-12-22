@@ -1,0 +1,205 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:53Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "name": "bad-probe",
+        "namespace": "configerror",
+        "resourceVersion": "967",
+        "uid": "da68156b-6959-4717-b12b-53986a491164"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:53Z",
+      "message": "Successfully assigned configerror/bad-probe to kli-test-worker2",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:53Z",
+        "name": "bad-probe.18f1c7914dc32952",
+        "namespace": "configerror",
+        "resourceVersion": "971",
+        "uid": "fb8d1ee0-a64b-4271-af91-319ce427843b"
+      },
+      "reason": "Scheduled",
+      "reportingComponent": "default-scheduler",
+      "reportingInstance": "",
+      "source": {
+        "component": "default-scheduler"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:54Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "bad-probe",
+        "namespace": "configerror",
+        "resourceVersion": "968",
+        "uid": "da68156b-6959-4717-b12b-53986a491164"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:54Z",
+      "message": "Pulling image \"busybox:1.36\"",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:54Z",
+        "name": "bad-probe.18f1c7918ada74aa",
+        "namespace": "configerror",
+        "resourceVersion": "1149",
+        "uid": "d728a8fa-b144-46cd-b08b-f3b78f5c3dba"
+      },
+      "reason": "Pulling",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:58Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "bad-probe",
+        "namespace": "configerror",
+        "resourceVersion": "968",
+        "uid": "da68156b-6959-4717-b12b-53986a491164"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:58Z",
+      "message": "Successfully pulled image \"busybox:1.36\" in 2.872s (4.758s including waiting). Image size: 1906887 bytes.",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:58Z",
+        "name": "bad-probe.18f1c792a67d2132",
+        "namespace": "configerror",
+        "resourceVersion": "1316",
+        "uid": "0ba26694-e3f1-4150-a2d1-ba8ee6072975"
+      },
+      "reason": "Pulled",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:58Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "bad-probe",
+        "namespace": "configerror",
+        "resourceVersion": "968",
+        "uid": "da68156b-6959-4717-b12b-53986a491164"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:58Z",
+      "message": "Container created",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:59Z",
+        "name": "bad-probe.18f1c792a8363a6b",
+        "namespace": "configerror",
+        "resourceVersion": "1317",
+        "uid": "9d985154-69fb-41ed-b84d-9160fca6dfa9"
+      },
+      "reason": "Created",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:59Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "bad-probe",
+        "namespace": "configerror",
+        "resourceVersion": "968",
+        "uid": "da68156b-6959-4717-b12b-53986a491164"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:05:59Z",
+      "message": "Container started",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:59Z",
+        "name": "bad-probe.18f1c792b4dcb4e0",
+        "namespace": "configerror",
+        "resourceVersion": "1322",
+        "uid": "0ffa2fc8-bd23-42aa-8bd1-eaa55b237c5c"
+      },
+      "reason": "Started",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 206,
+      "eventTime": null,
+      "firstTimestamp": "2026-12-16T16:05:59Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "fieldPath": "spec.containers{app}",
+        "kind": "Pod",
+        "name": "bad-probe",
+        "namespace": "configerror",
+        "resourceVersion": "968",
+        "uid": "da68156b-6959-4717-b12b-53986a491164"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-12-16T16:16:01Z",
+      "message": "Readiness probe failed: ",
+      "metadata": {
+        "creationTimestamp": "2026-12-16T16:05:59Z",
+        "name": "bad-probe.18f1c792b8ce3842",
+        "namespace": "configerror",
+        "resourceVersion": "2812",
+        "uid": "fed3e5e9-44cb-47be-88ed-cf310aac9cc2"
+      },
+      "reason": "Unhealthy",
+      "reportingComponent": "kubelet",
+      "reportingInstance": "kli-test-worker2",
+      "source": {
+        "component": "kubelet",
+        "host": "kli-test-worker2"
+      },
+      "type": "Warning"
+    }
+  ],
+  "kind": "List",
+  "metadata": {
+    "resourceVersion": ""
+  }
+}

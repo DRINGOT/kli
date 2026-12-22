@@ -1,0 +1,5 @@
+title=GKE: أنهي الـ Pod بسبب إيقاف العقدة (استباق VM من نوع Spot / preemptible)
+summary=أوقفت العقدة {node} وأنهى kubelet هذا الـ Pod. في مجموعات عقد Spot و preemptible يستطيع Compute Engine استرداد VM في أي وقت بإشعار مسبق مدته نحو 30 ثانية.
+cause=كان الـ Pod يعمل على عقدة Spot / preemptible استبقها Compute Engine
+cause=أزيلت العقدة بسبب ترقية أو إصلاح أو تقليص (scale-down)
+cause=كانت كل النسخ المتماثلة على سعة Spot: لا PodDisruptionBudget ولا مجموعة احتياطية on-demand

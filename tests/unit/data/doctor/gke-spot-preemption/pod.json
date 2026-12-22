@@ -1,0 +1,52 @@
+{
+  "_note": "handwritten; ASSUMPTION: GKE message text written from memory of the GKE docs, verify on a real cluster",
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "name": "worker-66d9c7b5f4-zz9x8",
+    "namespace": "batch",
+    "labels": {}
+  },
+  "spec": {
+    "containers": [
+      {
+        "name": "app",
+        "image": "busybox:1.36"
+      }
+    ],
+    "serviceAccountName": "default",
+    "nodeName": "gke-prod-spot-pool-5678-wxyz"
+  },
+  "status": {
+    "phase": "Failed",
+    "containerStatuses": [
+      {
+        "name": "app",
+        "image": "busybox:1.36",
+        "ready": false,
+        "restartCount": 0,
+        "state": {
+          "terminated": {
+            "reason": "Error",
+            "exitCode": 143
+          }
+        },
+        "lastState": {}
+      }
+    ],
+    "conditions": [
+      {
+        "type": "Ready",
+        "status": "False",
+        "reason": "ContainersNotReady",
+        "message": "containers with unready status: [app]"
+      },
+      {
+        "type": "PodScheduled",
+        "status": "True"
+      }
+    ],
+    "reason": "Terminated",
+    "message": "Pod was terminated in response to imminent node shutdown."
+  }
+}

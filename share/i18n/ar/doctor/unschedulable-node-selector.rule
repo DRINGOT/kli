@@ -1,0 +1,5 @@
+title=Unschedulable: لا توجد عقدة تطابق nodeSelector / node affinity الخاص بالـ Pod
+summary=يطلب الـ Pod تسميات عقد (nodeSelector أو affinity) لا تحملها أي عقدة قابلة للجدولة.
+cause=خطأ إملائي في مفتاح أو قيمة التسمية في nodeSelector / affinity
+cause=مجموعة العقد (node pool) المستهدفة غير موجودة، أو مخفضة إلى الصفر، أو عقدها لا تحمل التسمية
+cause=لا يمكن تحقيق pod (anti-)affinity المطلوب مع الـ Pods الحالية

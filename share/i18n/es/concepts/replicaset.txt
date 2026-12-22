@@ -1,0 +1,8 @@
+ReplicaSet (rs) · apps/v1
+
+Mantiene en ejecución un número fijo de pods idénticos, seleccionados por
+etiquetas. Normalmente no lo gestionas tú: un Deployment crea un
+ReplicaSet por revisión y los escala hacia arriba y hacia abajo en un rollout.
+
+Fíjate en: DESIRED frente a READY; las revisiones antiguas quedan a 0 para los rollbacks.
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/

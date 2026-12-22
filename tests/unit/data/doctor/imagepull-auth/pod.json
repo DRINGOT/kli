@@ -1,0 +1,50 @@
+{
+  "_note": "handwritten",
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "name": "private",
+    "namespace": "shop",
+    "labels": {}
+  },
+  "spec": {
+    "containers": [
+      {
+        "name": "app",
+        "image": "registry.example.com/team/api:1.4.2"
+      }
+    ],
+    "serviceAccountName": "default",
+    "nodeName": "kli-test-worker"
+  },
+  "status": {
+    "phase": "Pending",
+    "containerStatuses": [
+      {
+        "name": "app",
+        "image": "busybox:1.36",
+        "ready": false,
+        "restartCount": 0,
+        "state": {
+          "waiting": {
+            "reason": "ErrImagePull",
+            "message": "failed to pull and unpack image \"registry.example.com/team/api:1.4.2\": failed to resolve reference \"registry.example.com/team/api:1.4.2\": pull access denied, repository does not exist or may require authorization: server message: insufficient_scope: authorization failed"
+          }
+        },
+        "lastState": {}
+      }
+    ],
+    "conditions": [
+      {
+        "type": "Ready",
+        "status": "False",
+        "reason": "ContainersNotReady",
+        "message": "containers with unready status: [app]"
+      },
+      {
+        "type": "PodScheduled",
+        "status": "True"
+      }
+    ]
+  }
+}

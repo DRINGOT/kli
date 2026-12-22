@@ -1,0 +1,8 @@
+ConfigMap (cm) · v1
+
+以键值对形式保存的非机密配置，Pod 将其作为环境变量
+或卷中的文件来使用。它让配置独立于
+容器镜像之外。
+
+关注：缺少 ConfigMap 或其中的键会阻止 Pod 启动（CreateContainerConfigError）。
+Docs: https://kubernetes.io/docs/concepts/configuration/configmap/

@@ -1,0 +1,55 @@
+{
+  "_note": "handwritten",
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "name": "badcmd",
+    "namespace": "shop",
+    "labels": {}
+  },
+  "spec": {
+    "containers": [
+      {
+        "name": "app",
+        "image": "busybox:1.36"
+      }
+    ],
+    "serviceAccountName": "default",
+    "nodeName": "kli-test-worker"
+  },
+  "status": {
+    "phase": "Running",
+    "containerStatuses": [
+      {
+        "name": "app",
+        "image": "busybox:1.36",
+        "ready": false,
+        "restartCount": 3,
+        "state": {
+          "waiting": {
+            "reason": "CrashLoopBackOff",
+            "message": "back-off 40s restarting failed container=app pod=badcmd_shop(0000)"
+          }
+        },
+        "lastState": {
+          "terminated": {
+            "reason": "StartError",
+            "exitCode": 128
+          }
+        }
+      }
+    ],
+    "conditions": [
+      {
+        "type": "Ready",
+        "status": "False",
+        "reason": "ContainersNotReady",
+        "message": "containers with unready status: [app]"
+      },
+      {
+        "type": "PodScheduled",
+        "status": "True"
+      }
+    ]
+  }
+}

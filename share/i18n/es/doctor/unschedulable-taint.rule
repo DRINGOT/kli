@@ -1,0 +1,5 @@
+title=Unschedulable: los nodos tienen taints que este pod no tolera
+summary=Los nodos están reservados por taints y el pod no tiene la toleration correspondiente. Los nodos del control plane siempre cuentan aquí, así que lee primero los otros motivos del mensaje del scheduler.
+cause=Al pod le falta una toleration para un node pool dedicado (spot, GPU, taint de equipo)
+cause=Los nodos están acordonados o NotReady (node.kubernetes.io/unschedulable, not-ready, unreachable)
+cause=Solo quedan nodos con taints porque los que no tienen están llenos

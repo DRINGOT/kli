@@ -1,0 +1,8 @@
+Service (svc) · v1
+
+位于一组不断变化的 Pod 之前的稳定名称和虚拟 IP，Pod 由标签
+选择算符选出。类型：ClusterIP（集群内部）、
+NodePort、LoadBalancer（外部）、ExternalName（DNS 别名）。
+
+关注：选择算符必须匹配 Pod 标签，否则没有端点。
+Docs: https://kubernetes.io/docs/concepts/services-networking/service/

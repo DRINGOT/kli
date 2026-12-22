@@ -1,0 +1,5 @@
+title=PVC Pending：等待第一个使用它的 Pod（WaitForFirstConsumer）
+summary=StorageClass {storageclass} 采用延迟绑定：只有当挂载 {pvc} 的 Pod 被调度时才会创建卷。对于未被使用的申领，这是预期行为。
+cause=目前还没有 Pod 挂载此申领（在创建这样的 Pod 之前属于正常情况）
+cause=挂载它的 Pod 本身无法调度，因此卷永远不会被制备
+cause=该申领是遗留下来的，已没有任何组件使用

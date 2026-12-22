@@ -1,0 +1,5 @@
+title=Liveness Probeが失敗: kubeletがコンテナを再起動し続けている
+summary=コンテナ {container} は、Liveness (またはStartup) Probeが失敗するため、強制終了と再起動を繰り返しています。
+cause=アプリケーションの起動が遅く、startupProbeがない / initialDelaySecondsが短すぎる
+cause=Probeの対象ポートまたはパスが誤っている
+cause=負荷がかかるとアプリケーションが本当にハングまたはデッドロックしている (Probeは正しく役目を果たしている)

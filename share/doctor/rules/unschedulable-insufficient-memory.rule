@@ -1,0 +1,15 @@
+id=unschedulable-insufficient-memory
+title=Unschedulable: insufficient memory on the nodes
+priority=61
+match_kind=pod
+match_condition=^PodScheduled=False:Unschedulable
+match_message=Insufficient memory
+summary=No node has enough unreserved memory for the requests of this pod. Scheduling uses requests, not real usage.
+cause=The memory request of the pod is larger than what any node has left (or larger than a whole node)
+cause=The cluster is full: other pods already reserve the memory
+cause=No autoscaler, or the autoscaler cannot add a node big enough
+command=kubectl get pod {pod} -n {ns} -o jsonpath='{range .spec.containers[*]}{.name}{"\t"}{.resources.requests}{"\n"}{end}'
+command=kubectl describe nodes
+command=kubectl top nodes
+command=kubectl get events -n {ns} --field-selector involvedObject.name={pod}
+learn_more=https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/

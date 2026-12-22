@@ -1,0 +1,8 @@
+DaemonSet (ds) · apps/v1
+
+在每个节点（或每个匹配选择算符的节点）上运行一个 Pod 副本。
+用于节点级代理：日志收集器、监控、网络插件。
+新节点会自动获得该 Pod。
+
+关注：DESIRED 与 READY；kubectl drain 需要 --ignore-daemonsets。
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/daemonset/

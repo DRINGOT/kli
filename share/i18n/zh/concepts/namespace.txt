@@ -1,0 +1,8 @@
+Namespace (ns) · v1 (命名空间)
+
+单个集群内的命名作用域：名称在每个命名空间内唯一，
+RBAC、配额和网络策略通常按命名空间应用。
+Node 和 PersistentVolume 不属于任何命名空间。
+
+关注：kubectl -n <namespace>；删除命名空间会删除其中的所有内容。
+Docs: https://kubernetes.io/docs/concepts/overview/working-with-objects/namespaces/

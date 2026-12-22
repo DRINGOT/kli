@@ -1,0 +1,59 @@
+{
+  "_note": "handwritten; ASSUMPTION: GKE message text written from memory of the GKE docs, verify on a real cluster",
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "name": "store-v1-7f6d5c4b3-neg01",
+    "namespace": "shop",
+    "labels": {}
+  },
+  "spec": {
+    "containers": [
+      {
+        "name": "app",
+        "image": "busybox:1.36"
+      }
+    ],
+    "serviceAccountName": "default",
+    "nodeName": "gke-prod-pool-a-1234-abcd"
+  },
+  "status": {
+    "phase": "Running",
+    "containerStatuses": [
+      {
+        "name": "app",
+        "image": "busybox:1.36",
+        "ready": true,
+        "restartCount": 0,
+        "state": {
+          "running": {
+            "startedAt": "2026-12-16T16:00:00Z"
+          }
+        },
+        "lastState": {}
+      }
+    ],
+    "conditions": [
+      {
+        "type": "cloud.google.com/load-balancer-neg-ready",
+        "status": "False",
+        "reason": "LoadBalancerNegNotReady",
+        "message": "Waiting for pod to become healthy in at least one of the NEG(s): [k8s1-1a2b3c4d-shop-store-v1-8080-5e6f7a8b]"
+      },
+      {
+        "type": "Ready",
+        "status": "False",
+        "reason": "ReadinessGatesNotReady",
+        "message": "the status of pod readiness gate \"cloud.google.com/load-balancer-neg-ready\" is not \"True\", but False"
+      },
+      {
+        "type": "ContainersReady",
+        "status": "True"
+      },
+      {
+        "type": "PodScheduled",
+        "status": "True"
+      }
+    ]
+  }
+}

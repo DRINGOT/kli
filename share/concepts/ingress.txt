@@ -1,0 +1,8 @@
+Ingress (ing) · networking.k8s.io/v1
+
+HTTP(S) routing rules from outside the cluster to Services: host,
+path and TLS. It does nothing alone: an ingress controller must run
+in the cluster and watch the Ingress objects of its class.
+
+Look at: CLASS, HOSTS, ADDRESS (empty = no controller picked it up).
+Docs: https://kubernetes.io/docs/concepts/services-networking/ingress/

@@ -1,0 +1,13 @@
+{
+  "_note": "handwritten",
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "type": "Warning",
+      "reason": "BackOff",
+      "count": 9,
+      "message": "Back-off restarting failed container app in pod api-arm-6b7c8d9f5-arch1_shop(0000)"
+    }
+  ]
+}

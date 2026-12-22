@@ -1,0 +1,89 @@
+{
+  "apiVersion": "v1",
+  "items": [
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-01-01T10:05:00Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Node",
+        "name": "gke-cl-pool-b-1a2b3c4d-q2w3",
+        "namespace": "gke-spot"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-01-01T10:05:00Z",
+      "message": "Node gke-cl-pool-b-1a2b3c4d-q2w3 status is now: NodeReady",
+      "metadata": {
+        "annotations": {},
+        "name": "spot-node-ready",
+        "namespace": "gke-spot"
+      },
+      "reason": "NodeReady",
+      "reportingComponent": "",
+      "reportingInstance": "",
+      "source": {
+        "component": "kubelet",
+        "host": "gke-cl-pool-b-1a2b3c4d-q2w3"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-01-01T10:02:00Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Node",
+        "name": "gke-cl-pool-b-1a2b3c4d-x7k9",
+        "namespace": "gke-spot"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-01-01T10:02:00Z",
+      "message": "Node gke-cl-pool-b-1a2b3c4d-x7k9 event: Removing Node gke-cl-pool-b-1a2b3c4d-x7k9 from Controller",
+      "metadata": {
+        "annotations": {},
+        "name": "spot-node-removed",
+        "namespace": "gke-spot"
+      },
+      "reason": "RemovingNode",
+      "reportingComponent": "",
+      "reportingInstance": "",
+      "source": {
+        "component": "node-controller"
+      },
+      "type": "Normal"
+    },
+    {
+      "apiVersion": "v1",
+      "count": 1,
+      "eventTime": null,
+      "firstTimestamp": "2026-01-01T10:00:00Z",
+      "involvedObject": {
+        "apiVersion": "v1",
+        "kind": "Node",
+        "name": "gke-cl-pool-b-1a2b3c4d-x7k9",
+        "namespace": "gke-spot"
+      },
+      "kind": "Event",
+      "lastTimestamp": "2026-01-01T10:00:00Z",
+      "message": "Shutdown manager detected shutdown event",
+      "metadata": {
+        "annotations": {},
+        "name": "spot-node-shutdown",
+        "namespace": "gke-spot"
+      },
+      "reason": "Shutdown",
+      "reportingComponent": "",
+      "reportingInstance": "",
+      "source": {
+        "component": "kubelet",
+        "host": "gke-cl-pool-b-1a2b3c4d-x7k9"
+      },
+      "type": "Normal"
+    }
+  ],
+  "kind": "List"
+}

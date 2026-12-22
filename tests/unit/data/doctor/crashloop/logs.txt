@@ -1,0 +1,2 @@
+boot: starting
+FATAL: DATABASE_URL is not set

@@ -1,0 +1,13 @@
+id=container-exited
+title=Container exited with an error (non-zero exit code)
+priority=35
+match_kind=pod|job
+match_status=^Error$
+summary=Container {container} ended with a non-zero exit code. What it printed before exiting is the best lead.
+cause=The application failed (unhandled error, bad arguments, missing configuration): read the logs
+cause=A dependency was unreachable when the process started
+cause=The process received SIGTERM / SIGKILL (exit code 143 / 137) during a rollout, eviction or node shutdown
+command=kubectl logs {pod} -n {ns} -c {container} --tail=100
+command=kubectl logs {pod} -n {ns} -c {container} --previous --tail=100
+command=kubectl describe pod {pod} -n {ns}
+learn_more=https://kubernetes.io/docs/tasks/debug/debug-application/determine-reason-pod-failure/

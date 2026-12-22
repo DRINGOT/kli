@@ -1,0 +1,58 @@
+# KLI configuration: copy to ~/.config/kli/config
+# Plain key=value. The file is parsed, never executed. Unknown keys are ignored.
+
+# --- Prod safety ---
+# Contexts matching these globs (comma-separated, case-insensitive) are "prod":
+# red banner on every screen, typed-name confirmation on destructive actions.
+prod_patterns=*prod*,*-live
+
+# Contexts where every mutating action is hidden and refused.
+readonly_contexts=
+
+# After this many minutes on a prod context, propose switching to safe_context.
+prod_session_minutes=
+safe_context=
+
+# Where executed commands are logged (default: ~/.local/state/kli/audit.log).
+audit_log=
+
+# --- Behaviour ---
+# Shell tried first by `kli exec` (default: bash, then sh).
+shell=
+# Image used by `kli debug`.
+debug_image=busybox
+# Auto-refresh period of live screens, in seconds.
+refresh_interval=15
+# Explain each command before running it: on | off (ctrl+l toggles it).
+learn=off
+# Date and time on the frame of every screen: on | off.
+clock=on
+# TTL in seconds for cached api-resources, CRD lookups and gcloud results.
+cache_ttl=300
+# Interface language: auto (from LANG) | en | fr | es | zh | ja | ar.
+# `kli lang` or Session › Language writes this line.
+lang=auto
+
+# --- GKE ---
+# Only needed when the context name is not gke_<project>_<location>_<cluster>.
+gke_project=
+gke_location=
+gke_cluster=
+# Timeout for each (read-only) gcloud call, in seconds.
+gcloud_timeout=20
+
+# --- Cost ---
+# metrics-server samples taken by `kli waste`, and seconds between them.
+waste_samples=1
+waste_interval=5
+# Right-sizing headroom applied to observed usage.
+headroom=1.3
+# Pricing table: share/pricing/gke-<region>.tsv (override in ~/.config/kli/pricing/).
+pricing_region=europe-west4
+# A Deployment at 0 replicas for longer than this is reported as idle.
+idle_days=7
+# Currency asked from the price catalog by `kli cost --update-prices` (USD, EUR, GBP, ...).
+# Empty: USD, and no warning when the table is in another currency.
+currency=
+# Pod label used by `kli cost --by label` (for example team, or app.kubernetes.io/part-of).
+cost_label=

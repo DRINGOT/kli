@@ -1,0 +1,607 @@
+#!/usr/bin/env bash
+# kli-logs - Pod and workload logs: previous, multi-pod, time window, search
+
+[[ -n "${KLI_SOURCE_ONLY:-}" && -n "${SCRIPT_DIR:-}" ]] || SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+
+CONTAINERS_HEADER=$'CONTAINER\tSTATE\tRESTARTS\tREADY'
+LOGS_TAB=$'\t'
+
+logs_has_jq() { [[ "${KLI_NO_JQ:-0}" != "1" ]] && has_jq; }
+
+# --- PURE HELPERS ---
+# kubectl --since takes Go durations (s/m/h only). Days are accepted here and
+# converted. Prints the normalized value; returns 1 when invalid.
+logs_normalize_since() {
+    local v
+    v=$(printf '%s' "$1" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    if [[ "$v" =~ ^([0-9]+)d$ ]]; then
+        v="$(( 10#${BASH_REMATCH[1]} * 24 ))h"
+    fi
+    [[ "$v" =~ ^([0-9]+[smh])+$ ]] || return 1
+    # "0m" would mean "no window" to kubectl and silently return everything.
+    [[ "$v" =~ [1-9] ]] || return 1
+    printf '%s' "$v"
+}
+
+# Pod JSON on stdin -> CONTAINER \t STATE \t RESTARTS \t READY.
+# Regular containers first (the default pick), then init:, then ephemeral:.
+# Driven by the spec so containers without a status yet still show up.
+LOGS_CONTAINERS_JQ='
+def st($all; $n):
+  ([$all[] | select(.name == $n)] | first) as $s
+  | if $s == null then ["pending", 0, false]
+    else [ (if $s.state.running then "running"
+            elif $s.state.waiting then "waiting:" + ($s.state.waiting.reason // "unknown")
+            elif $s.state.terminated then "terminated:" + ($s.state.terminated.reason // "ExitCode:\($s.state.terminated.exitCode)")
+            else "pending" end),
+           ($s.restartCount // 0), ($s.ready // false) ] end;
+(.status.containerStatuses // []) as $cs
+| (.status.initContainerStatuses // []) as $is
+| (.status.ephemeralContainerStatuses // []) as $es
+| ( ((.spec.containers // [])[] | [.name] + st($cs; .name)),
+    ((.spec.initContainers // [])[] | ["init:" + .name] + st($is; .name)),
+    ((.spec.ephemeralContainers // [])[] | ["ephemeral:" + .name] + st($es; .name)) )
+| map(tostring) | join("\t")
+'
+
+logs_containers_from_json() { jq -r "$LOGS_CONTAINERS_JQ" 2>/dev/null; }
+
+# jq-less variant: statuses only, so a container that has no status yet is
+# missing from the list.
+LOGS_CONTAINERS_JSONPATH='{range .status.containerStatuses[*]}{.name}{"\t"}{.state.running.startedAt}{"|"}{.state.waiting.reason}{"|"}{.state.terminated.reason}{"\t"}{.restartCount}{"\t"}{.ready}{"\n"}{end}{range .status.initContainerStatuses[*]}init:{.name}{"\t"}{.state.running.startedAt}{"|"}{.state.waiting.reason}{"|"}{.state.terminated.reason}{"\t"}{.restartCount}{"\t"}{.ready}{"\n"}{end}{range .status.ephemeralContainerStatuses[*]}ephemeral:{.name}{"\t"}{.state.running.startedAt}{"|"}{.state.waiting.reason}{"|"}{.state.terminated.reason}{"\t"}{.restartCount}{"\t"}{.ready}{"\n"}{end}'
+
+logs_containers_from_jsonpath() {
+    awk -F'\t' -v OFS='\t' '
+    NF >= 4 {
+        split($2, s, "|")
+        state = s[1] != "" ? "running" : s[2] != "" ? "waiting:" s[2] : s[3] != "" ? "terminated:" s[3] : "pending"
+        print $1, state, $3, $4
+    }'
+}
+
+# logs_containers NS POD: one kubectl call.
+logs_containers() {
+    if logs_has_jq; then
+        kubectl get pod "$2" -n "$1" -o json 2>/dev/null | logs_containers_from_json
+    else
+        local rows
+        rows=$(kubectl get pod "$2" -n "$1" -o "jsonpath=$LOGS_CONTAINERS_JSONPATH" 2>/dev/null | logs_containers_from_jsonpath)
+        if [[ -z "$rows" ]]; then
+            # Not scheduled yet: no status at all, fall back to the spec names.
+            rows=$(kubectl get pod "$2" -n "$1" 2>/dev/null \
+                -o 'jsonpath={range .spec.containers[*]}{.name}{"\tpending\t0\tfalse\n"}{end}{range .spec.initContainers[*]}init:{.name}{"\tpending\t0\tfalse\n"}{end}')
+        fi
+        [[ -n "$rows" ]] && printf '%s\n' "$rows"
+    fi
+}
+
+# "init:setup" -> "setup": what kubectl -c expects.
+logs_container_name() {
+    local c="$1"
+    c="${c#init:}"; c="${c#ephemeral:}"
+    printf '%s' "$c"
+}
+
+# Container rows on stdin, optional container name as $1 (default: first row).
+# previous = the container has crashed and is not back up: the interesting
+# output is in the dead instance, the live one has nothing yet.
+logs_default_mode() {
+    awk -F'\t' -v c="${1:-}" '
+        (c == "" && NR == 1) || $1 == c { print (($3 + 0 > 0 && $4 != "true") ? "previous" : "current"); f = 1; exit }
+        END { if (!f) print "current" }'
+}
+
+# deployments/x, deploy/x, deployment.apps/x -> canonical "deployments x".
+logs_workload_parse() {
+    local kind="${1%%/*}" name="${1#*/}"
+    [[ "$1" == */* && -n "$name" ]] || return 1
+    kind=$(printf '%s' "${kind%%.*}" | tr '[:upper:]' '[:lower:]')
+    case "$kind" in
+        deploy|deployment|deployments)    kind="deployments" ;;
+        sts|statefulset|statefulsets)     kind="statefulsets" ;;
+        ds|daemonset|daemonsets)          kind="daemonsets" ;;
+        rs|replicaset|replicasets)        kind="replicasets" ;;
+        ro|rollout|rollouts)              kind="rollouts" ;;   # Argo Rollouts: same selector shape
+        job|jobs)                         kind="jobs" ;;
+        po|pod|pods)                      kind="pods" ;;
+        *) return 1 ;;
+    esac
+    printf '%s %s' "$kind" "$name"
+}
+
+# {"app":"chatty","tier":"web"} (jsonpath map output) -> app=chatty,tier=web
+logs_labels_to_selector() {
+    sed -e 's/^map\[//; s/\]$//' -e 's/[{}"]//g' -e 's/:/=/g' | tr -d '\n'
+}
+
+# The workload's own selector, not `kubectl logs deploy/x` which follows a
+# single pod.
+logs_workload_selector() {
+    kubectl get "$2" "$3" -n "$1" -o 'jsonpath={.spec.selector.matchLabels}' 2>/dev/null | logs_labels_to_selector
+}
+
+logs_color() {
+    local palette=("$CY" "$Y" "$G" "$BL" "$R" "$(printf '\033[35m')")
+    printf '%s' "${palette[$(( $1 % ${#palette[@]} ))]}"
+}
+
+# --- STREAMS ---
+# Every child (kubectl and its prefixer) is tracked: bash starts background
+# jobs with SIGINT ignored, so Ctrl+C alone would leave them running.
+LOGS_PIDS=()
+LOGS_TMP=""
+LOGS_ARGS=()
+LOGS_INT=0
+
+logs_stop() {
+    local p
+    for p in "${LOGS_PIDS[@]}"; do kill "$p" 2>/dev/null; done
+}
+
+logs_cleanup() {
+    logs_stop
+    [[ -n "$LOGS_TMP" && -d "$LOGS_TMP" ]] && rm -rf "$LOGS_TMP"
+    LOGS_TMP=""
+}
+
+logs_tmp() {
+    [[ -n "$LOGS_TMP" && -d "$LOGS_TMP" ]] && return 0
+    LOGS_TMP=$(mktemp -d) || return 1
+}
+
+# logs_multi_follow COLOR NS POD...: one `kubectl logs` per pod, merged live.
+# kubectl writes to a FIFO read by awk, so both PIDs are direct children and
+# each line reaches stdout in a single write.
+logs_multi_follow() {
+    local color="$1" ns="$2" i=0 pod fifo prefix
+    shift 2
+    logs_tmp || return 1
+    for pod in "$@"; do
+        fifo="$LOGS_TMP/f$i"
+        mkfifo "$fifo" 2>/dev/null || continue
+        prefix="[$pod] "
+        [[ "$color" == "1" ]] && prefix="$(logs_color "$i")[$pod]${NC} "
+        awk -v p="$prefix" '{ print p $0; fflush() }' < "$fifo" &
+        LOGS_PIDS+=($!)
+        kubectl logs "$pod" -n "$ns" -f "${LOGS_ARGS[@]}" > "$fifo" 2>/dev/null &
+        LOGS_PIDS+=($!)
+        i=$((i + 1))
+    done
+    # Returns early when a trapped signal arrives; the second wait reaps.
+    wait
+    [[ "$LOGS_INT" == "1" ]] && wait
+    return 0
+}
+
+# logs_collect NS POD...: finite fetch, merged chronologically.
+# Output: TIMESTAMP \t POD \t LINE
+logs_collect() {
+    local ns="$1" i=0 pod
+    shift
+    logs_tmp || return 1
+    for pod in "$@"; do
+        kubectl logs "$pod" -n "$ns" --timestamps "${LOGS_ARGS[@]}" > "$LOGS_TMP/c$i" 2>/dev/null &
+        LOGS_PIDS+=($!)
+        printf '%s\n' "$pod" > "$LOGS_TMP/n$i"
+        i=$((i + 1))
+    done
+    wait
+    [[ "$LOGS_INT" == "1" ]] && return 130
+    i=0
+    for pod in "$@"; do
+        awk -v p="$pod" -v OFS='\t' '{
+            sp = index($0, " ")
+            if (sp == 0) print $0, p, ""; else print substr($0, 1, sp - 1), p, substr($0, sp + 1)
+        }' "$LOGS_TMP/c$i"
+        i=$((i + 1))
+    done | sort -s -t "$LOGS_TAB" -k1,1
+}
+
+# Collected rows on stdin -> printable lines.
+# logs_format PREFIX(0/1) COLOR(0/1) TIME(0/1)
+logs_format() {
+    awk -F'\t' -v prefix="$1" -v color="$2" -v time="$3" -v D="$D" -v NC="$NC" \
+        -v c0="$CY" -v c1="$Y" -v c2="$G" -v c3="$BL" -v c4="$R" -v c5="$(printf '\033[35m')" '
+    BEGIN { pal[0] = c0; pal[1] = c1; pal[2] = c2; pal[3] = c3; pal[4] = c4; pal[5] = c5 }
+    {
+        line = $3; for (i = 4; i <= NF; i++) line = line "\t" $i
+        out = ""
+        if (time == 1) { t = substr($1, 12, 8); out = (color == 1 ? D t NC : t) " " }
+        if (prefix == 1) {
+            if (!($2 in idx)) idx[$2] = n++
+            out = out (color == 1 ? pal[idx[$2] % 6] "[" $2 "]" NC : "[" $2 "]") " "
+        }
+        print out line
+    }'
+}
+
+# While the kubelet swaps containers on a restart it answers this, with exit
+# status 0, instead of the previous instance's output.
+logs_is_transient() {
+    grep -q '^unable to retrieve container logs for ' "$1" 2>/dev/null
+}
+
+[[ -n "${KLI_SOURCE_ONLY:-}" ]] && return 0 2>/dev/null
+
+# --- ARGUMENTS ---
+NAMESPACE=""; POD=""; WORKLOAD=""; SELECTOR=""; CONTAINER=""; QUERY=""
+PREVIOUS=0; WINDOW=0; SINCE=""; SEARCH=0; FOLLOW=1; EMBEDDED=0; OUT=""; TAIL=""; SUBMODE=""; TIMESTAMPS=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -n|--namespace)  NAMESPACE="${2:-}"; shift 2 ;;
+        --pod)           POD="${2:-}"; shift 2 ;;
+        --workload)      WORKLOAD="${2:-}"; shift 2 ;;
+        --selector|-l)   SELECTOR="${2:-}"; shift 2 ;;
+        --container|-c)  CONTAINER="${2:-}"; shift 2 ;;
+        --previous|-p)   PREVIOUS=1; shift ;;
+        --since)         SINCE="${2:-}"; shift 2 ;;
+        --since=*)       SINCE="${1#--since=}"; shift ;;
+        --tail)          TAIL="${2:-}"; shift 2 ;;
+        --search)        SEARCH=1; shift ;;
+        --no-follow)     FOLLOW=0; shift ;;
+        --timestamps)    TIMESTAMPS=1; shift ;;
+        --embedded)      EMBEDDED=1; shift ;;
+        --plain)         OUT="plain"; shift ;;
+        --list)          OUT="list"; shift ;;
+        --containers)    SUBMODE="containers"; POD="${2:-}"; shift 2 ;;
+        --default-mode)  SUBMODE="default-mode"; POD="${2:-}"; shift 2 ;;
+        -*) shift ;;
+        *)  QUERY="$1"; shift ;;
+    esac
+done
+if [[ -z "$NAMESPACE" ]]; then
+    NAMESPACE=$(kubectl config view --minify -o 'jsonpath={..namespace}' 2>/dev/null)
+    NAMESPACE="${NAMESPACE:-default}"
+fi
+INTERACTIVE=0
+[[ -z "$OUT" && -t 0 && -t 1 ]] && INTERACTIVE=1
+[[ -z "$OUT" && "$INTERACTIVE" == "0" ]] && OUT="plain"
+
+die() { echo -e "${R}${ICON_ERR}${NC} $*" >&2; exit "${DIE_RC:-2}"; }
+
+# Standalone interactive runs hand control back to the main menu; embedded
+# and scripted runs just report the status.
+finish() {
+    local rc="${1:-0}"
+    logs_cleanup
+    if [[ "$EMBEDDED" == "1" || "$INTERACTIVE" == "0" ]]; then
+        exit "$rc"
+    fi
+    kli_pause
+    exec "$SCRIPT_DIR/kli"
+}
+
+if [[ -n "$SINCE" ]]; then
+    NORM=$(logs_normalize_since "$SINCE") || die "Invalid --since '$SINCE' (examples: 90s, 5m, 1h, 6h, 2d)."
+    SINCE="$NORM"
+fi
+if [[ -n "$TAIL" && ! "$TAIL" =~ ^[0-9]+$ ]]; then
+    die "Invalid --tail '$TAIL' (expected a number of lines)."
+fi
+
+# --- SUB-MODES (picker data, shared with kli-exec and kli-debug) ---
+if [[ "$SUBMODE" == "containers" ]]; then
+    [[ -z "$POD" ]] && die "--containers needs a pod name."
+    ROWS=$(logs_containers "$NAMESPACE" "$POD")
+    printf '%s\n' "$CONTAINERS_HEADER"
+    [[ -n "$ROWS" ]] && printf '%s\n' "$ROWS"
+    exit 0
+elif [[ "$SUBMODE" == "default-mode" ]]; then
+    [[ -z "$POD" ]] && die "--default-mode needs a pod name."
+    logs_containers "$NAMESPACE" "$POD" | logs_default_mode "$CONTAINER"
+    exit 0
+fi
+
+trap 'LOGS_INT=1; logs_stop' INT TERM HUP
+trap 'logs_cleanup' EXIT
+
+# --- TARGET ---
+pick_target() {
+    local list sel
+    LOGS_NAME_W=$(kli_name_width 78 24 60)
+    local kinds="deployments,statefulsets,daemonsets,pods"
+    kli_has_crd rollouts.argoproj.io && kinds="rollouts.argoproj.io,$kinds"
+    list=$(kubectl get "$kinds" -n "$NAMESPACE" --no-headers 2>/dev/null | \
+        awk -v w="$LOGS_NAME_W" '{
+            kind = $1; sub(/\/.*/, "", kind); sub(/\..*/, "", kind); name = $1; sub(/^[^\/]*\//, "", name)
+            # Pods: READY STATUS RESTARTS [(x ago)] AGE. Workloads: READY ... AGE.
+            if (kind == "pod") rest = sprintf("%-6s %-18s restarts %-4s %s", $2, $3, $4, $NF)
+            else if (kind == "daemonset") rest = sprintf("%-6s %-18s %-13s %s", $4 "/" $2, "", "", $NF)
+            else               rest = sprintf("%-6s %-18s %-13s %s", $2, "", "", $NF)
+            printf "%-11s %-" w "s  %s\n", (kind == "pod" ? "pod" : kind "s"), name, rest
+        }' | smart_color)
+    if [[ -z "$list" ]]; then
+        kli_clear; draw_status_bar "logs"
+        echo -e "\n  ${Y}${ICON_WARN}${NC} No pods or workloads found in ${B}$NAMESPACE${NC}."
+        finish 0
+    fi
+    sel=$(printf '%s\n' "$list" | fzf \
+        "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+        --header-label=" LOGS · $NAMESPACE " --input-label=" Pod or workload " \
+        --header "$(printf "  %-11s %-${LOGS_NAME_W}s  %-6s %-18s %-13s %s" KIND NAME READY STATUS RESTARTS AGE)" \
+        --border-label=" esc: return • a workload streams all of its pods " \
+        --query "$QUERY" \
+        --preview-window=down:8:border-top \
+        --preview "bash $SCRIPT_DIR/kli-engine preview {1} {2} $NAMESPACE")
+    [[ -z "$sel" ]] && { logs_cleanup; exit 0; }
+    QUERY=""
+    # shellcheck disable=SC2086
+    set -- $sel
+    if [[ "$1" == "pod" ]]; then POD="$2"; else WORKLOAD="$1/$2"; fi
+}
+
+if [[ "$INTERACTIVE" == "1" && -z "$POD$WORKLOAD$SELECTOR" ]]; then
+    kli_check_fzf || exit 1
+    pick_target
+fi
+
+PODS=(); TARGET_LABEL=""; MULTI=0
+if [[ -n "$POD" ]]; then
+    PODS=("$POD"); TARGET_LABEL="pod/$POD"
+elif [[ -n "$WORKLOAD" || -n "$SELECTOR" ]]; then
+    if [[ -n "$WORKLOAD" ]]; then
+        PARSED=$(logs_workload_parse "$WORKLOAD") || die "Unsupported workload '$WORKLOAD' (expected deployments/NAME, statefulsets/NAME, daemonsets/NAME, rollouts/NAME or jobs/NAME)."
+        W_KIND="${PARSED%% *}"; W_NAME="${PARSED#* }"
+        if [[ "$W_KIND" == "pods" ]]; then
+            POD="$W_NAME"; PODS=("$POD"); TARGET_LABEL="pod/$POD"
+        else
+            SELECTOR=$(logs_workload_selector "$NAMESPACE" "$W_KIND" "$W_NAME")
+            [[ -z "$SELECTOR" ]] && { DIE_RC=1; die "Cannot read the selector of $W_KIND/$W_NAME in $NAMESPACE (not found, no permission, or no matchLabels)."; }
+            TARGET_LABEL="$W_KIND/$W_NAME"
+        fi
+    fi
+    if [[ -z "$POD" ]]; then
+        MULTI=1
+        TARGET_LABEL="${TARGET_LABEL:-selector $SELECTOR}"
+        while IFS= read -r p; do
+            [[ -n "$p" ]] && PODS+=("${p#pod/}")
+        done < <(kubectl get pods -n "$NAMESPACE" -l "$SELECTOR" -o name 2>/dev/null | sort)
+        if [[ ${#PODS[@]} -eq 0 ]]; then
+            echo -e "${Y}${ICON_WARN}${NC} No pods match ${B}$SELECTOR${NC} in ${B}$NAMESPACE${NC}." >&2
+            finish 0
+        fi
+    fi
+else
+    die "Nothing to read: pass --pod, --workload kind/name or --selector (or run it in a terminal to pick)."
+fi
+
+# --- CONTAINER + MODE (interactive pickers) ---
+if [[ "$INTERACTIVE" == "1" ]]; then
+    kli_check_fzf || exit 1
+    C_ROWS=""
+    if [[ "$MULTI" == "0" ]]; then
+        C_ROWS=$(logs_containers "$NAMESPACE" "$POD")
+        if [[ -z "$CONTAINER" && $(printf '%s\n' "$C_ROWS" | grep -c .) -gt 1 ]]; then
+            C_SEL=$(printf '%s\n' "$C_ROWS" | \
+                awk -F'\t' '{ printf "%-36s %-34s restarts: %-4s ready: %s\n", $1, $2, $3, $4 }' | smart_color | fzf \
+                "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+                --header-label=" POD: $POD " --input-label=" Container " \
+                --header "$(printf '%-36s %s' CONTAINER STATE)")
+            [[ -z "$C_SEL" ]] && { logs_cleanup; exit 0; }
+            CONTAINER=$(printf '%s' "$C_SEL" | awk '{print $1}')
+        fi
+    fi
+
+    if [[ "$PREVIOUS" == "0" && "$SEARCH" == "0" && -z "$SINCE" && "$FOLLOW" == "1" ]]; then
+        if [[ "$MULTI" == "1" ]]; then
+            MODES=$(printf '%-9s  %s\n' \
+                "follow"   "Stream every pod live, lines prefixed with the pod name" \
+                "search"   "Pick a time window, load it and filter" \
+                "window"   "Stream from a time window" \
+                "previous" "Previous instance of every pod  (last crash)")
+        else
+            MODES=$(printf '%-9s  %s\n' \
+                "follow"   "Stream current logs  (tail 100, follow)" \
+                "previous" "Previous container instance  (last crash)" \
+                "search"   "Pick a time window, load it and filter" \
+                "window"   "Stream from a time window")
+            # F14: a crashed, not-ready container has its story in --previous.
+            if [[ "$(printf '%s\n' "$C_ROWS" | logs_default_mode "$CONTAINER")" == "previous" ]]; then
+                MODES=$(printf '%s\n' "$MODES" | awk '$1 == "previous" { print; next } { rest = rest $0 "\n" } END { printf "%s", rest }')
+            fi
+        fi
+        M_SEL=$(printf '%s\n' "$MODES" | fzf \
+            "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+            --header-label=" LOGS · $TARGET_LABEL${CONTAINER:+ · $CONTAINER} " --input-label=" Mode " \
+            --header "$(printf '%-9s  %s' MODE "WHAT IT READS")")
+        [[ -z "$M_SEL" ]] && { logs_cleanup; exit 0; }
+        case "${M_SEL%% *}" in
+            previous) PREVIOUS=1; FOLLOW=0 ;;
+            search)   SEARCH=1 ;;
+            window)   WINDOW=1 ;;
+        esac
+    fi
+
+    if [[ -z "$SINCE" && ( "$SEARCH" == "1" || "$WINDOW" == "1" ) ]]; then
+        W_SEL=$(printf '%-7s %s\n' "5m" "last 5 minutes" "1h" "last hour" "6h" "last 6 hours" \
+            "24h" "last 24 hours" "custom" "type a duration (90s, 45m, 3h, 2d)" "all" "everything the kubelet still has" | fzf \
+            "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+            --header-label=" LOGS · $TARGET_LABEL " --input-label=" Time window " \
+            --header "$(printf '%-7s %s' SINCE "HOW FAR BACK")")
+        [[ -z "$W_SEL" ]] && { logs_cleanup; exit 0; }
+        SINCE="${W_SEL%% *}"
+        if [[ "$SINCE" == "custom" ]]; then
+            echo -n "  Duration (90s, 45m, 3h, 2d): "
+            read -r SINCE
+            NORM=$(logs_normalize_since "$SINCE") || die "Invalid duration '$SINCE'."
+            SINCE="$NORM"
+        elif [[ "$SINCE" == "all" ]]; then
+            SINCE=""
+        fi
+    fi
+fi
+[[ "$SEARCH" == "1" || "$PREVIOUS" == "1" ]] && FOLLOW=0
+
+# --- KUBECTL ARGUMENTS ---
+C_NAME=$(logs_container_name "$CONTAINER")
+LOGS_ARGS=()
+[[ -n "$C_NAME" ]] && LOGS_ARGS+=(-c "$C_NAME")
+[[ "$PREVIOUS" == "1" ]] && LOGS_ARGS+=(--previous)
+if [[ -n "$SINCE" ]]; then
+    LOGS_ARGS+=("--since=$SINCE")
+    [[ -n "$TAIL" ]] && LOGS_ARGS+=("--tail=$TAIL")
+elif [[ -n "$TAIL" ]]; then
+    LOGS_ARGS+=("--tail=$TAIL")
+elif [[ "$FOLLOW" == "1" ]]; then
+    # Follow starts from recent context; finite reads return everything.
+    if [[ "$MULTI" == "1" ]]; then LOGS_ARGS+=(--tail=20); else LOGS_ARGS+=(--tail=100); fi
+fi
+
+# Same request without --previous: fallback while a restart is in progress.
+LOGS_CUR_ARGS=()
+for _a in "${LOGS_ARGS[@]}"; do
+    [[ "$_a" == "--previous" ]] || LOGS_CUR_ARGS+=("$_a")
+done
+
+filter() {
+    if [[ -n "$QUERY" ]]; then grep --line-buffered -i -F -- "$QUERY"; else cat; fi
+}
+
+# The single kubectl command equivalent to what the merged stream does: shown
+# to the user and written to the audit log.
+equivalent_cmd() {
+    local a=(kubectl logs -n "$NAMESPACE")
+    if [[ "$MULTI" == "1" ]]; then
+        a+=(-l "$SELECTOR" --prefix "--max-log-requests=${#PODS[@]}")
+    else
+        a+=("$POD")
+    fi
+    [[ "$FOLLOW" == "1" ]] && a+=(-f)
+    kli_cmdline "${a[@]}" "${LOGS_ARGS[@]}"
+}
+
+# --- NON-INTERACTIVE ---
+if [[ "$INTERACTIVE" == "0" ]]; then
+    RC=0
+    if [[ "$OUT" == "list" ]]; then
+        # fzf reload source for the search screen: colored, with time.
+        logs_collect "$NAMESPACE" "${PODS[@]}" | logs_format "$MULTI" 1 1
+    elif [[ "$FOLLOW" == "1" && "$MULTI" == "1" ]]; then
+        # No pipeline here: the streams must stay children of this shell or
+        # the INT trap could not reach them.
+        if [[ -n "$QUERY" ]]; then
+            logs_multi_follow 0 "$NAMESPACE" "${PODS[@]}" > >(filter)
+        else
+            logs_multi_follow 0 "$NAMESPACE" "${PODS[@]}"
+        fi
+    elif [[ "$FOLLOW" == "1" ]]; then
+        if [[ -n "$QUERY" ]]; then
+            kubectl logs "$POD" -n "$NAMESPACE" -f "${LOGS_ARGS[@]}" 2>/dev/null > >(filter) &
+        else
+            kubectl logs "$POD" -n "$NAMESPACE" -f "${LOGS_ARGS[@]}" 2>/dev/null &
+        fi
+        LOGS_PIDS+=($!)
+        wait
+        [[ "$LOGS_INT" == "1" ]] && wait
+    elif [[ "$MULTI" == "1" || "$TIMESTAMPS" == "1" ]]; then
+        logs_collect "$NAMESPACE" "${PODS[@]}" | logs_format "$MULTI" 0 "$TIMESTAMPS" | filter
+    else
+        logs_tmp || exit 1
+        # "Defaulted container ..." is a notice kubectl prints on stderr for
+        # multi-container pods: it is not a failure.
+        for _ in 1 2; do
+            ERR=$(kubectl logs "$POD" -n "$NAMESPACE" "${LOGS_ARGS[@]}" 2>&1 >"$LOGS_TMP/out" | grep -v '^Defaulted container' | head -n 1)
+            logs_is_transient "$LOGS_TMP/out" || break
+            sleep 2
+        done
+        if [[ "$PREVIOUS" == "1" ]] && logs_is_transient "$LOGS_TMP/out"; then
+            echo "kli-logs: previous instance not readable while the container restarts, showing the latest instance" >&2
+            ERR=$(kubectl logs "$POD" -n "$NAMESPACE" "${LOGS_CUR_ARGS[@]}" 2>&1 >"$LOGS_TMP/out" | grep -v '^Defaulted container' | head -n 1)
+        fi
+        if [[ -n "$ERR" ]]; then
+            RC=1
+            echo "kli-logs: no logs for $POD${C_NAME:+ ($C_NAME)}: ${ERR#Error from server (BadRequest): }" >&2
+        else
+            filter < "$LOGS_TMP/out"
+        fi
+    fi
+    kli_audit "$RC" "$(equivalent_cmd)"
+    [[ "$LOGS_INT" == "1" ]] && RC=130
+    logs_cleanup
+    exit "$RC"
+fi
+
+# --- INTERACTIVE: SEARCH ---
+if [[ "$SEARCH" == "1" ]]; then
+    logs_tmp || exit 1
+    BUF="$LOGS_TMP/search"
+    logs_collect "$NAMESPACE" "${PODS[@]}" | logs_format "$MULTI" 1 1 > "$BUF"
+    kli_audit 0 "$(equivalent_cmd)"
+    if [[ ! -s "$BUF" ]]; then
+        kli_clear; draw_status_bar "logs · $TARGET_LABEL"
+        echo -e "\n  ${Y}${ICON_WARN}${NC} No log lines${SINCE:+ in the last $SINCE} for ${B}$TARGET_LABEL${NC}."
+        finish 0
+    fi
+    RELOAD_ARGS=(-n "$NAMESPACE" --no-follow --list)
+    if [[ "$MULTI" == "1" ]]; then RELOAD_ARGS+=(--selector "$SELECTOR"); else RELOAD_ARGS+=(--pod "$POD"); fi
+    [[ -n "$CONTAINER" ]] && RELOAD_ARGS+=(--container "$CONTAINER")
+    [[ -n "$SINCE" ]] && RELOAD_ARGS+=(--since "$SINCE")
+    [[ -n "$TAIL" ]] && RELOAD_ARGS+=(--tail "$TAIL")
+    SEL=$(fzf < "$BUF" \
+        "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+        --no-sort --tac --exact -i --multi \
+        --header-label=" LOGS · $TARGET_LABEL · ${SINCE:-all} · $(wc -l < "$BUF" | tr -d ' ') lines " \
+        --input-label=" Search " --query "$QUERY" \
+        --header "$(if [[ "$MULTI" == "1" ]]; then echo "TIME     [POD] LINE   (newest first)"; else echo "TIME     LINE   (newest first)"; fi)" \
+        --border-label=" esc: return • tab: mark • enter: print marked • ctrl+r: reload • ctrl+f: follow live " \
+        --preview-window=down:4:border-top:wrap --preview 'printf "%s\n" {}' \
+        --bind "ctrl-r:reload(bash $SCRIPT_DIR/kli-logs $(kli_cmdline "${RELOAD_ARGS[@]}"))" \
+        --expect=ctrl-f)
+    KEY=$(printf '%s\n' "$SEL" | head -n 1)
+    LINES=$(printf '%s\n' "$SEL" | tail -n +2)
+    if [[ "$KEY" != "ctrl-f" ]]; then
+        [[ -z "$LINES" ]] && { logs_cleanup; exit 0; }
+        kli_clear; draw_status_bar "logs · $TARGET_LABEL"
+        echo
+        printf '%s\n' "$LINES"
+        finish 0
+    fi
+    # ctrl+f: keep the window as the starting point and go live.
+    FOLLOW=1; SEARCH=0
+fi
+
+# --- INTERACTIVE: STREAM / DUMP ---
+kli_clear
+draw_status_bar "logs · $TARGET_LABEL"
+RC=0
+if [[ "$MULTI" == "1" ]]; then
+    echo -e "${G}${ICON_ARROW}${NC} Streaming ${B}${#PODS[@]}${NC} pods of ${B}$TARGET_LABEL${NC} ${D}(selector: $SELECTOR)${NC}"
+    echo -e "${G}${ICON_ARROW}${NC} Equivalent: ${B}$(equivalent_cmd)${NC}"
+    if kli_learn_on; then
+        # shellcheck disable=SC2046
+        bash "$SCRIPT_DIR/kli-engine" explain-cmd kubectl logs -n "$NAMESPACE" -l "$SELECTOR" --prefix $([[ "$FOLLOW" == "1" ]] && echo -f) "${LOGS_ARGS[@]}" 2>/dev/null
+    fi
+    [[ "$FOLLOW" == "1" ]] && echo -e "${D}  Ctrl+C stops every stream.${NC}"
+    echo
+    if [[ "$FOLLOW" == "1" ]]; then
+        logs_multi_follow 1 "$NAMESPACE" "${PODS[@]}"
+    else
+        logs_collect "$NAMESPACE" "${PODS[@]}" | logs_format 1 1 1
+    fi
+    kli_audit 0 "$(equivalent_cmd)"
+else
+    CMD=(kubectl logs "$POD" -n "$NAMESPACE")
+    [[ "$FOLLOW" == "1" ]] && CMD+=(-f)
+    [[ "$FOLLOW" == "1" ]] && echo -e "${D}  Ctrl+C stops the stream.${NC}"
+    # A no-op handler (not ''): kubectl must keep the default SIGINT, we must survive it.
+    trap ':' INT
+    if [[ "$PREVIOUS" == "1" ]] && logs_tmp; then
+        kli_run "${CMD[@]}" "${LOGS_ARGS[@]}" | tee "$LOGS_TMP/out"; RC=${PIPESTATUS[0]}
+        if logs_is_transient "$LOGS_TMP/out"; then
+            # Right after a restart the status still points at an instance
+            # whose log file is gone; plain logs then serve the one that just died.
+            echo -e "\n  ${D}Previous instance not readable while the container restarts. Latest instance:${NC}\n"
+            kli_run "${CMD[@]}" "${LOGS_CUR_ARGS[@]}"; RC=$?
+        fi
+    else
+        kli_run "${CMD[@]}" "${LOGS_ARGS[@]}"; RC=$?
+    fi
+    trap 'LOGS_INT=1; logs_stop' INT
+    if [[ "$PREVIOUS" == "1" && $RC -ne 0 ]]; then
+        echo -e "\n  ${D}No previous instance: the container has not restarted (or its logs were rotated).${NC}"
+    fi
+    # Stopping a follow with Ctrl+C is the normal way out, not a failure.
+    [[ "$FOLLOW" == "1" ]] && RC=0
+fi
+finish "$RC"

@@ -1,0 +1,8 @@
+Deployment (deploy) · apps/v1
+
+ステートレスなアプリケーションを宣言します: Podテンプレートとレプリカ数です。
+テンプレートを変更すると、新しいReplicaSetを使ったローリングアップデートが
+始まります。以前のリビジョンは保持されるため、ロールバックできます。
+
+確認: READY、UP-TO-DATE、AVAILABLE。kubectl rollout status/undo。
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/

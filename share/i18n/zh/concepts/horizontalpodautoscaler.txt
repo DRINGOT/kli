@@ -1,0 +1,8 @@
+HorizontalPodAutoscaler (hpa) · autoscaling/v2 (水平 Pod 自动扩缩)
+
+自动调整工作负载的副本数，使某个指标（CPU、内存、
+自定义指标）保持在目标值附近，并介于最小值与最大值之间。
+它会覆盖手动执行的 kubectl scale。
+
+关注：TARGETS 当前值/目标值；<unknown> 表示没有指标。
+Docs: https://kubernetes.io/docs/concepts/workloads/autoscaling/horizontal-pod-autoscale/

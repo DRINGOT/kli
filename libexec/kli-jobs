@@ -1,0 +1,367 @@
+#!/usr/bin/env bash
+# kli-jobs - Jobs and CronJobs: last run, schedule, trigger, suspend/resume
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.0")
+
+# One row per Job/CronJob. Empty fields stay empty: consumers must split on
+# tabs with awk, never with `read` (which collapses consecutive tabs).
+JOBS_JSONPATH='{range .items[*]}{.kind}{"\t"}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.metadata.ownerReferences[0].name}{"\t"}{.status.startTime}{"\t"}{.status.completionTime}{"\t"}{.status.failed}{"\t"}{.status.active}{"\t"}{range .status.conditions[*]}{.type}={.status}={.lastTransitionTime},{end}{"\t"}{.spec.schedule}{"\t"}{.spec.suspend}{"\t"}{.status.lastScheduleTime}{"\t"}{.spec.timeZone}{"\t"}{.metadata.creationTimestamp}{"\n"}{end}'
+
+# Calendar math in awk: BSD and GNU date disagree on every parsing flag.
+# shellcheck disable=SC2016
+JOBS_AWK_LIB='
+function days_from_civil(y, m, d,    era, yoe, doy, doe) {
+    y -= (m <= 2)
+    era = int((y >= 0 ? y : y - 399) / 400)
+    yoe = y - era * 400
+    doy = int((153 * (m + (m > 2 ? -3 : 9)) + 2) / 5) + d - 1
+    doe = yoe * 365 + int(yoe / 4) - int(yoe / 100) + doy
+    return era * 146097 + doe - 719468
+}
+# Sets CY, CM, CD from a day count since 1970-01-01.
+function civil_from_days(z,    era, doe, yoe, doy, mp) {
+    z += 719468
+    era = int((z >= 0 ? z : z - 146096) / 146097)
+    doe = z - era * 146097
+    yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365)
+    doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100))
+    mp = int((5 * doy + 2) / 153)
+    CD = doy - int((153 * mp + 2) / 5) + 1
+    CM = mp < 10 ? mp + 3 : mp - 9
+    CY = yoe + era * 400 + (CM <= 2)
+}
+function iso_epoch(s,    a) {
+    if (split(s, a, /[-T:Z]/) < 6 || a[1] + 0 < 1970) return -1
+    return days_from_civil(a[1] + 0, a[2] + 0, a[3] + 0) * 86400 + a[4] * 3600 + a[5] * 60 + a[6]
+}
+function epoch_iso(e,    s) {
+    civil_from_days(int(e / 86400)); s = e % 86400
+    return sprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", CY, CM, CD, int(s / 3600), int(s % 3600 / 60), s % 60)
+}
+function fmt_dur(s) {
+    if (s < 0) return "-"
+    if (s < 60) return s "s"
+    if (s < 3600) return int(s / 60) "m" (s % 60) "s"
+    if (s < 86400) return int(s / 3600) "h" int(s % 3600 / 60) "m"
+    return int(s / 86400) "d" int(s % 86400 / 3600) "h"
+}
+# Expands one cron field into S[f,value]. Returns 0 on anything outside the
+# plain numeric grammar (names, ?, L, #): the caller then shows no time at all.
+function cron_field(spec, lo, hi, f,    n, parts, i, p, step, hasstep, r, rng, a, b, v) {
+    if (spec == "") return 0
+    STAR[f] = (substr(spec, 1, 1) == "*")
+    n = split(spec, parts, ",")
+    for (i = 1; i <= n; i++) {
+        p = parts[i]; step = 1; hasstep = 0
+        if (index(p, "/")) {
+            if (split(p, r, "/") != 2 || r[2] !~ /^[0-9]+$/ || r[2] + 0 < 1) return 0
+            step = r[2] + 0; p = r[1]; hasstep = 1
+        }
+        if (p == "*") { a = lo; b = hi }
+        else if (p ~ /^[0-9]+$/) { a = p + 0; b = hasstep ? hi : a }
+        else if (p ~ /^[0-9]+-[0-9]+$/) { split(p, rng, "-"); a = rng[1] + 0; b = rng[2] + 0 }
+        else return 0
+        if (a < lo || b > hi || a > b) return 0
+        for (v = a; v <= b; v += step) S[f, v] = 1
+    }
+    return 1
+}
+# Next fire time (epoch, UTC) strictly after `now`, or -1 when the expression
+# is not plain 5-field numeric cron or never fires within 5 years.
+# Day-of-month/day-of-week follow robfig/cron (the library the CronJob
+# controller uses): AND when either starts with "*", OR when both are restricted.
+function cron_next(expr, now,    f, n, t, d0, sod, dd, dow, ok, mm, from) {
+    split("", S); split("", STAR)
+    n = split(expr, f, " ")
+    if (n != 5) return -1
+    if (!cron_field(f[1], 0, 59, 1) || !cron_field(f[2], 0, 23, 2) || !cron_field(f[3], 1, 31, 3) \
+        || !cron_field(f[4], 1, 12, 4) || !cron_field(f[5], 0, 6, 5)) return -1
+    t = now - now % 60 + 60
+    d0 = int(t / 86400); sod = t % 86400
+    for (dd = d0; dd < d0 + 1830; dd++) {
+        civil_from_days(dd)
+        if (!((4, CM) in S)) continue
+        dow = (dd + 4) % 7
+        if (STAR[3] || STAR[5]) ok = ((3, CD) in S) && ((5, dow) in S)
+        else ok = ((3, CD) in S) || ((5, dow) in S)
+        if (!ok) continue
+        from = (dd == d0) ? int(sod / 60) : 0
+        for (mm = from; mm < 1440; mm++)
+            if (((2, int(mm / 60)) in S) && ((1, mm % 60) in S)) return dd * 86400 + mm * 60
+    }
+    return -1
+}
+'
+
+jobs_now() { printf '%s' "${KLI_NOW:-$(date +%s)}"; }
+
+# jobs_cron_next EXPR [NOW_EPOCH] [TIMEZONE] -> ISO time or "-"
+# ASSUMPTION: with no spec.timeZone the controller-manager runs in UTC (true
+# on GKE and kind). Any other explicit zone is not computed.
+jobs_cron_next() {
+    local expr="$1" now="${2:-$(jobs_now)}" tz="${3:-}"
+    case "$tz" in ""|UTC|Etc/UTC) ;; *) printf -- '-\n'; return 0 ;; esac
+    awk -v expr="$expr" -v now="$now" "$JOBS_AWK_LIB"'
+        BEGIN { t = cron_next(expr, now); print (t < 0 ? "-" : epoch_iso(t)) }'
+}
+
+# Job names are DNS labels: 63 chars max, no trailing separator.
+jobs_manual_name() {
+    local cj="$1" epoch="${2:-$(date +%s)}" suffix prefix
+    suffix="-manual-$epoch"
+    prefix="${cj:0:$((63 - ${#suffix}))}"
+    while [[ "$prefix" == *[-.] ]]; do prefix="${prefix%?}"; done
+    printf '%s%s' "$prefix" "$suffix"
+}
+
+# stdin: JOBS_JSONPATH rows. stdout: TSV, no header:
+# KIND NAMESPACE NAME STATUS LAST_RUN DURATION SCHEDULE NEXT_RUN SUSPENDED FAILED
+jobs_render() {
+    awk -F'\t' -v OFS='\t' -v now="$(jobs_now)" "$JOBS_AWK_LIB"'
+    function job_status(i) {
+        if (cond[i] ~ /(^|,)Failed=True/) return "Failed"
+        if (cond[i] ~ /(^|,)Complete=True/) return "Complete"
+        if (susp[i] == "true") return "Suspended"
+        if (active[i] != "" && active[i] != "0") return "Running"
+        return "Pending"
+    }
+    function job_dur(i,    s, e, st, parts, n, k, kv) {
+        s = iso_epoch(start[i]); if (s < 0) return "-"
+        st = job_status(i)
+        if (st == "Complete") e = iso_epoch(done[i])
+        else if (st == "Failed") {
+            e = -1; n = split(cond[i], parts, ",")
+            for (k = 1; k <= n; k++) { split(parts[k], kv, "="); if (kv[1] == "Failed") e = iso_epoch(kv[3]) }
+        } else if (st == "Running") e = now
+        else return "-"
+        return (e < s) ? "-" : fmt_dur(e - s)
+    }
+    NF >= 3 {
+        n++; kind[n] = $1; ns[n] = $2; name[n] = $3; owner[n] = $4; start[n] = $5; done[n] = $6
+        failed[n] = $7; active[n] = $8; cond[n] = $9; sched[n] = $10; susp[n] = $11
+        lastsched[n] = $12; tz[n] = $13; created[n] = $14
+    }
+    END {
+        # Children of each CronJob: newest run, failed count, total kept.
+        for (i = 1; i <= n; i++) {
+            if (kind[i] != "Job" || owner[i] == "") continue
+            k = ns[i] SUBSEP owner[i]
+            total[k]++
+            if (job_status(i) == "Failed") nfail[k]++
+            ref = (start[i] != "") ? start[i] : created[i]
+            if (!(k in newest) || ref > newest_ref[k]) { newest[k] = i; newest_ref[k] = ref }
+        }
+        for (i = 1; i <= n; i++) {
+            if (kind[i] == "Job") {
+                print "Job", ns[i], name[i], job_status(i), (start[i] != "" ? start[i] : "-"), job_dur(i), \
+                    "-", "-", (susp[i] == "true" ? "yes" : "no"), (failed[i] != "" ? failed[i] : 0)
+            } else if (kind[i] == "CronJob") {
+                k = ns[i] SUBSEP name[i]
+                if (k in newest) { st = job_status(newest[k]); dur = job_dur(newest[k]) }
+                else { st = (lastsched[i] == "" ? "NeverRun" : "-"); dur = "-" }
+                nx = "-"
+                if (susp[i] != "true" && (tz[i] == "" || tz[i] == "UTC" || tz[i] == "Etc/UTC")) {
+                    t = cron_next(sched[i], now); if (t >= 0) nx = epoch_iso(t)
+                }
+                sc = sched[i]; if (tz[i] != "") sc = sc " (" tz[i] ")"
+                print "CronJob", ns[i], name[i], st, (lastsched[i] != "" ? lastsched[i] : "-"), dur, \
+                    sc, nx, (susp[i] == "true" ? "yes" : "no"), (nfail[k] + 0) "/" (total[k] + 0)
+            }
+        }
+    }' | sort -t "$(printf '\t')" -k2,2 -k1,1 -k3,3
+}
+
+jobs_collect() {
+    if [[ -n "$NS" ]]; then
+        kubectl get jobs,cronjobs -n "$NS" -o jsonpath="$JOBS_JSONPATH" 2>/dev/null
+    else
+        kubectl get jobs,cronjobs -A -o jsonpath="$JOBS_JSONPATH" 2>/dev/null
+    fi
+}
+
+JOBS_PLAIN_HEADER=$(printf 'KIND\tNAMESPACE\tNAME\tSTATUS\tLAST_RUN\tDURATION\tSCHEDULE\tNEXT_RUN\tSUSPENDED\tFAILED')
+JOBS_FMT='  %-8s %-22s %-44s %-9s %-21s %-9s %-4s %-6s %-22s %s\n'
+
+# TSV rows -> aligned, colored fzf rows. Schedule goes last: it contains spaces
+# and must not shift the {1} {2} {3} fields fzf hands back to us.
+jobs_format() {
+    awk -F'\t' -v fmt="$JOBS_FMT" -v r="$R" -v g="$G" -v y="$Y" -v d="$D" -v nc="$NC" '{
+        name = length($3) > 42 ? substr($3, 1, 42) ".." : $3
+        line = sprintf(fmt, $1, $2, name, $4, $5, $6, $9, $10, $8, $7)
+        sub(/\n$/, "", line)
+        if ($4 == "Failed") line = r line nc
+        else if ($9 == "yes") line = d line nc
+        else if ($4 == "Running" || $4 == "Pending") line = y line nc
+        print line
+    }'
+}
+
+jobs_confirm() {
+    if [[ $YES -eq 1 ]] && ! kli_is_prod; then return 0; fi
+    kli_confirm "$1" "$2"
+}
+
+jobs_end() {
+    local rc="$1"
+    [[ $PAUSE -eq 1 ]] && kli_pause
+    exit "$rc"
+}
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+# --- ARGS ---
+NS=""; PLAIN=0; YES=0; PAUSE=0; MODE=""; POS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -n|--namespace) NS="${2:-}"; shift 2 ;;
+        --plain)   PLAIN=1; shift ;;
+        --yes|-y)  YES=1; shift ;;
+        --pause)   PAUSE=1; shift ;;
+        --list|--preview) MODE="$1"; shift ;;
+        *) POS+=("$1"); shift ;;
+    esac
+done
+[[ -z "$MODE" ]] && MODE="${POS[0]:-}"
+
+# --- ACTIONS ---
+case "$MODE" in
+    trigger|suspend|resume|toggle-suspend)
+        TARGET="${POS[1]:-}"
+        KIND=$(printf '%s' "${TARGET%%/*}" | tr '[:upper:]' '[:lower:]')
+        NAME="${TARGET#*/}"
+        VERB="$MODE"
+        [[ "$VERB" == "toggle-suspend" ]] && VERB="suspend"
+        kli_guard_mutation "$VERB" || jobs_end 3
+        if [[ "$TARGET" != */* || -z "$NAME" || -z "$NS" ]]; then
+            echo "usage: kli-jobs $MODE cronjob/NAME -n NAMESPACE [--yes]" >&2
+            jobs_end 2
+        fi
+        case "$KIND" in
+            cronjob|cronjobs|cj) ;;
+            *) echo -e "${Y}${ICON_WARN}${NC} $MODE only applies to CronJobs (got $KIND/$NAME)." >&2; jobs_end 2 ;;
+        esac
+        CUR=$(kubectl get cronjob "$NAME" -n "$NS" -o jsonpath='{.spec.suspend}{"|"}{.spec.schedule}' 2>/dev/null)
+        if [[ -z "$CUR" ]]; then
+            echo -e "${R}${ICON_ERR}${NC} CronJob $NAME not found in namespace $NS (or access denied)." >&2
+            jobs_end 1
+        fi
+        if [[ "$MODE" == "toggle-suspend" ]]; then
+            MODE="suspend"; [[ "${CUR%%|*}" == "true" ]] && MODE="resume"
+            kli_guard_mutation "$MODE" || jobs_end 3
+        fi
+        if [[ "$MODE" == "trigger" ]]; then
+            JOB=$(jobs_manual_name "$NAME")
+            echo -e "\n  ${B}cronjob/$NAME${NC} ${D}(ns: $NS, schedule: ${CUR#*|})${NC}"
+            echo -e "  ${D}Creates a one-off Job from the CronJob template, outside its schedule.${NC}\n"
+            jobs_confirm "cronjob/$NAME" "Trigger cronjob/$NAME now?" || jobs_end 1
+            echo
+            kli_run kubectl create job "$JOB" --from="cronjob/$NAME" -n "$NS"
+            jobs_end $?
+        fi
+        WANT=true; [[ "$MODE" == "resume" ]] && WANT=false
+        if [[ "${CUR%%|*}" == "$WANT" || ( "$WANT" == "false" && -z "${CUR%%|*}" ) ]]; then
+            echo -e "  ${D}cronjob/$NAME is already $([[ $WANT == true ]] && echo suspended || echo active). Nothing to do.${NC}"
+            jobs_end 0
+        fi
+        kli_argocd_gate cronjob "$NAME" "$NS" || jobs_end 1
+        jobs_confirm "cronjob/$NAME" "$(printf '%s' "$MODE" | cut -c1 | tr '[:lower:]' '[:upper:]')${MODE:1} cronjob/$NAME?" || jobs_end 1
+        echo
+        kli_run kubectl patch cronjob "$NAME" -n "$NS" --type=merge -p "{\"spec\":{\"suspend\":$WANT}}"
+        jobs_end $?
+        ;;
+esac
+
+# --- LIST (fzf reload) ---
+if [[ "$MODE" == "--list" ]]; then
+    jobs_collect | jobs_render | jobs_format
+    exit 0
+fi
+
+# --- PREVIEW ---
+if [[ "$MODE" == "--preview" ]]; then
+    KIND="${POS[0]:-}"; NS="${POS[1]:-}"; NAME="${POS[2]:-}"
+    NAME="${NAME%..}"
+    DATA=$(jobs_collect)
+    if [[ "$KIND" == "CronJob" ]]; then
+        printf '%s\n' "$DATA" | jobs_render | awk -F'\t' -v n="$NAME" -v b="$B" -v d="$D" -v nc="$NC" \
+            '$1=="CronJob" && index($3, n)==1 { printf "%s%s%s  %sns: %s%s\n   Schedule:  %s\n   Next run:  %s\n   Last run:  %s (%s)\n   Suspended: %s\n", b, $3, nc, d, $2, nc, $7, $8, $5, $4, $9; exit }'
+        printf '\n   %sHistory (jobs still present):%s\n' "$D" "$NC"
+        printf '%s\n' "$DATA" | awk -F'\t' -v OFS='\t' -v n="$NAME" '$1=="Job" && index($4, n)==1 || $1=="CronJob"' | \
+            jobs_render | awk -F'\t' '$1=="Job" { printf "   %-46s %-9s %-21s %s\n", $3, $4, $5, $6 }' | \
+            sort -k3,3r | head -n 8 | smart_color
+    else
+        printf '%s\n' "$DATA" | jobs_render | awk -F'\t' -v n="$NAME" -v b="$B" -v d="$D" -v nc="$NC" \
+            '$1=="Job" && index($3, n)==1 { printf "%s%s%s  %sns: %s%s\n   Status:    %s\n   Started:   %s\n   Duration:  %s\n   Failed pods: %s\n", b, $3, nc, d, $2, nc, $4, $5, $6, $10; exit }' | smart_color
+    fi
+    EVENTS=$(kubectl get events -n "$NS" --sort-by=.lastTimestamp --no-headers 2>/dev/null | \
+        awk -v n="$NAME" 'index($0, "/" n) { $1 = ""; print "  " $0 }' | tail -n 5)
+    if [[ -n "$EVENTS" ]]; then
+        printf '\n   %sRecent events:%s\n' "$D" "$NC"
+        printf '%s\n' "$EVENTS" | cut -c1-160 | smart_color
+    fi
+    exit 0
+fi
+
+if [[ -n "$MODE" ]]; then
+    echo "kli-jobs: unknown argument '$MODE'" >&2
+    echo "usage: kli-jobs [-n ns] [--plain] | trigger|suspend|resume cronjob/NAME -n NS [--yes]" >&2
+    exit 2
+fi
+
+# --- PLAIN ---
+if [[ $PLAIN -eq 1 || ! -t 1 ]]; then
+    printf '%s\n' "$JOBS_PLAIN_HEADER"
+    jobs_collect | jobs_render
+    exit 0
+fi
+
+# --- INTERACTIVE ---
+SCOPE="${NS:-all namespaces}"
+NS_ARG=""; [[ -n "$NS" ]] && NS_ARG="-n $NS"
+LIST=$(jobs_collect | jobs_render | jobs_format)
+if [[ -z "$LIST" ]]; then
+    kli_clear; draw_logo "$VERSION"; draw_status_bar "jobs"
+    echo -e "\n  ${Y}${ICON_WARN}${NC} No Jobs or CronJobs found in ${B}$SCOPE${NC} (or access denied)."
+    [[ -t 0 ]] && kli_pause
+    exit 0
+fi
+# shellcheck disable=SC2059
+HEADER=$(printf "$JOBS_FMT" KIND NAMESPACE NAME STATUS "LAST RUN" DURATION SUSP FAILED "NEXT RUN (UTC)" SCHEDULE)
+FOOTER=" esc: return • enter: actions • ^l logs • ^d describe • ^x doctor • ^y yaml • ^t trigger • ^s suspend "
+kli_is_readonly && FOOTER=" esc: return • enter: actions • ^l logs • ^d describe • ^x doctor • ^y yaml "
+# shellcheck disable=SC2086
+SEL=$(printf '%s\n' "$LIST" | fzf \
+    "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+    --expect="ctrl-l,ctrl-d,ctrl-x,ctrl-y" \
+    --header-label=" JOBS & CRONJOBS · $SCOPE " \
+    --input-label=" Search " \
+    --header="$HEADER" \
+    --border-label="$FOOTER" \
+    --preview-window=down:14:border-top \
+    --preview "bash $SCRIPT_DIR/kli-jobs --preview {1} {2} {3}" \
+    --bind "ctrl-t:execute(bash $SCRIPT_DIR/kli-jobs trigger {1}/{3} -n {2} --pause)+reload(bash $SCRIPT_DIR/kli-jobs --list $NS_ARG)" \
+    --bind "ctrl-s:execute(bash $SCRIPT_DIR/kli-jobs toggle-suspend {1}/{3} -n {2} --pause)+reload(bash $SCRIPT_DIR/kli-jobs --list $NS_ARG)")
+STATUS=$?
+[[ $STATUS -ne 0 || -z "$SEL" ]] && exit 0
+# --expect: line 1 is the key (empty for enter), line 2 the row.
+KEY=$(printf '%s\n' "$SEL" | sed -n '1p')
+SEL=$(printf '%s\n' "$SEL" | sed -n '2p')
+[[ -z "$SEL" ]] && exit 0
+
+KIND=$(printf '%s' "$SEL" | awk '{print $1}')
+SEL_NS=$(printf '%s' "$SEL" | awk '{print $2}')
+NAME=$(printf '%s' "$SEL" | awk '{print $3}')
+RES="jobs"; [[ "$KIND" == "CronJob" ]] && RES="cronjobs"
+if [[ "$NAME" == *.. ]]; then
+    FULL=$(kubectl get "$RES" -n "$SEL_NS" -o name 2>/dev/null | sed 's|.*/||' | \
+        awk -v p="${NAME%..}" 'index($0, p)==1 { print; exit }')
+    NAME="${FULL:-${NAME%..}}"
+fi
+BACK="kli-jobs"; [[ -n "$NS" ]] && BACK="kli-jobs:-n:$NS"
+if kli_obj_key_run "$KEY" "$SEL_NS" "$RES" "$NAME"; then
+    if [[ -n "$NS" ]]; then exec "$SCRIPT_DIR/kli-jobs" -n "$NS"; fi
+    exec "$SCRIPT_DIR/kli-jobs"
+fi
+exec "$SCRIPT_DIR/kli" -n "$SEL_NS" --resource "$RES" --instance "$NAME" --back "$BACK"

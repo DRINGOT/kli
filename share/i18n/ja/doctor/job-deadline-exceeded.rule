@@ -1,0 +1,5 @@
+title=Jobが失敗: DeadlineExceeded (activeDeadlineSecondsを超えて実行された)
+summary=Job {job} は、spec.activeDeadlineSecondsを過ぎても実行中だったため停止されました。
+cause=処理が想定より遅い (データ量の増加、遅い依存先、CPUのスロットリング)
+cause=通常の実行に対してactiveDeadlineSecondsが短すぎる
+cause=Podが時間内に起動しなかった (スケジュール不可、またはイメージのpullの問題)

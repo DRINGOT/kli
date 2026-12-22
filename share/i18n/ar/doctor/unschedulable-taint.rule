@@ -1,0 +1,5 @@
+title=Unschedulable: العقد عليها taints لا يتحملها هذا الـ Pod
+summary=العقد محجوزة بواسطة taints وليس لدى الـ Pod أي toleration مطابق. عقد control-plane تحتسب هنا دائما، لذا اقرأ أولا الأسباب الأخرى في رسالة المجدول (scheduler).
+cause=ينقص الـ Pod toleration لمجموعة عقد مخصصة (spot، GPU، taint خاص بفريق)
+cause=العقد في حالة cordon أو NotReady (node.kubernetes.io/unschedulable، not-ready، unreachable)
+cause=لم يتبق إلا عقد عليها taints لأن العقد الأخرى ممتلئة

@@ -1,0 +1,15 @@
+id=imagepull-auth
+title=ImagePullBackOff: the registry refused the credentials
+priority=56
+match_kind=pod
+match_status=^(Init:)?(ImagePullBackOff|ErrImagePull)$
+match_text=unauthorized|authentication required|pull access denied|401 Unauthorized|no basic auth credentials
+summary=The registry rejected the pull of {image}: missing or wrong credentials.
+cause=No imagePullSecrets on the pod or on its ServiceAccount {sa} (registries also answer "access denied" for a repository that does not exist: check the image path)
+cause=The pull secret exists but holds expired or wrong credentials, or targets another registry host
+cause=The pull secret lives in another namespace (secrets are namespaced)
+command=kubectl get pod {pod} -n {ns} -o jsonpath='{.spec.imagePullSecrets}'
+command=kubectl get serviceaccount {sa} -n {ns} -o jsonpath='{.imagePullSecrets}'
+command=kubectl get secrets -n {ns} --field-selector type=kubernetes.io/dockerconfigjson
+command=kubectl describe pod {pod} -n {ns}
+learn_more=https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/

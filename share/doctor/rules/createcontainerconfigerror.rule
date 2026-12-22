@@ -1,0 +1,13 @@
+id=createcontainerconfigerror
+title=CreateContainerConfigError: the container configuration cannot be built
+priority=55
+match_kind=pod
+match_status=^(Init:)?(CreateContainerConfigError|CreateContainerError)$
+summary=The kubelet cannot assemble the configuration of container {container}; the waiting message says which reference is broken.
+cause=A ConfigMap or Secret referenced by env / envFrom does not exist in namespace {ns}
+cause=The referenced key is missing from the ConfigMap or Secret
+cause=Invalid securityContext or volume subPath for this container
+command=kubectl describe pod {pod} -n {ns}
+command=kubectl get configmaps,secrets -n {ns}
+command=kubectl get pod {pod} -n {ns} -o jsonpath='{range .spec.containers[*]}{.name}{"\t"}{.env}{"\t"}{.envFrom}{"\n"}{end}'
+learn_more=https://kubernetes.io/docs/tasks/configure-pod-container/configure-pod-configmap/

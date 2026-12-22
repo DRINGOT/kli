@@ -1,0 +1,5 @@
+title=PVC Pending: el claim no está enlazado a un volumen
+summary=El PersistentVolumeClaim {pvc} todavía no tiene volumen. Los pods que lo montan siguen en Pending.
+cause=Ninguna StorageClass (o ninguna StorageClass por defecto) puede aprovisionar el volumen
+cause=El aprovisionador falla: cuota, zona, tamaño o modo de acceso no soportado
+cause=Ningún PersistentVolume aprovisionado de antemano coincide con el claim

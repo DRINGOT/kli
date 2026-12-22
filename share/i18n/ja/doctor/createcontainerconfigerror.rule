@@ -1,0 +1,5 @@
+title=CreateContainerConfigError: コンテナの設定を構築できない
+summary=kubeletがコンテナ {container} の設定を組み立てられません。どの参照が壊れているかはwaitingのメッセージに表示されます。
+cause=env / envFromで参照しているConfigMapまたはSecretがnamespace {ns} に存在しない
+cause=参照しているキーがConfigMapまたはSecretにない
+cause=このコンテナのsecurityContextまたはボリュームのsubPathが不正

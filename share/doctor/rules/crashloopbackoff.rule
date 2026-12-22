@@ -1,0 +1,15 @@
+id=crashloopbackoff
+title=CrashLoopBackOff: the container starts, exits, and is restarted with a growing delay
+priority=40
+match_kind=pod
+match_status=^(CrashLoopBackOff|CrashLooping)$
+summary=Container {container} keeps exiting. Kubernetes restarts it with a back-off of up to 5 minutes; the reason is in the logs of the previous run.
+cause=The application exits on startup (bad configuration, missing env var, unreachable dependency): read the previous logs
+cause=Wrong command or args in the pod spec, so the process ends immediately
+cause=A liveness probe kills a container that is too slow to start (check for "Killing" events)
+cause=The process is killed for memory (exit code 137): see the OOMKilled rule
+command=kubectl logs {pod} -n {ns} -c {container} --previous --tail=100
+command=kubectl describe pod {pod} -n {ns}
+command=kubectl get pod {pod} -n {ns} -o jsonpath='{.status.containerStatuses[*].lastState.terminated}'
+command=kubectl get events -n {ns} --field-selector involvedObject.name={pod}
+learn_more=https://kubernetes.io/docs/tasks/debug/debug-application/debug-running-pod/

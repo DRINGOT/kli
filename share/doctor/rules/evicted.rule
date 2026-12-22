@@ -1,0 +1,14 @@
+id=evicted
+title=Evicted: the kubelet removed the pod because the node ran out of resources
+priority=75
+match_kind=pod
+match_status=^Evicted$
+summary=The node was under memory, disk or PID pressure and the kubelet evicted this pod. An evicted pod is not restarted in place; its controller creates a new one.
+cause=The pod uses more memory or ephemeral storage than it requests, on a node under pressure
+cause=The pod exceeded its ephemeral-storage limit (logs, emptyDir, writable layer)
+cause=The node is too small or overcommitted for the workloads scheduled on it
+command=kubectl get pod {pod} -n {ns} -o jsonpath='{.status.message}'
+command=kubectl describe node {node}
+command=kubectl get pod {pod} -n {ns} -o jsonpath='{range .spec.containers[*]}{.name}{"\t"}{.resources}{"\n"}{end}'
+command=kubectl get pods -n {ns} --field-selector status.phase=Failed
+learn_more=https://kubernetes.io/docs/concepts/scheduling-eviction/node-pressure-eviction/

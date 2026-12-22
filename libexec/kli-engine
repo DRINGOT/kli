@@ -1,0 +1,732 @@
+#!/usr/bin/env bash
+# kli-engine - Contextual Data Fetcher (previews, action pages, learn mode)
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+# shellcheck source=kli-ui
+source "$SCRIPT_DIR/kli-ui" || exit 1
+
+# --- SHELL WORDS ---
+# Split a command line into KLI_WORDS without eval: audit lines and quiz
+# answers are untrusted text, nothing in them may be expanded or executed.
+kli_split_words() {
+    local s="$1" c word="" inword=0 q="" i n=${#1}
+    KLI_WORDS=()
+    for (( i = 0; i < n; i++ )); do
+        c="${s:i:1}"
+        if [[ -n "$q" ]]; then
+            if [[ "$c" == "$q" ]]; then
+                q=""
+            elif [[ "$q" == '"' && "$c" == "\\" && $((i + 1)) -lt $n ]]; then
+                i=$((i + 1)); word="$word${s:i:1}"
+            else
+                word="$word$c"
+            fi
+            continue
+        fi
+        case "$c" in
+            "'"|'"') q="$c"; inword=1 ;;
+            "\\")    i=$((i + 1)); word="$word${s:i:1}"; inword=1 ;;
+            ' '|$'\t')
+                if (( inword )); then KLI_WORDS+=("$word"); word=""; inword=0; fi ;;
+            *) word="$word$c"; inword=1 ;;
+        esac
+    done
+    (( inword )) && KLI_WORDS+=("$word")
+    return 0
+}
+
+# --- CONCEPT CARDS (F29) ---
+# Maps any spelling kubectl accepts (plural, singular, short name, group
+# suffix) to the card file name. Empty for types without a card.
+concept_key() {
+    local r
+    r=$(printf '%s' "${1%%.*}" | tr '[:upper:]' '[:lower:]')
+    case "$r" in
+        po|pod|pods)                                   echo pod ;;
+        rs|replicaset|replicasets)                     echo replicaset ;;
+        deploy|deployment|deployments)                 echo deployment ;;
+        sts|statefulset|statefulsets)                  echo statefulset ;;
+        ds|daemonset|daemonsets)                       echo daemonset ;;
+        svc|service|services)                          echo service ;;
+        ing|ingress|ingresses)                         echo ingress ;;
+        cm|configmap|configmaps)                       echo configmap ;;
+        secret|secrets)                                echo secret ;;
+        pvc|persistentvolumeclaim|persistentvolumeclaims) echo persistentvolumeclaim ;;
+        hpa|horizontalpodautoscaler|horizontalpodautoscalers) echo horizontalpodautoscaler ;;
+        pdb|poddisruptionbudget|poddisruptionbudgets)  echo poddisruptionbudget ;;
+        job|jobs)                                      echo job ;;
+        cj|cronjob|cronjobs)                           echo cronjob ;;
+        ns|namespace|namespaces)                       echo namespace ;;
+    esac
+}
+
+# concept_card RESOURCE: prints the card, returns 1 when there is none.
+concept_card() {
+    local key file first=1 line
+    key=$(concept_key "$1")
+    [[ -z "$key" ]] && return 1
+    file=$(kli_data_file concepts "$key.txt")
+    [[ -r "$file" ]] || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if (( first )); then
+            echo -e "${CY}${ICON_PREFIX}${NC} ${B}$line${NC}"
+            first=0
+        elif [[ "$line" == Docs:* ]]; then
+            echo -e "  ${D}$line${NC}"
+        else
+            printf '  %s\n' "$line"
+        fi
+    done < "$file"
+}
+
+# --- LEARN MODE (F22) ---
+_ex_row() { printf "  ${CY}%-26s${NC} %s\n" "$1" "$2"; }
+
+_ex_verb() {
+    local t
+    case "$1" in
+        get)          t="list one or more resources (read-only)" ;;
+        describe)     t="human-readable details of a resource, with its events (read-only)" ;;
+        logs)         t="print the stdout/stderr of a container (read-only)" ;;
+        exec)         t="run a command inside a running container" ;;
+        debug)        t="attach a throw-away debugging container to a pod, or a pod to a node" ;;
+        port-forward) t="tunnel a local port to a pod or service; runs until Ctrl+C" ;;
+        edit)         t="open the live object in \$EDITOR and apply it on save" ;;
+        delete)       t="delete resources; controllers recreate the pods they own" ;;
+        top)          t="current CPU/memory usage, from metrics-server (read-only)" ;;
+        explain)      t="API documentation of a resource type or field (read-only)" ;;
+        rollout)      t="manage the rollout of a Deployment, StatefulSet or DaemonSet" ;;
+        scale)        t="set the number of replicas of a workload" ;;
+        apply)        t="create or update resources from a manifest (declarative)" ;;
+        create)       t="create a resource from flags or a file; fails if it already exists" ;;
+        replace)      t="replace a live object with a full manifest (resourceVersion must match)" ;;
+        diff)         t="show what apply would change, computed by the API server (read-only)" ;;
+        patch)        t="change some fields of a live object in place" ;;
+        cordon)       t="mark a node unschedulable; running pods stay" ;;
+        uncordon)     t="mark a node schedulable again" ;;
+        drain)        t="cordon a node, then evict its pods (PodDisruptionBudgets are honoured)" ;;
+        cp)           t="copy files between a container and the local machine (needs tar in the container)" ;;
+        config)       t="read or change the local kubeconfig (contexts, namespaces)" ;;
+        auth)         t="inspect authorization, e.g. can-i checks RBAC for an action" ;;
+        label)        t="add, change or remove labels on a resource" ;;
+        annotate)     t="add, change or remove annotations on a resource" ;;
+        taint)        t="add or remove taints on nodes" ;;
+        set)          t="change one aspect of a workload (image, env, resources...)" ;;
+        run)          t="create and run a single pod" ;;
+        expose)       t="create a Service for an existing workload" ;;
+        autoscale)    t="create a HorizontalPodAutoscaler for a workload" ;;
+        wait)         t="block until a condition is true on a resource" ;;
+        api-resources) t="list the resource types the cluster serves (read-only)" ;;
+        cluster-info) t="addresses of the control plane and core services (read-only)" ;;
+        version)      t="client and server versions (read-only)" ;;
+        *)            t="see kubectl $1 --help" ;;
+    esac
+    _ex_row "$1" "verb: $t"
+}
+
+# Space-separated form: does FLAG consume the next token? Verb-dependent for
+# -f (follow vs filename) and -p (previous vs patch).
+_ex_takes_value() {
+    local verb="$1" flag="$2"
+    case "$flag" in
+        -f) [[ "$verb" != "logs" ]]; return ;;
+        -p) [[ "$verb" != "logs" ]]; return ;;
+        -n|-o|-c|-l|-k|-L|-r) return 0 ;;
+        --namespace|--output|--container|--selector|--tail|--since|--since-time|--replicas|\
+        --type|--image|--target|--field-selector|--sort-by|--from|--context|--kubeconfig|\
+        --timeout|--grace-period|--schedule|--port|--tcp|--rule|--from-literal|--from-file|\
+        --from-env-file|--request-timeout|--to-revision|--revision|--current-replicas|\
+        --copy-to|--profile|--for|--patch|--patch-file|--filename|--kustomize|--restart|\
+        --class|--address|--pod-running-timeout|--api-version|--as|--overrides|--cascade|\
+        --subresource|--name|--max|--min|--cpu-percent|--target-port|--field-manager|\
+        --default-backend|--annotation|--env|--labels|--label-columns|--external-name|\
+        --node-port|--clusterip|--max-log-requests|--limit-bytes|--user|--cluster)
+            return 0 ;;
+    esac
+    return 1
+}
+
+# _ex_long VERB FLAG: canonical long name of a short flag.
+_ex_long() {
+    case "$2" in
+        -n) echo --namespace ;;
+        -o) echo --output ;;
+        -c) echo --container ;;
+        -l) echo --selector ;;
+        -k) echo --kustomize ;;
+        -L) echo --label-columns ;;
+        -A) echo --all-namespaces ;;
+        -w) echo --watch ;;
+        -i) echo --stdin ;;
+        -t) echo --tty ;;
+        -R) echo --recursive ;;
+        -r) echo --replicas ;;
+        -q) echo --quiet ;;
+        -h) echo --help ;;
+        -f) if [[ "$1" == "logs" ]]; then echo --follow; else echo --filename; fi ;;
+        -p) if [[ "$1" == "logs" ]]; then echo --previous; else echo --patch; fi ;;
+        *)  echo "$2" ;;
+    esac
+}
+
+# _ex_flag VERB LONG_NAME VALUE SHOWN: one line per flag. Flags this table
+# does not know get a neutral pointer to --help, never a guess.
+_ex_flag() {
+    local verb="$1" name="$2" val="$3" shown="$4" t
+    case "$name" in
+        --namespace)      t="namespace to act in: \"$val\"" ;;
+        --all-namespaces) t="across all namespaces" ;;
+        --context)        t="kubeconfig context (cluster + user) to use: \"$val\"" ;;
+        --kubeconfig)     t="kubeconfig file to use instead of the default" ;;
+        --request-timeout) t="give up on a single API request after $val" ;;
+        --output)
+            case "$val" in
+                yaml) t="output format: the full object as YAML" ;;
+                json) t="output format: the full object as JSON" ;;
+                wide) t="output format: table with extra columns (node, IP...)" ;;
+                name) t="output format: only kind/name" ;;
+                jsonpath=*) t="output format: only the fields selected by the JSONPath template" ;;
+                custom-columns=*) t="output format: table with the columns you define" ;;
+                *)    t="output format: $val" ;;
+            esac ;;
+        --selector)       t="only objects whose labels match: $val" ;;
+        --field-selector) t="only objects whose fields match, filtered server-side: $val" ;;
+        --sort-by)        t="sort the list by this JSONPath field: $val" ;;
+        --watch)          t="keep running and print changes as they happen" ;;
+        --show-labels)    t="add a column with all labels" ;;
+        --label-columns)  t="add a column for the label \"$val\"" ;;
+        --no-headers)     t="do not print the header row" ;;
+        --filename)       t="read the manifest from this file, directory or URL ('-' = stdin)" ;;
+        --kustomize)      t="build the kustomization in this directory and use the result" ;;
+        --recursive)
+            if [[ "$verb" == "explain" ]]; then t="print the whole field tree, without descriptions"
+            else t="process the -f directory recursively"; fi ;;
+        --api-version)    t="use this API group/version of the resource: $val" ;;
+        --follow)         t="stream new log lines until Ctrl+C" ;;
+        --previous)       t="logs of the previous instance of the container (the one that crashed)" ;;
+        --tail)           t="only the last $val lines" ;;
+        --since)          t="only logs newer than $val" ;;
+        --since-time)     t="only logs after this RFC3339 timestamp" ;;
+        --timestamps)     t="prefix each log line with its timestamp" ;;
+        --prefix)         t="prefix each log line with its pod and container name" ;;
+        --all-containers) t="all containers of the pod(s)" ;;
+        --max-log-requests) t="maximum number of pods to stream at once with a selector" ;;
+        --container)      t="container to target: \"$val\" (needed when the pod has several)" ;;
+        --containers)     t="show usage per container, not per pod" ;;
+        --stdin)          t="keep stdin open (interactive)" ;;
+        --tty)            t="allocate a terminal (TTY)" ;;
+        --quiet)          t="only print the output of the remote command" ;;
+        --replicas)       t="desired number of pods: $val" ;;
+        --current-replicas) t="only scale if the current replica count is $val" ;;
+        --dry-run)
+            case "$val" in
+                server) t="send to the API server (admission, validation) but persist nothing" ;;
+                client) t="build the object locally only; nothing is sent to be persisted" ;;
+                none)   t="no dry-run: the change is applied" ;;
+                *)      t="dry-run mode; see kubectl $verb --help" ;;
+            esac ;;
+        --server-side)    t="let the API server compute the merge (server-side apply)" ;;
+        --force)          t="see kubectl $verb --help: meaning depends on the verb, often destructive" ;;
+        --grace-period)   t="seconds given to the pod to stop before it is killed: $val" ;;
+        --now)            t="grace period of 1 second: stop almost immediately" ;;
+        --cascade)        t="what happens to dependents (background, foreground, orphan): $val" ;;
+        --wait)           t="wait for the operation to finish before returning" ;;
+        --timeout)        t="give up waiting after $val" ;;
+        --for)            t="condition to wait for: $val" ;;
+        --type)
+            case "$val" in
+                merge)     t="patch type: JSON merge patch (maps are merged, lists are replaced)" ;;
+                json)      t="patch type: JSON patch (list of add/remove/replace operations)" ;;
+                strategic) t="patch type: strategic merge (default; lists merged by key)" ;;
+                *)         t="type: $val; see kubectl $verb --help" ;;
+            esac ;;
+        --patch)          t="the patch itself, inline JSON or YAML" ;;
+        --patch-file)     t="file containing the patch" ;;
+        --subresource)    t="act on this subresource (status, scale...) instead of the object: $val" ;;
+        --from)
+            if [[ "$val" == cronjob/* ]]; then t="copy the job template of CronJob \"${val#cronjob/}\" (manual run)"
+            else t="source to create from: $val"; fi ;;
+        --schedule)       t="cron schedule (minute hour day-of-month month day-of-week): $val" ;;
+        --restart)        t="restart policy of the pods: $val" ;;
+        --image)
+            if [[ "$verb" == "debug" ]]; then t="image of the debug container: $val"
+            else t="container image to run: $val"; fi ;;
+        --target)         t="share the process namespace of container \"$val\" (see its processes)" ;;
+        --share-processes) t="with --copy-to: containers of the copy share one process namespace" ;;
+        --copy-to)        t="debug a copy of the pod named \"$val\" instead of the pod itself" ;;
+        --profile)        t="security profile of the debug container: $val" ;;
+        --port)           t="container port to declare: $val" ;;
+        --tcp)            t="service port mapping port:targetPort: $val" ;;
+        --rule)           t="ingress rule host/path=service:port[,tls[=secret]]: $val" ;;
+        --class)          t="IngressClass that should serve this Ingress: $val" ;;
+        --from-literal)   t="one key=value entry given on the command line" ;;
+        --from-file)      t="one entry per file ([key=]path); the content is the value" ;;
+        --from-env-file)  t="entries read from a KEY=value file" ;;
+        --ignore-daemonsets) t="proceed even though DaemonSet pods cannot be evicted (they stay)" ;;
+        --delete-emptydir-data) t="also evict pods using emptyDir volumes; that data is lost" ;;
+        --disable-eviction) t="delete pods directly instead of evicting: bypasses PodDisruptionBudgets" ;;
+        --to-revision)    t="roll back to revision $val instead of the previous one" ;;
+        --revision)       t="show the details of revision $val" ;;
+        --address)        t="local address(es) to listen on: $val" ;;
+        --all)            t="select every resource of the given type in the namespace" ;;
+        --overwrite)      t="allow changing a label/annotation that already exists" ;;
+        --minify)         t="only the part of the kubeconfig used by the current context" ;;
+        --rm)             t="delete the pod when the command exits" ;;
+        --help)           t="show the help of this command" ;;
+        *)                t="see kubectl ${verb:+$verb }--help" ;;
+    esac
+    _ex_row "$shown" "$t"
+}
+
+# _ex_positional VERB INDEX TOKEN SUBCOMMAND
+_ex_positional() {
+    local verb="$1" idx="$2" tok="$3" sub="$4" t
+    case "$verb" in
+        get|describe|delete|edit|scale|patch|label|annotate|autoscale|expose|wait)
+            if (( idx == 1 )); then
+                case "$tok" in
+                    */*) t="resource type/name: the ${tok%%/*} named \"${tok#*/}\"" ;;
+                    *,*) t="resource types (comma-separated list)" ;;
+                    *)   t="resource type" ;;
+                esac
+            elif [[ ( "$verb" == "label" || "$verb" == "annotate" ) && ( "$tok" == *=* || "$tok" == *- ) ]]; then
+                t="key=value to set (a trailing '-' removes the key)"
+            else
+                t="resource name"
+            fi ;;
+        logs|exec)
+            if (( idx == 1 )); then
+                case "$tok" in
+                    */*) t="${tok%%/*} \"${tok#*/}\": kubectl picks one of its pods" ;;
+                    *)   t="pod name" ;;
+                esac
+            else
+                t="container name"
+            fi ;;
+        debug)
+            case "$tok" in
+                node/*) t="node to debug: a pod is created on it with the host filesystem under /host" ;;
+                *)      t="pod to debug" ;;
+            esac ;;
+        rollout)
+            if (( idx == 1 )); then
+                case "$tok" in
+                    status)  t="subcommand: wait for the rollout and report progress (read-only)" ;;
+                    history) t="subcommand: list the revisions of the workload (read-only)" ;;
+                    restart) t="subcommand: recreate all pods with a rolling update, same spec" ;;
+                    undo)    t="subcommand: roll back to the previous revision" ;;
+                    pause)   t="subcommand: stop rolling out further changes" ;;
+                    resume)  t="subcommand: resume a paused rollout" ;;
+                    *)       t="subcommand: see kubectl rollout --help" ;;
+                esac
+            else
+                case "$tok" in
+                    */*) t="resource type/name: the ${tok%%/*} named \"${tok#*/}\"" ;;
+                    *)   if (( idx == 2 )); then t="resource type"; else t="resource name"; fi ;;
+                esac
+            fi ;;
+        port-forward)
+            if (( idx == 1 )); then
+                case "$tok" in
+                    */*) t="target: ${tok%%/*} \"${tok#*/}\" (a service forwards to one of its pods)" ;;
+                    *)   t="target pod" ;;
+                esac
+            else
+                case "$tok" in
+                    :*)  t="LOCAL:REMOTE ports: random local port → port ${tok#:} of the target" ;;
+                    *:*) t="LOCAL:REMOTE ports: localhost:${tok%%:*} → port ${tok##*:} of the target" ;;
+                    *)   t="port $tok, same number locally and on the target" ;;
+                esac
+            fi ;;
+        top)
+            if (( idx == 1 )); then t="what to measure (pods or nodes)"; else t="name"; fi ;;
+        explain)
+            t="resource type, then a dot-separated field path" ;;
+        create)
+            if (( idx == 1 )); then
+                t="kind of object to generate"
+            elif (( idx == 2 )) && [[ "$sub" == "secret" || "$sub" == "service" ]]; then
+                t="$sub type"
+            else
+                t="name of the new object"
+            fi ;;
+        cordon|uncordon|drain)
+            t="node name" ;;
+        cp)
+            if (( idx == 1 )); then t="source ([namespace/]pod:path or local path)"
+            else t="destination ([namespace/]pod:path or local path)"; fi ;;
+        config|auth|set)
+            if (( idx == 1 )); then t="subcommand: see kubectl $verb --help"
+            else t="argument of $verb $sub"; fi ;;
+        taint)
+            case "$tok" in
+                *:*-|*-) t="taint to remove (trailing '-')" ;;
+                *:*) t="taint to add: key[=value]:Effect" ;;
+                *)   if (( idx == 1 )); then t="resource type"; else t="node name"; fi ;;
+            esac ;;
+        run)
+            t="name of the pod to create" ;;
+        *)
+            t="argument: see kubectl $verb --help" ;;
+    esac
+    _ex_row "$tok" "$t"
+}
+
+# explain_cmd ARGV...: token-by-token breakdown of a kubectl command line.
+explain_cmd() {
+    [[ $# -eq 0 ]] && return 0
+    local bin="$1" verb="" sub="" idx=0 a name val
+    shift
+    echo -e "${BL}${ICON_PREFIX}${NC} ${B}What this command does${NC}"
+    if [[ "${bin##*/}" != "kubectl" ]]; then
+        _ex_row "${bin##*/}" "not a kubectl command: see ${bin##*/} --help"
+        return 0
+    fi
+    _ex_row "kubectl" "the Kubernetes command-line client; talks to the API server"
+    while [[ $# -gt 0 ]]; do
+        a="$1"; shift
+        case "$a" in
+            --)
+                case "$verb" in
+                    exec|debug) _ex_row "--" "end of kubectl flags; what follows runs inside the container" ;;
+                    create|run) _ex_row "--" "end of kubectl flags; what follows is the container command" ;;
+                    *)          _ex_row "--" "end of kubectl flags" ;;
+                esac
+                [[ $# -gt 0 ]] && _ex_row "$*" "command and its arguments"
+                break ;;
+            --*=*)
+                _ex_flag "$verb" "${a%%=*}" "${a#*=}" "$a" ;;
+            --*)
+                if _ex_takes_value "$verb" "$a" && [[ $# -gt 0 ]]; then
+                    val="$1"; shift
+                    _ex_flag "$verb" "$a" "$val" "$a $val"
+                else
+                    _ex_flag "$verb" "$a" "" "$a"
+                fi ;;
+            -it|-ti)
+                _ex_row "$a" "-i keeps stdin open, -t allocates a terminal: an interactive session" ;;
+            -[a-zA-Z])
+                name=$(_ex_long "$verb" "$a")
+                if _ex_takes_value "$verb" "$a" && [[ $# -gt 0 ]]; then
+                    val="$1"; shift
+                    _ex_flag "$verb" "$name" "$val" "$a $val"
+                else
+                    _ex_flag "$verb" "$name" "" "$a"
+                fi ;;
+            -[noclL]?*)
+                # Attached short value: -oyaml, -nkube-system.
+                _ex_flag "$verb" "$(_ex_long "$verb" "${a:0:2}")" "${a:2}" "$a" ;;
+            -?*)
+                _ex_row "$a" "see kubectl ${verb:+$verb }--help" ;;
+            *)
+                if [[ -z "$verb" ]]; then
+                    verb="$a"
+                    _ex_verb "$verb"
+                else
+                    idx=$((idx + 1))
+                    (( idx == 1 )) && sub="$a"
+                    _ex_positional "$verb" "$idx" "$a" "$sub"
+                fi ;;
+        esac
+    done
+    echo
+}
+
+# Shared footer of the action pages: the flags KLI passes for that verb.
+_flags() {
+    echo -e "\n${D}Flags:${NC}"
+    while [[ $# -gt 1 ]]; do
+        printf "  ${CY}%-24s${NC} ${D}%s${NC}\n" "$1" "$2"
+        shift 2
+    done
+}
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+MODE="$1"
+
+case "$MODE" in
+    explain-cmd)  shift; explain_cmd "$@"; exit 0 ;;
+    explain-line) kli_split_words "${2:-}"; explain_cmd "${KLI_WORDS[@]}"; exit 0 ;;
+    concept)
+        concept_card "${2:-}" || echo -e "${D}${ICON_PREFIX} No concept card for ${2:-<resource>}.${NC}"
+        exit 0 ;;
+esac
+
+TARGET="$2"; NAME="$3"; NS="$4"
+
+if [[ -z "$NS" ]]; then
+    if [[ "$MODE" != "preview" && -n "$NAME" ]]; then NS="$NAME"; NAME=""; else NS="default"; fi
+fi
+
+case "$MODE" in
+    "get"|"describe"|"edit"|"delete"|"logs"|"explain"|"rollout"|"scale"|"doctor"|"exec"|"debug"|"port-forward")
+        concept_card "$TARGET" && echo
+        echo -e "${D}${ICON_PREFIX}${NC} ${B}Live $TARGET in ${CY}$NS${NC}"
+        draw_line "Live $TARGET List in $NS"
+        kubectl get "$TARGET" -n "$NS" -o wide 2>/dev/null | head -n 40 | smart_color
+        ;;
+
+    "top")
+        concept_card "$TARGET" && echo
+        echo -e "${Y}${ICON_PREFIX}${NC} ${B}$TARGET Metrics in ${CY}$NS${NC}"
+        draw_line "$TARGET Usage in $NS"
+        cmd="kubectl top $TARGET"
+        [[ "$TARGET" != "nodes" ]] && cmd="$cmd -n $NS"
+        $cmd 2>/dev/null | smart_color
+        ;;
+
+    "preview")
+        if [[ "$NAME" == "ALL" ]]; then
+            echo -e "${G}${ICON_PREFIX}${NC} ${B}All $TARGET in ${CY}$NS${NC}"
+            draw_line "kubectl get $TARGET -n $NS"
+            kubectl get "$TARGET" -n "$NS" -o wide 2>/dev/null | head -n 40 | smart_color
+        else
+            echo -e "${G}${ICON_PREFIX}${NC} ${B}Details: $TARGET/$NAME ${D}(NS: $NS)${NC}"
+            draw_line "Details for $TARGET/$NAME in $NS"
+
+            if [[ "$TARGET" =~ ^pod ]]; then
+                echo -e "${BL}${ICON_PREFIX}${NC} ${B}Recent Logs (Last 20 lines):${NC}"
+                kubectl logs "$NAME" -n "$NS" --tail=20 2>/dev/null | sed 's/^/  /'
+                echo -e "${D}────────────────────────────────────────────────────────────${NC}"
+            fi
+
+            kubectl describe "$TARGET" "$NAME" -n "$NS" 2>/dev/null | \
+                head -n 120 | \
+                sed -E "s/^([ ]*[a-zA-Z0-9 ]+:)/${D}\1${NC}/" | \
+                smart_color
+        fi
+        ;;
+
+    "action")
+        case "$TARGET" in
+            "get")
+                echo -e "${G}${ICON_PREFIX}${NC} ${B}GET${NC}"
+                draw_line "kubectl get <resource> -n <namespace>"
+                echo -e "  List all instances of a resource type."
+                echo -e "  Shows name, status, restarts, age and more.\n"
+                echo -e "${D}Example:${NC}"
+                echo -e "  ${CY}kubectl get pods -n production${NC}"
+                echo -e "  ${CY}kubectl get deployments -n staging${NC}\n"
+                echo -e "${D}Tip: use ${B}describe${NC}${D} to get full details on one item.${NC}"
+                _flags "-n <namespace>" "namespace to list" \
+                       "-A" "all namespaces" \
+                       "-o wide|yaml|json" "more columns, or the full object" \
+                       "-l key=value" "filter by label" \
+                       "-w" "watch changes live"
+                ;;
+            "describe")
+                echo -e "${BL}${ICON_PREFIX}${NC} ${B}DESCRIBE${NC}"
+                draw_line "kubectl describe <resource> <name> -n <namespace>"
+                echo -e "  Full details about a specific resource:\n"
+                echo -e "  ${G}${ICON_ARROW}${NC} Events (errors, scheduling, restarts)"
+                echo -e "  ${G}${ICON_ARROW}${NC} Conditions and probe status"
+                echo -e "  ${G}${ICON_ARROW}${NC} Volume mounts & environment variables"
+                echo -e "  ${G}${ICON_ARROW}${NC} Labels & annotations\n"
+                echo -e "${Y}${ICON_WARN}${NC} ${D}Best action to diagnose a failing pod.${NC}"
+                _flags "-n <namespace>" "namespace of the resource" \
+                       "-l key=value" "describe every match of a label selector"
+                ;;
+            "doctor")
+                echo -e "${G}${ICON_PREFIX}${NC} ${B}DOCTOR${NC}"
+                draw_line "kli doctor <kind>/<name> -n <namespace>"
+                echo -e "  Diagnoses a failing workload for you.\n"
+                echo -e "  ${G}${ICON_ARROW}${NC} Collects status, events and previous logs"
+                echo -e "  ${G}${ICON_ARROW}${NC} Matches known failure patterns"
+                echo -e "  ${G}${ICON_ARROW}${NC} Ranks the likely causes"
+                echo -e "  ${G}${ICON_ARROW}${NC} Suggests the next kubectl commands\n"
+                echo -e "${D}By hand, the same investigation is:${NC}"
+                echo -e "  ${CY}kubectl describe pod <pod> -n <namespace>${NC}"
+                echo -e "  ${CY}kubectl logs <pod> -n <namespace> --previous${NC}"
+                echo -e "  ${CY}kubectl get events -n <namespace> --sort-by=.lastTimestamp${NC}\n"
+                echo -e "${ICON_INFO} ${D}Read-only: nothing is changed on the cluster.${NC}"
+                _flags "--previous" "logs of the container instance that crashed" \
+                       "--sort-by=.lastTimestamp" "oldest event first, newest last"
+                ;;
+            "app")
+                echo -e "${G}${ICON_PREFIX}${NC} ${B}APPLICATION VIEW${NC}"
+                draw_line "kli app <kind>/<name> -n <namespace>"
+                echo -e "  Everything that belongs to this workload, on one screen.\n"
+                echo -e "  ${G}${ICON_ARROW}${NC} Pods, Services, Ingresses and HTTPRoutes"
+                echo -e "  ${G}${ICON_ARROW}${NC} HPA and PodDisruptionBudget"
+                echo -e "  ${G}${ICON_ARROW}${NC} ConfigMaps, Secrets (names only) and volumes"
+                echo -e "  ${G}${ICON_ARROW}${NC} Referenced objects that do not exist are marked MISSING\n"
+                echo -e "${ICON_INFO} ${D}Read-only. Relations come from selectors and references, not from names.${NC}"
+                ;;
+            "changes")
+                echo -e "${G}${ICON_PREFIX}${NC} ${B}WHAT CHANGED${NC}"
+                draw_line "kli changes <kind>/<name> -n <namespace> --since 7d"
+                echo -e "  One timeline, newest first.\n"
+                echo -e "  ${G}${ICON_ARROW}${NC} Rollout revisions and what each one changed"
+                echo -e "  ${G}${ICON_ARROW}${NC} ConfigMap and Secret updates"
+                echo -e "  ${G}${ICON_ARROW}${NC} Scaling and Warning events\n"
+                echo -e "${D}By hand:${NC}"
+                echo -e "  ${CY}kubectl rollout history <kind>/<name> -n <namespace>${NC}"
+                echo -e "  ${CY}kubectl get events -n <namespace> --sort-by=.lastTimestamp${NC}\n"
+                echo -e "${ICON_INFO} ${D}Read-only.${NC}"
+                ;;
+            "compare")
+                echo -e "${G}${ICON_PREFIX}${NC} ${B}COMPARE${NC}"
+                draw_line "kli compare <kind>/<name> -n <namespace> --with <context>"
+                echo -e "  The same workload in another cluster, side by side.\n"
+                echo -e "  ${G}${ICON_ARROW}${NC} Image, replicas, requests and limits"
+                echo -e "  ${G}${ICON_ARROW}${NC} Environment variables (secret values are never read)"
+                echo -e "  ${G}${ICON_ARROW}${NC} Strategy, node selector, service account\n"
+                echo -e "${D}By hand:${NC}"
+                echo -e "  ${CY}kubectl --context <other> get <kind> <name> -n <namespace> -o yaml${NC}\n"
+                echo -e "${ICON_INFO} ${D}Read-only on both sides. The current context is never switched.${NC}"
+                ;;
+            "values")
+                echo -e "${G}${ICON_PREFIX}${NC} ${B}SECRET VALUES${NC}"
+                draw_line "kli secret <name> -n <namespace>"
+                echo -e "  Keys, sizes and kinds. Values stay masked.\n"
+                echo -e "  ${G}${ICON_ARROW}${NC} enter reveals one value, inside the view only"
+                echo -e "  ${G}${ICON_ARROW}${NC} ctrl+y copies it to the clipboard"
+                echo -e "  ${G}${ICON_ARROW}${NC} On prod, the secret name must be typed first\n"
+                echo -e "${D}By hand:${NC}"
+                echo -e "  ${CY}kubectl get secret <name> -n <namespace> -o jsonpath='{.data.<key>}' | base64 --decode${NC}\n"
+                echo -e "${Y}${ICON_WARN}${NC} ${D}Every reveal is written to the audit log, without the value.${NC}"
+                ;;
+            "logs")
+                echo -e "${CY}${ICON_PREFIX}${NC} ${B}LOGS${NC}"
+                draw_line "kubectl logs -f <pod> -n <namespace>"
+                echo -e "  Streams the stdout/stderr output of a container.\n"
+                echo -e "  ${G}${ICON_ARROW}${NC} Follows output in real-time (live)"
+                echo -e "  ${G}${ICON_ARROW}${NC} Shows application print/log output"
+                echo -e "  ${G}${ICON_ARROW}${NC} Press ${B}Ctrl+C${NC} to stop\n"
+                echo -e "${Y}${ICON_WARN}${NC} ${D}Only available for Pods.${NC}"
+                _flags "-f" "follow: stream new lines" \
+                       "--previous" "previous (crashed) container instance" \
+                       "--tail=<n>" "only the last n lines" \
+                       "--since=<duration>" "only lines newer than e.g. 10m" \
+                       "-c <container>" "pick a container in a multi-container pod" \
+                       "--all-containers" "every container of the pod"
+                ;;
+            "edit")
+                echo -e "${Y}${ICON_PREFIX}${NC} ${B}EDIT${NC}"
+                draw_line "kubectl edit <resource> <name> -n <namespace>"
+                echo -e "  Opens the resource YAML in your \$EDITOR (vi by default)."
+                echo -e "  Save and quit to apply changes immediately.\n"
+                echo -e "  ${G}${ICON_ARROW}${NC} Modify replicas, env vars, resource limits"
+                echo -e "  ${G}${ICON_ARROW}${NC} Update labels or annotations\n"
+                echo -e "${R}${ICON_WARN}${NC} ${D}Changes apply live to the cluster — be careful!${NC}"
+                _flags "kubectl diff -f <file>" "what KLI shows you before applying" \
+                       "kubectl replace -f <file>" "how KLI applies the edited copy"
+                ;;
+            "top")
+                echo -e "${Y}${ICON_PREFIX}${NC} ${B}TOP${NC}"
+                draw_line "kubectl top <resource> -n <namespace>"
+                echo -e "  Real-time CPU and Memory usage.\n"
+                echo -e "  ${G}${ICON_ARROW}${NC} Works for pods and nodes"
+                echo -e "  ${G}${ICON_ARROW}${NC} Identify resource-hungry containers\n"
+                echo -e "${D}Requires Metrics Server to be installed on the cluster.${NC}"
+                _flags "--containers" "one line per container" \
+                       "--sort-by=cpu|memory" "biggest consumer first" \
+                       "-A" "all namespaces"
+                ;;
+            "exec")
+                echo -e "${G}${ICON_PREFIX}${NC} ${B}EXEC${NC}"
+                draw_line "kubectl exec -it <pod> -n <namespace> -- sh"
+                echo -e "  Open an interactive shell inside a running container.\n"
+                echo -e "  ${G}${ICON_ARROW}${NC} Inspect files, run commands, debug live"
+                echo -e "  ${G}${ICON_ARROW}${NC} Auto-selects container if only one"
+                echo -e "  ${G}${ICON_ARROW}${NC} Prompts container selection if multiple\n"
+                echo -e "${Y}${ICON_WARN}${NC} ${D}Only available for running Pods.${NC}"
+                _flags "-i" "keep stdin open" \
+                       "-t" "allocate a terminal" \
+                       "-c <container>" "container to enter" \
+                       "-- <command>" "what to run inside (sh, bash...)"
+                ;;
+            "debug")
+                echo -e "${G}${ICON_PREFIX}${NC} ${B}DEBUG${NC}"
+                draw_line "kubectl debug -it <pod> --image=busybox --target=<container> -n <namespace>"
+                echo -e "  Adds an ephemeral container to a running pod.\n"
+                echo -e "  ${G}${ICON_ARROW}${NC} For images without a shell (distroless, scratch)"
+                echo -e "  ${G}${ICON_ARROW}${NC} Shares the pod network; with --target, its processes"
+                echo -e "  ${G}${ICON_ARROW}${NC} The pod is not restarted\n"
+                echo -e "${Y}${ICON_WARN}${NC} ${D}An ephemeral container cannot be removed: it stays in the pod spec until the pod is deleted.${NC}"
+                _flags "-it" "interactive session with a terminal" \
+                       "--image=<image>" "image of the debug container" \
+                       "--target=<container>" "share that container's process namespace" \
+                       "--copy-to=<name>" "debug a copy of the pod instead" \
+                       "node/<name>" "debug a node: host filesystem under /host"
+                ;;
+            "delete")
+                echo -e "${R}${ICON_PREFIX}${NC} ${B}DELETE${NC}"
+                draw_line "kubectl delete <resource> <name> -n <namespace>"
+                echo -e "  Permanently deletes a resource from the cluster.\n"
+                echo -e "  ${G}${ICON_ARROW}${NC} Pods managed by a Deployment restart automatically"
+                echo -e "  ${G}${ICON_ARROW}${NC} Deleting a Deployment removes all its pods"
+                echo -e "  ${R}${ICON_ARROW}${NC} PVC deletion may destroy persistent data\n"
+                echo -e "${R}${ICON_ERR}${NC} ${B}Irreversible. Use with care in production.${NC}"
+                _flags "--grace-period=<seconds>" "time given to pods to stop" \
+                       "--cascade=orphan" "keep the dependents (pods of a Deployment...)" \
+                       "--dry-run=server" "validate the deletion, delete nothing"
+                ;;
+            "explain")
+                echo -e "${BL}${ICON_PREFIX}${NC} ${B}EXPLAIN${NC}"
+                draw_line "kubectl explain <resource>"
+                echo -e "  API documentation for any Kubernetes resource type.\n"
+                echo -e "  ${G}${ICON_ARROW}${NC} Lists all available fields and their types"
+                echo -e "  ${G}${ICON_ARROW}${NC} Useful for writing YAML manifests"
+                echo -e "  ${G}${ICON_ARROW}${NC} Works on nested fields too\n"
+                echo -e "${D}Example: ${CY}kubectl explain deployment.spec.template${NC}\n"
+                echo -e "${ICON_INFO} ${D}No specific instance needed — works on resource type.${NC}"
+                _flags "--recursive" "the whole field tree, no descriptions" \
+                       "--api-version=<group/version>" "pick one version of the API"
+                ;;
+            "rollout")
+                echo -e "${CY}${ICON_PREFIX}${NC} ${B}ROLLOUT${NC}"
+                draw_line "kubectl rollout <subcommand> <deployment> -n <namespace>"
+                echo -e "  Manage the lifecycle of a Deployment rollout.\n"
+                echo -e "  ${G}status${NC}   ${D}Watch rollout progress live${NC}"
+                echo -e "  ${G}history${NC}  ${D}View revision history${NC}"
+                echo -e "  ${G}restart${NC}  ${D}Rolling restart (zero downtime)${NC}"
+                echo -e "  ${G}undo${NC}     ${D}Rollback to the previous version${NC}\n"
+                echo -e "${D}Mainly used for Deployments and StatefulSets.${NC}"
+                _flags "--to-revision=<n>" "undo: go back to a given revision" \
+                       "--revision=<n>" "history: details of one revision" \
+                       "--timeout=<duration>" "status: stop waiting after that long"
+                ;;
+            "port-forward")
+                echo -e "${CY}${ICON_PREFIX}${NC} ${B}PORT-FORWARD${NC}"
+                draw_line "kubectl port-forward <resource>/<name> <local>:<remote> -n <ns>"
+                echo -e "  Forward a local port to a port on a pod or service.\n"
+                echo -e "  ${G}${ICON_ARROW}${NC} Access services without exposing them publicly"
+                echo -e "  ${G}${ICON_ARROW}${NC} Works on pods and services"
+                echo -e "  ${G}${ICON_ARROW}${NC} Press ${B}Ctrl+C${NC} to stop\n"
+                echo -e "${D}Example: ${CY}kubectl port-forward pod/myapp-xxx 8080:80${NC}\n"
+                echo -e "${ICON_INFO} ${D}Will prompt for ports after selecting instance.${NC}"
+                _flags "<local>:<remote>" "localhost:<local> → port <remote> of the target" \
+                       "--address=<ip>" "listen on another local address"
+                ;;
+            "events")
+                echo -e "${Y}${ICON_PREFIX}${NC} ${B}EVENTS${NC}"
+                draw_line "kubectl get events -n <namespace> --sort-by=.lastTimestamp"
+                echo -e "  Lists all recent events in the namespace, sorted by time.\n"
+                echo -e "  ${G}${ICON_ARROW}${NC} First thing to check when a pod doesn't start"
+                echo -e "  ${G}${ICON_ARROW}${NC} Shows scheduling, image pull, and crash reasons"
+                echo -e "  ${G}${ICON_ARROW}${NC} Covers all resources in the namespace\n"
+                echo -e "${ICON_INFO} ${D}No instance needed — shows the whole namespace.${NC}"
+                _flags "--sort-by=.lastTimestamp" "oldest first, newest last" \
+                       "--field-selector type=Warning" "only warnings" \
+                       "-A" "all namespaces"
+                ;;
+            "scale")
+                echo -e "${G}${ICON_PREFIX}${NC} ${B}SCALE${NC}"
+                draw_line "kubectl scale <resource> <name> --replicas=N -n <namespace>"
+                echo -e "  Adjust the number of running replicas.\n"
+                echo -e "  ${G}${ICON_ARROW}${NC} Scale up   → more replicas for capacity"
+                echo -e "  ${G}${ICON_ARROW}${NC} Scale down → fewer replicas to save resources"
+                echo -e "  ${G}${ICON_ARROW}${NC} Set to 0 to pause a service entirely\n"
+                echo -e "${Y}${ICON_WARN}${NC} ${D}A HorizontalPodAutoscaler may override manual scaling.${NC}"
+                _flags "--replicas=<n>" "desired number of pods" \
+                       "--current-replicas=<n>" "only scale if the current count matches"
+                ;;
+            *)
+                # Resource-type pickers (kli find) reuse this preview.
+                concept_card "$TARGET" || echo -e "${D}${ICON_PREFIX} Select an action to see its description.${NC}"
+                ;;
+        esac
+        ;;
+esac

@@ -1,0 +1,21 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: oom}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: hog, namespace: oom}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: hog}}
+  template:
+    metadata: {labels: {app: hog}}
+    spec:
+      containers:
+        - name: app
+          image: busybox:1.36
+          # tail buffers /dev/zero forever: reliable OOM under a 16Mi limit.
+          command: ["sh", "-c", "echo allocating; tail /dev/zero"]
+          resources:
+            requests: {memory: 16Mi, cpu: 10m}
+            limits: {memory: 16Mi}

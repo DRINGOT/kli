@@ -1,0 +1,5 @@
+title=Unschedulable: CPU insuficiente en los nodos
+summary=Ningún nodo tiene suficiente CPU sin reservar para los requests de este pod. La programación usa los requests, no el uso real.
+cause=El request de CPU del pod es mayor que lo que le queda a cualquier nodo (o mayor que un nodo entero)
+cause=El clúster está lleno: otros pods ya reservan la CPU
+cause=No hay autoscaler, o el autoscaler no puede añadir un nodo lo bastante grande

@@ -1,0 +1,13 @@
+{
+  "_note": "handwritten; ASSUMPTION: GKE message text written from memory of the GKE docs, verify on a real cluster",
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "type": "Warning",
+      "reason": "FailedCreatePodSandBox",
+      "count": 31,
+      "message": "Failed to create pod sandbox: rpc error: code = Unknown desc = failed to setup network for sandbox \"8f2a\": plugin type=\"gke\" failed (add): failed to allocate for range 0: no IP addresses available in range set: 10.52.3.1-10.52.3.254"
+    }
+  ]
+}

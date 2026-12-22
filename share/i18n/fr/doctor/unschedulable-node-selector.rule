@@ -1,0 +1,5 @@
+title=Non planifiable : aucun nœud ne correspond au nodeSelector / à la node affinity du pod
+summary=Le pod demande des labels de nœud (nodeSelector ou affinity) qu'aucun nœud planifiable ne porte.
+cause=Faute de frappe dans la clé ou la valeur du label de nodeSelector / affinity
+cause=Le node pool visé n'existe pas, est réduit à zéro, ou ses nœuds n'ont pas le label
+cause=Une pod (anti-)affinity obligatoire ne peut pas être satisfaite avec les pods actuels

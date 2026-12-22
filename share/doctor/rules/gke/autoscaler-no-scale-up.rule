@@ -1,0 +1,16 @@
+# ASSUMPTION: NotTriggerScaleUp is the event reason posted on a pending pod when
+# no node pool could host it even after a scale-up.
+id=gke-autoscaler-no-scale-up
+title=GKE autoscaler: no scale-up, no node pool can host this pod
+priority=84
+match_kind=pod
+match_event=^NotTriggerScaleUp$
+summary=The cluster autoscaler looked at every node pool and none would fit this pod, even with a brand-new node.
+cause=nodeSelector / affinity / tolerations match no existing node pool (and node auto-provisioning is off)
+cause=The pod requests more CPU or memory than the largest machine type of the eligible pools
+cause=Autoscaling is disabled on the pool that matches, or the pool cannot scale in the required zone (zonal PV)
+command=kubectl get events -n {ns} --field-selector involvedObject.name={pod}
+command=kubectl get pod {pod} -n {ns} -o jsonpath='{.spec.nodeSelector}{"\n"}{.spec.tolerations}{"\n"}{.spec.containers[*].resources.requests}'
+command=kubectl get nodes -L cloud.google.com/gke-nodepool,node.kubernetes.io/instance-type,topology.kubernetes.io/zone
+command=gcloud container node-pools list --cluster {cluster} --location {location} --project {project} --format='table(name,config.machineType,autoscaling.enabled,autoscaling.maxNodeCount)'
+learn_more=https://cloud.google.com/kubernetes-engine/docs/how-to/cluster-autoscaler-visibility

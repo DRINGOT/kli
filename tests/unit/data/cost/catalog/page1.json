@@ -1,0 +1,173 @@
+{
+ "skus": [
+  {
+   "description": "E2 Instance Core running in Netherlands",
+   "category": {
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "pricingExpression": {
+      "usageUnit": "h",
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 20000000
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "E2 Instance Ram running in Netherlands",
+   "category": {
+    "resourceFamily": "Compute",
+    "resourceGroup": "RAM",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "pricingExpression": {
+      "usageUnit": "GiBy.h",
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 3000000
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "Spot Preemptible E2 Instance Core running in Netherlands",
+   "category": {
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "Preemptible"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "pricingExpression": {
+      "usageUnit": "h",
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 6000000
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "E2 Custom Instance Core running in Netherlands",
+   "category": {
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "pricingExpression": {
+      "usageUnit": "h",
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 99000000
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "E2 Instance Core running in Iowa",
+   "category": {
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "OnDemand"
+   },
+   "serviceRegions": [
+    "us-central1"
+   ],
+   "pricingInfo": [
+    {
+     "pricingExpression": {
+      "usageUnit": "h",
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 77000000
+        }
+       }
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "description": "Commitment v1: E2 Cpu in Netherlands for 1 Year",
+   "category": {
+    "resourceFamily": "Compute",
+    "resourceGroup": "CPU",
+    "usageType": "Commit1Yr"
+   },
+   "serviceRegions": [
+    "europe-west4"
+   ],
+   "pricingInfo": [
+    {
+     "pricingExpression": {
+      "usageUnit": "h",
+      "tieredRates": [
+       {
+        "startUsageAmount": 0,
+        "unitPrice": {
+         "currencyCode": "USD",
+         "units": "0",
+         "nanos": 55000000
+        }
+       }
+      ]
+     }
+    }
+   ]
+  }
+ ],
+ "nextPageToken": "page2"
+}

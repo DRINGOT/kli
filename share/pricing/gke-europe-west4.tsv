@@ -1,0 +1,15 @@
+# GKE / Compute Engine list prices for region europe-west4 (Netherlands).
+# Tab-separated. Prices are per vCPU-hour and per GB-hour of memory (on-demand and spot).
+# Every value must carry its own source URL and retrieval date. Unknown = n/a (shown as n/a by kli cost).
+# Status on 2026-12-16: no value could be read reliably from the official pages (prices are
+# rendered client-side per region), so every price is n/a. See README.md to fill this in.
+family	ondemand_vcpu_hour	ondemand_gb_hour	spot_vcpu_hour	spot_gb_hour	currency	source_url	retrieved
+e2	n/a	n/a	n/a	n/a	n/a	https://cloud.google.com/compute/vm-instance-pricing	2026-12-16
+n1	n/a	n/a	n/a	n/a	n/a	https://cloud.google.com/compute/vm-instance-pricing	2026-12-16
+n2	n/a	n/a	n/a	n/a	n/a	https://cloud.google.com/compute/vm-instance-pricing	2026-12-16
+n2d	n/a	n/a	n/a	n/a	n/a	https://cloud.google.com/compute/vm-instance-pricing	2026-12-16
+t2d	n/a	n/a	n/a	n/a	n/a	https://cloud.google.com/compute/vm-instance-pricing	2026-12-16
+n4	n/a	n/a	n/a	n/a	n/a	https://cloud.google.com/compute/vm-instance-pricing	2026-12-16
+c3	n/a	n/a	n/a	n/a	n/a	https://cloud.google.com/compute/vm-instance-pricing	2026-12-16
+c3d	n/a	n/a	n/a	n/a	n/a	https://cloud.google.com/compute/vm-instance-pricing	2026-12-16
+autopilot	n/a	n/a	n/a	n/a	n/a	https://cloud.google.com/kubernetes-engine/pricing	2026-12-16

@@ -1,0 +1,8 @@
+PodDisruptionBudget (pdb) · policy/v1 (ميزانية الانقطاع)
+
+يحدد كم Pod من تطبيق ما يمكن أن يكون متوقفا في الوقت نفسه أثناء
+الانقطاعات الطوعية مثل تفريغ العقد (drain) والترقيات. لا
+يحمي من الانهيارات أو أعطال العقد.
+
+راقب: ALLOWED DISRUPTIONS؛ القيمة 0 توقف kubectl drain.
+Docs: https://kubernetes.io/docs/concepts/workloads/pods/disruptions/

@@ -1,0 +1,6 @@
+title=GKE: رفض سحب الصورة من Artifact Registry / GCR (حساب خدمة العقدة يفتقد artifactregistry.reader)
+summary=رفض Artifact Registry سحب {image}. على GKE يسحب kubelet الصور بحساب الخدمة الخاص بمجموعة العقد، لا بهوية الـ Pod.
+cause=حساب خدمة العقدة يفتقد roles/artifactregistry.reader على المستودع (أو على مشروعه)
+cause=الصورة موجودة في مشروع آخر ولا يوجد ربط IAM بين المشروعين
+cause=أنشئت مجموعة العقد بنطاقات وصول مقيدة (بدون devstorage.read_only / cloud-platform)
+cause=المستودع أو مسار الصورة خاطئ، وهو ما يبلغ عنه Artifact Registry أيضا كخطأ في الصلاحيات

@@ -1,0 +1,5 @@
+title=Unschedulable: PodのnodeSelector / Node Affinityに一致するノードがない
+summary=Podが要求するノードラベル (nodeSelectorまたはaffinity) を持つ、スケジュール可能なノードがありません。
+cause=nodeSelector / affinityのラベルのキーまたは値のタイプミス
+cause=対象のノードプールが存在しない、ゼロにスケールされている、またはそのノードにラベルがない
+cause=必須のPod (Anti-)Affinityを、現在のPodの配置では満たせない

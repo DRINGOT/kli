@@ -1,0 +1,8 @@
+Ingress (ing) · networking.k8s.io/v1
+
+Reglas de enrutamiento HTTP(S) desde fuera del clúster hacia Services:
+host, ruta y TLS. Por sí solo no hace nada: un ingress controller debe
+ejecutarse en el clúster y vigilar los objetos Ingress de su clase.
+
+Fíjate en: CLASS, HOSTS, ADDRESS (vacío = ningún controller lo ha tomado).
+Docs: https://kubernetes.io/docs/concepts/services-networking/ingress/

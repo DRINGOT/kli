@@ -1,0 +1,5 @@
+title=CreateContainerConfigError: 参照先のConfigMap (またはそのキー) が存在しない
+summary=コンテナ {container} は、namespace {ns} に存在しないConfigMap、またはそこにないキーから環境変数を読み込もうとしています。
+cause=ConfigMapがnamespace {ns} に作成されていない (未デプロイ、namespaceの誤り、名前のタイプミス)
+cause=ConfigMapは存在するが、configMapKeyRefで参照しているキーがない
+cause=ワークロードが参照したまま、ConfigMapの名前が変更された、または削除された

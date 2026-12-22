@@ -1,0 +1,16 @@
+# ASSUMPTION: FailedScaleUp event text from memory of the cluster autoscaler
+# visibility events (scale.up.error.quota.exceeded).
+id=gke-autoscaler-quota
+title=GKE autoscaler: scale-up failed, Compute Engine quota exceeded
+priority=90
+match_kind=pod
+match_event=^FailedScaleUp$
+match_event_message=[Qq]uota|QUOTA_EXCEEDED
+summary=The cluster autoscaler tried to add a node for this pod but the project hit a Compute Engine quota.
+cause=Regional CPU, in-use IP address, or persistent disk quota is exhausted
+cause=Quota for the specific machine family (GPU, C3, N2D...) is too low
+cause=Another cluster or team in the same project consumes the quota
+command=kubectl get events -n {ns} --field-selector involvedObject.name={pod}
+command=kubectl get nodes -L cloud.google.com/gke-nodepool,topology.kubernetes.io/zone
+command=gcloud compute regions describe <region> --project {project} --format='table(quotas.metric,quotas.usage,quotas.limit)'
+learn_more=https://cloud.google.com/kubernetes-engine/docs/troubleshooting/cluster-autoscaler-scale-up

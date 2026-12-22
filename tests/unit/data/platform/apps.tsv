@@ -1,0 +1,3 @@
+argocd	shop	default	OutOfSync	Degraded	0123456789abcdef0123456789abcdef01234567	shop	Failed
+argocd	blog	web	Synced	Healthy	fedcba98	blog	Succeeded
+argocd	fresh						

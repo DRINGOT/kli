@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# kli-lang - choose the interface language (lang= in the config)
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+
+lang_usage() {
+    cat <<USAGE
+Usage: kli-lang                 pick the language on a screen (a list when piped)
+       kli-lang <code>          set it: $KLI_LANGS
+       kli-lang auto            follow the system locale again
+
+Writes lang= in $KLI_CONFIG_DIR/config. KLI_LANG=<code> overrides it for one run.
+USAGE
+}
+
+# code<TAB>name in the language itself<TAB>note
+lang_rows() {
+    local sys
+    # What "auto" would give: the same lookup without the config entry.
+    sys=$(KLI_CFG_lang='' kli_lang)
+    printf 'auto\t%s\t%s\n' "$(kli_t lang.auto 'Follow the system')" "($sys)"
+    printf 'en\tEnglish\t\n'
+    printf 'fr\tFrançais\t\n'
+    printf 'es\tEspañol\t\n'
+    printf 'zh\t简体中文\t%s\n' "$(kli_t lang.review 'machine-assisted, awaiting native review')"
+    printf 'ja\t日本語\t%s\n' "$(kli_t lang.review 'machine-assisted, awaiting native review')"
+    printf 'ar\tالعربية\t%s\n' "$(kli_t lang.experimental 'experimental: right-to-left text depends on the terminal')"
+}
+
+lang_current() { local c; c=$(kli_cfg lang); printf '%s' "${c:-auto}"; }
+
+lang_set() {
+    local code="$1"
+    case "$code" in
+        auto|"") code="" ;;
+        *) if [[ " $KLI_LANGS " != *" $code "* ]]; then
+               echo "kli-lang: unknown language '$1' (one of: auto $KLI_LANGS)" >&2
+               return 2
+           fi ;;
+    esac
+    if ! kli_config_set lang "$code"; then
+        echo "kli-lang: could not write $KLI_CONFIG_DIR/config" >&2
+        return 1
+    fi
+    kli_i18n_load
+    [[ -n "${KLI_LANG:-}" ]] && \
+        echo "kli-lang: note: KLI_LANG=$KLI_LANG is set and wins over the config for this shell." >&2
+    return 0
+}
+
+case "${1:-}" in
+    -h|--help) lang_usage; exit 0 ;;
+    --plain) shift; set -- ;;
+    "") ;;
+    *) lang_set "$1" || exit $?
+       echo "lang=$(lang_current) (active: $KLI_LANG_ACTIVE)"
+       exit 0 ;;
+esac
+
+CUR=$(lang_current)
+if [[ ! -t 1 ]]; then
+    # Read by scripts: English, like every --plain output.
+    KLI_LANG_ACTIVE=en
+    printf 'CODE\tNAME\tNOTE\tCURRENT\n'
+    lang_rows | awk -F'\t' -v c="$CUR" '{ printf "%s\t%s\t%s\t%s\n", $1, $2, $3, ($1 == c ? "*" : "") }'
+    exit 0
+fi
+
+# The current choice is marked and the cursor starts on it. Typing searches
+# the code and the name, not the notes ("fr" must not find "from").
+LIST=$(lang_rows | LC_ALL=C awk -F'\t' -v c="$CUR" -v g="$G" -v d="$D" -v nc="$NC" '
+    { mark = ($1 == c) ? g "●" nc : " "
+      printf "%s\t %s  %-6s %s\t %s%s%s\n", $1, mark, $1, $2, d, $3, nc }')
+POS=$(lang_rows | awk -F'\t' -v c="$CUR" '$1 == c { print NR; exit }')
+# shellcheck disable=SC2086
+SEL=$(printf '%s\n' "$LIST" | fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+    --ansi --delimiter=$'\t' --with-nth=2,3 --nth=1 \
+    --bind "load:pos(${POS:-1})" \
+    --header-label=" $(kli_t lang.title LANGUAGE) " \
+    --input-label=" $(kli_t lang.input Language) " \
+    --header="$(kli_t lang.header 'kubectl commands, --plain output and the audit log stay in English.')")
+[[ -z "$SEL" ]] && exit 10
+CODE="${SEL%%$'\t'*}"
+lang_set "$CODE" || { kli_pause; exit 1; }
+exit 0

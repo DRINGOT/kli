@@ -1,0 +1,5 @@
+title=فشل مسبار liveness: يواصل kubelet إعادة تشغيل الحاوية
+summary=تقتل الحاوية {container} ويعاد تشغيلها لأن مسبار liveness (أو startup) الخاص بها يفشل.
+cause=التطبيق بطيء جدا في البدء وليس لديه startupProbe / قيمة initialDelaySeconds قصيرة جدا
+cause=المسبار يستهدف منفذا أو مسارا خاطئا
+cause=التطبيق يتجمد فعلا أو يدخل في deadlock تحت الحمل (المسبار يؤدي عمله)

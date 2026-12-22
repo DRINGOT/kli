@@ -1,0 +1,5 @@
+gke-cl-default-pool-aaaa   <none>   4       16Gi
+gke-cl-pool-a-1111         pool-a   3920m   12698580Ki
+gke-cl-pool-a-2222         pool-a   3920m   12698580Ki
+gke-cl-pool-b-3333         pool-b   8       30Gi
+gke-cl-pool-c-4444         pool-c   2       2048Mi

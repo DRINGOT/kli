@@ -1,0 +1,5 @@
+title=Unschedulable: ノードのCPUが不足している
+summary=このPodのrequestsを満たすだけの未予約のCPUを持つノードがありません。スケジューリングは実際の使用量ではなくrequestsに基づきます。
+cause=PodのCPU requestが、どのノードの残りよりも大きい (またはノード1台分より大きい)
+cause=クラスターが満杯: 他のPodがすでにCPUを予約している
+cause=オートスケーラーがない、またはオートスケーラーが十分な大きさのノードを追加できない

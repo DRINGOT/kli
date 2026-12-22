@@ -1,0 +1,6 @@
+title=GKE：Artifact Registry / GCR 拉取被拒绝（节点服务账号缺少 artifactregistry.reader）
+summary=Artifact Registry 拒绝拉取 {image}。在 GKE 上，kubelet 使用节点池的服务账号拉取镜像，而不是 Pod 的身份。
+cause=节点服务账号在该代码库（或其所在项目）上缺少 roles/artifactregistry.reader
+cause=镜像位于另一个项目中，且没有跨项目的 IAM 绑定
+cause=节点池创建时使用了受限的访问范围（没有 devstorage.read_only / cloud-platform）
+cause=代码库或镜像路径错误，Artifact Registry 同样会将其报告为权限错误

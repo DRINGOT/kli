@@ -1,0 +1,5 @@
+title=Unschedulable：节点上有此 Pod 无法容忍的污点
+summary=节点被污点预留，而 Pod 没有匹配的容忍度。控制平面节点总会计入此项，因此请先阅读调度器消息中的其他原因。
+cause=Pod 缺少对专用节点池（Spot、GPU、团队污点）的容忍度
+cause=节点已被 cordon 或处于 NotReady（node.kubernetes.io/unschedulable、not-ready、unreachable）
+cause=没有污点的节点已满，只剩下带污点的节点

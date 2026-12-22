@@ -1,0 +1,5 @@
+title=Initコンテナが失敗: Podがメインコンテナの起動まで進まない
+summary=Initコンテナ {container} がエラーで終了しています。すべてのInitコンテナが成功するまで、メインコンテナはPodInitializingのままです。
+cause=初期化処理そのものが失敗している (マイグレーション、依存先の待機、ダウンロード): そのログを確認
+cause=Initコンテナのcommandまたはargsが誤っている
+cause=Initコンテナが待機している依存先に到達できない

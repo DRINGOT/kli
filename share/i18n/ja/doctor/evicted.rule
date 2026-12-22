@@ -1,0 +1,5 @@
+title=Evicted: ノードのリソース不足により、kubeletがPodを退避させた
+summary=ノードがメモリ、ディスク、PIDの逼迫状態になり、kubeletがこのPodを退避させました。退避したPodはその場では再起動されず、コントローラーが新しいPodを作成します。
+cause=逼迫したノード上で、Podがrequestを超えるメモリまたはエフェメラルストレージを使っている
+cause=Podがephemeral-storageのlimitを超えた (ログ、emptyDir、書き込み可能レイヤー)
+cause=スケジュールされたワークロードに対してノードが小さすぎる、またはオーバーコミットされている

@@ -1,0 +1,5 @@
+title=Le conteneur s'est arrêté en erreur (code de sortie non nul)
+summary=Le conteneur {container} s'est terminé avec un code de sortie non nul. Ce qu'il a affiché avant de s'arrêter est la meilleure piste.
+cause=L'application a échoué (erreur non gérée, mauvais arguments, configuration manquante) : lisez les logs
+cause=Une dépendance était injoignable au démarrage du processus
+cause=Le processus a reçu SIGTERM / SIGKILL (code 143 / 137) pendant un rollout, une éviction ou l'arrêt d'un nœud

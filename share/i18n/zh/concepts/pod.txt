@@ -1,0 +1,9 @@
+Pod (po) · v1
+
+Kubernetes 运行的最小单元：一个或多个容器，共享网络地址和卷，
+并被一起调度到同一个节点上。
+Pod 是可随时丢弃的。通常由控制器（Deployment、StatefulSet、Job...）
+创建和替换它们；你很少需要手动创建 Pod。
+
+关注：STATUS、RESTARTS；不是 Running 时，再看 describe 和 logs。
+Docs: https://kubernetes.io/docs/concepts/workloads/pods/

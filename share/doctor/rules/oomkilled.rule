@@ -1,0 +1,14 @@
+id=oomkilled
+title=OOMKilled: the container exceeded its memory limit and was killed
+priority=70
+match_kind=pod|job
+match_status=^(Init:)?OOMKilled$
+summary=Container {container} was killed by the kernel OOM killer (exit code 137) because it used more memory than its limit allows.
+cause=The memory limit is lower than what the application really needs
+cause=Memory leak, or a load spike (large request, big batch, cache growth)
+cause=Runtime heap not sized from the container limit (JVM -Xmx, Node --max-old-space-size, GOMEMLIMIT)
+command=kubectl get pod {pod} -n {ns} -o jsonpath='{range .spec.containers[*]}{.name}{"\t"}{.resources}{"\n"}{end}'
+command=kubectl top pod {pod} -n {ns} --containers
+command=kubectl logs {pod} -n {ns} -c {container} --previous --tail=100
+command=kubectl describe pod {pod} -n {ns}
+learn_more=https://kubernetes.io/docs/tasks/configure-pod-container/assign-memory-resource/

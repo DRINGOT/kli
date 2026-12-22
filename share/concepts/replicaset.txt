@@ -1,0 +1,8 @@
+ReplicaSet (rs) · apps/v1
+
+Keeps a fixed number of identical pods running, selected by labels.
+You normally do not manage it yourself: a Deployment creates one
+ReplicaSet per revision and scales them up and down during a rollout.
+
+Look at: DESIRED vs READY; old revisions stay at 0 for rollbacks.
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/

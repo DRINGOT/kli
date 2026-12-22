@@ -1,0 +1,7 @@
+shop          api-7d9f8c6b5-aaaaa        app       37m    100Mi
+shop          api-7d9f8c6b5-aaaaa        sidecar   1m     10Mi
+shop          api-7d9f8c6b5-bbbbb        app       10m    80Mi
+shop          api-7d9f8c6b5-bbbbb        sidecar   1m     8Mi
+shop          db-0                       db        280m   210Mi
+kube-system   coredns-5d78c9869d-xxxxx   coredns   5m     20Mi
+batch         solo                       main      1m     2Mi

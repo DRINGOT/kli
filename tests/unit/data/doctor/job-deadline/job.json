@@ -1,0 +1,20 @@
+{
+  "_note": "handwritten",
+  "apiVersion": "batch/v1",
+  "kind": "Job",
+  "metadata": {
+    "name": "slow-export",
+    "namespace": "batch"
+  },
+  "status": {
+    "failed": 1,
+    "conditions": [
+      {
+        "type": "Failed",
+        "status": "True",
+        "reason": "DeadlineExceeded",
+        "message": "Job was active longer than specified deadline"
+      }
+    ]
+  }
+}

@@ -1,0 +1,12 @@
+{
+ "error": {
+  "code": 403,
+  "message": "Cloud Billing API has not been used in project demo-proj before or it is disabled.",
+  "status": "PERMISSION_DENIED",
+  "details": [
+   {
+    "reason": "SERVICE_DISABLED"
+   }
+  ]
+ }
+}

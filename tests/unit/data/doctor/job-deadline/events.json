@@ -1,0 +1,13 @@
+{
+  "_note": "handwritten",
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "type": "Warning",
+      "reason": "DeadlineExceeded",
+      "count": 1,
+      "message": "Job was active longer than specified deadline"
+    }
+  ]
+}

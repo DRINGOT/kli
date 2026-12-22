@@ -1,0 +1,19 @@
+{
+  "_note": "handwritten",
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "type": "Warning",
+      "reason": "Failed",
+      "count": 4,
+      "message": "Failed to pull image \"nginx:1.99.99\": rpc error: code = NotFound desc = failed to pull and unpack image \"docker.io/library/nginx:1.99.99\": failed to resolve reference \"docker.io/library/nginx:1.99.99\": docker.io/library/nginx:1.99.99: not found"
+    },
+    {
+      "type": "Warning",
+      "reason": "Failed",
+      "count": 4,
+      "message": "Error: ErrImagePull"
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+gke-cl-pool-a-1111   <none>   Running
+gke-cl-pool-a-1111   true     Running
+gke-cl-pool-a-2222   <none>   Running
+gke-cl-pool-a-2222   <none>   Succeeded
+gke-cl-pool-b-3333   <none>   Pending
+<none>               <none>   Pending

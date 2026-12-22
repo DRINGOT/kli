@@ -1,0 +1,5 @@
+title=GKE Workload Identity：Google API 对此 Pod 的身份返回了 403
+summary=某个 Google Cloud API 拒绝了 Pod 通过 ServiceAccount {sa} 获得的凭据。
+cause=ServiceAccount {sa} 没有 iam.gke.io/gcp-service-account 注解，因此 Pod 并不是你授权的那个身份
+cause=Google 服务账号（或 KSA 主体）缺少其所调用资源的 IAM 角色
+cause=节点池未启用 Workload Identity（GKE_METADATA），因此 Pod 使用的是节点服务账号

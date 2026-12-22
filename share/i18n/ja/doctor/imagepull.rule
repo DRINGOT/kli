@@ -1,0 +1,5 @@
+title=ImagePullBackOff: イメージをpullできない
+summary=kubeletが {image} をpullできません。レジストリの正確なエラーはPodの "Failed" イベントにあります。
+cause=イメージ名またはタグのタイプミス、またはタグが存在しない
+cause=プライベートレジストリなのにimagePullSecretがない (または誤っている)
+cause=ノードがレジストリに到達できない (DNS、ファイアウォール、プロキシ、レート制限)

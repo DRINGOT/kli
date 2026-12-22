@@ -1,0 +1,5 @@
+title=Evicted : le kubelet a retiré le pod car le nœud manquait de ressources
+summary=Le nœud était sous pression mémoire, disque ou PID et le kubelet a évincé ce pod. Un pod évincé n'est pas redémarré sur place ; son contrôleur en crée un nouveau.
+cause=Le pod utilise plus de mémoire ou de stockage éphémère qu'il n'en demande, sur un nœud sous pression
+cause=Le pod a dépassé sa limite ephemeral-storage (logs, emptyDir, couche inscriptible)
+cause=Le nœud est trop petit ou surchargé pour les workloads qui y sont placés

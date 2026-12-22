@@ -1,0 +1,13 @@
+{
+  "_note": "handwritten",
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "type": "Warning",
+      "reason": "Failed",
+      "count": 9,
+      "message": "Error: container has runAsNonRoot and image will run as root (pod: \"api_shop(0000)\", container: app)"
+    }
+  ]
+}

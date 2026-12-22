@@ -1,0 +1,8 @@
+Service (svc) · v1
+
+ラベルセレクターで選ばれる、入れ替わるPodの集合の前に置く安定した名前と
+仮想IP。タイプ: ClusterIP (クラスター内部)、
+NodePort、LoadBalancer (外部)、ExternalName (DNSエイリアス)。
+
+確認: セレクターがPodのラベルに一致しないと、エンドポイントがありません。
+Docs: https://kubernetes.io/docs/concepts/services-networking/service/

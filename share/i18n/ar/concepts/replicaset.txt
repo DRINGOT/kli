@@ -1,0 +1,8 @@
+ReplicaSet (rs) · apps/v1 (مجموعة نسخ متماثلة)
+
+يبقي عددا ثابتا من الـ Pods المتطابقة قيد التشغيل، يختارها عبر التسميات (labels).
+لا تديره بنفسك عادة: ينشئ الـ Deployment ReplicaSet
+واحدا لكل مراجعة ويزيد عدد نسخه أو ينقصه أثناء rollout.
+
+راقب: DESIRED مقابل READY؛ تبقى المراجعات القديمة على 0 من أجل rollback.
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/

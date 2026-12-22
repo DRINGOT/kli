@@ -1,0 +1,8 @@
+Deployment (deploy) · apps/v1
+
+声明一个无状态应用：一个 Pod 模板和一个副本数。
+修改模板会通过新的 ReplicaSet 启动滚动更新；
+之前的修订版本会被保留，以便你回滚。
+
+关注：READY、UP-TO-DATE、AVAILABLE；kubectl rollout status/undo。
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/deployment/

@@ -1,0 +1,607 @@
+#!/usr/bin/env bash
+# kli-node - Cluster Node Resource Dashboard
+
+SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+source "$SCRIPT_DIR/kli-ui" || exit 1
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "0.2.0")
+QUERY=""; [[ "${1:-}" != --* && -n "${1:-}" ]] && QUERY="$1"
+
+# --- PROGRESS BAR---
+make_bar() {
+    local pct="${1//%/}"
+    local width=16
+    (( pct < 0 )) && pct=0
+    (( pct > 100 )) && pct=100
+    local filled=$(( pct * width / 100 ))
+    local empty=$(( width - filled ))
+    local color
+    if   (( pct >= 80 )); then color=$R
+    elif (( pct >= 60 )); then color=$Y
+    else color=$G
+    fi
+    printf "["
+    printf "${color}"
+    local i; for (( i=0; i<filled; i++ )); do printf '█'; done
+    printf "${D}"
+    for (( i=0; i<empty; i++ )); do printf '░'; done
+    printf "${NC}]"
+}
+
+# "8" -> "8000m" | "7910m" -> "7910m"
+norm_cpu() {
+    local v="$1"
+    if [[ "$v" =~ ^[0-9]+$ ]]; then echo "${v}000m"; else echo "$v"; fi
+}
+
+# Ki/Mi -> Gi (integer)
+norm_mem_gi() {
+    local v="$1"
+    if   [[ "$v" =~ ^([0-9]+)Ki$ ]]; then echo "$(( ${BASH_REMATCH[1]} / 1024 / 1024 ))Gi"
+    elif [[ "$v" =~ ^([0-9]+)Mi$ ]]; then echo "$(( ${BASH_REMATCH[1]} / 1024 ))Gi"
+    elif [[ "$v" =~ ^([0-9]+)Gi$ ]]; then echo "${v}"
+    else echo "$v"; fi
+}
+
+# --- CONDITIONS / CORDON / DRAIN ---
+NODE_COND_JSONPATH='{range .items[*]}{.metadata.name}{"\t"}{.spec.unschedulable}{"\t"}{range .status.conditions[*]}{.type}={.status},{end}{"\t"}{.status.nodeInfo.kubeletVersion}{"\n"}{end}'
+NODE_POD_JSONPATH='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.metadata.ownerReferences[0].kind}{"\t"}{.status.phase}{"\t"}{.metadata.annotations.kubernetes\.io/config\.mirror}{"\t"}{range .spec.volumes[*]}{.emptyDir}{end}{"\t"}{.metadata.labels}{"\n"}{end}'
+NODE_PDB_JSONPATH='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.status.disruptionsAllowed}{"\t"}{.status.currentHealthy}{"\t"}{.status.desiredHealthy}{"\t"}{.spec.selector.matchLabels}{"\t"}{.spec.selector.matchExpressions}{"\t"}{.spec.selector}{"\n"}{end}'
+NODE_DRAIN_FLAGS=(--ignore-daemonsets --delete-emptydir-data)
+
+# stdin: NODE_COND_JSONPATH rows -> TSV, no header:
+# NODE READY MEMORY_PRESSURE DISK_PRESSURE PID_PRESSURE CORDONED VERSION
+node_conditions_render() {
+    awk -F'\t' -v OFS='\t' '
+    function cond(list, type,    n, c, i, p) {
+        n = split(list, c, ",")
+        for (i = 1; i <= n; i++) { split(c[i], p, "="); if (p[1] == type) return p[2] }
+        return "-"
+    }
+    NF >= 1 && $1 != "" {
+        print $1, cond($3, "Ready"), cond($3, "MemoryPressure"), cond($3, "DiskPressure"), \
+            cond($3, "PIDPressure"), ($2 == "true" ? "yes" : "no"), ($4 != "" ? $4 : "-")
+    }'
+}
+
+# node_drain_plan_render POD_FILE PDB_FILE -> TSV, no header: TYPE STATUS OBJECT DETAIL
+#   PDB  BLOCKING|OK      ns/name  allowed=N healthy=C/D pods=a,b
+#   POD  EVICT|SKIP|UNMANAGED  ns/name  reason
+#   SUMMARY  BLOCKED|OK   -        evict=N skip=N unmanaged=N blocking_pdbs=N
+# A PDB blocks when it allows 0 disruptions and selects an evictable pod of
+# this node: the eviction API then answers 429 and `kubectl drain` retries
+# forever. Selectors are matched here (matchLabels + matchExpressions) because
+# the API has no "which PDB covers this pod" lookup.
+node_drain_plan_render() {
+    awk -F'\t' -v OFS='\t' '
+    function parse_labels(json, arr,    s, kv, i) {
+        split("", arr); s = json
+        while (match(s, /"[^"]*":"[^"]*"/)) {
+            kv = substr(s, RSTART + 1, RLENGTH - 2)
+            s = substr(s, RSTART + RLENGTH)
+            i = index(kv, "\":\"")
+            arr[substr(kv, 1, i - 1)] = substr(kv, i + 3)
+        }
+    }
+    function jstr(e, name) {
+        if (match(e, "\"" name "\":\"[^\"]*\"")) return substr(e, RSTART + length(name) + 4, RLENGTH - length(name) - 5)
+        return ""
+    }
+    function sel_match(ml, me, raw, labels,    want, k, s, e, key, op, vals, has, inset) {
+        if (raw == "") return 0
+        parse_labels(ml, want)
+        for (k in want) if (!(k in labels) || labels[k] != want[k]) return 0
+        s = me
+        while (match(s, /\{[^}]*\}/)) {
+            e = substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH)
+            key = jstr(e, "key"); op = jstr(e, "operator")
+            vals = ""
+            if (match(e, /"values":\[[^]]*\]/)) vals = substr(e, RSTART + 10, RLENGTH - 11)
+            has = (key in labels)
+            inset = has && index("," vals ",", ",\"" labels[key] "\",") > 0
+            if (op == "In" && !inset) return 0
+            if (op == "NotIn" && inset) return 0
+            if (op == "Exists" && !has) return 0
+            if (op == "DoesNotExist" && has) return 0
+        }
+        return 1
+    }
+    FILENAME == ARGV[1] {
+        if (NF < 2) next
+        np++; pns[np] = $1; pname[np] = $2; plabels[np] = $7
+        if ($5 != "")                 { pst[np] = "SKIP"; pwhy[np] = "static pod (mirror)" }
+        else if ($3 == "DaemonSet")   { pst[np] = "SKIP"; pwhy[np] = "DaemonSet (--ignore-daemonsets)" }
+        else if ($4 == "Succeeded" || $4 == "Failed") { pst[np] = "EVICT"; pwhy[np] = "completed pod (" $4 ")"; pdone[np] = 1 }
+        else if ($3 == "")            { pst[np] = "UNMANAGED"; pwhy[np] = "no controller: drain refuses without --force" }
+        else                          { pst[np] = "EVICT"; pwhy[np] = "owner=" $3 ($6 != "" ? "; emptyDir data is lost" : "") }
+        next
+    }
+    NF >= 2 {
+        hit = ""
+        for (i = 1; i <= np; i++) {
+            if (pns[i] != $1 || pst[i] == "SKIP" || pdone[i]) continue
+            parse_labels(plabels[i], L)
+            if (sel_match($6, $7, $8, L)) hit = hit (hit != "" ? "," : "") pname[i]
+        }
+        if (hit == "") next
+        allowed = ($3 != "") ? $3 + 0 : 0
+        st = (allowed == 0) ? "BLOCKING" : "OK"
+        if (st == "BLOCKING") nblock++
+        pdb[++npdb] = "PDB" OFS st OFS $1 "/" $2 OFS "allowed=" allowed " healthy=" ($4 != "" ? $4 : "?") "/" ($5 != "" ? $5 : "?") " pods=" hit
+    }
+    END {
+        for (i = 1; i <= npdb; i++) print pdb[i]
+        for (i = 1; i <= np; i++) {
+            print "POD", pst[i], pns[i] "/" pname[i], pwhy[i]
+            if (pst[i] == "EVICT") ne++; else if (pst[i] == "SKIP") ns++; else nu++
+        }
+        print "SUMMARY", (nblock > 0 ? "BLOCKED" : "OK"), "-", \
+            "evict=" (ne + 0) " skip=" (ns + 0) " unmanaged=" (nu + 0) " blocking_pdbs=" (nblock + 0)
+    }' "$1" "$2"
+}
+
+# 2 kubectl calls (pods of the node, all PDBs). Prints the plan TSV.
+node_drain_plan() {
+    local node="$1" tmp
+    tmp=$(mktemp -d) || return 1
+    kubectl get pods -A --field-selector "spec.nodeName=$node" -o jsonpath="$NODE_POD_JSONPATH" > "$tmp/pods" 2>/dev/null
+    kubectl get pdb -A -o jsonpath="$NODE_PDB_JSONPATH" > "$tmp/pdb" 2>/dev/null
+    node_drain_plan_render "$tmp/pods" "$tmp/pdb"
+    rm -rf "$tmp"
+}
+
+# stdin: plan TSV -> colored, human-readable sections.
+node_drain_plan_pretty() {
+    awk -F'\t' -v r="$R" -v g="$G" -v y="$Y" -v d="$D" -v b="$B" -v nc="$NC" '
+    $1 == "PDB" {
+        if (!hp++) printf "\n  %sPodDisruptionBudgets covering pods on this node%s\n", b, nc
+        printf "    %s%-9s%s %-40s %s%s%s\n", ($2 == "BLOCKING" ? r : g), $2, nc, $3, d, $4, nc
+    }
+    $1 == "POD" {
+        if (!hq++) printf "\n  %sPods%s\n", b, nc
+        c = ($2 == "EVICT") ? y : (($2 == "SKIP") ? d : r)
+        printf "    %s%-9s%s %-60s %s%s%s\n", c, $2, nc, $3, d, $4, nc
+    }
+    $1 == "SUMMARY" { printf "\n  %sSummary:%s %s\n", b, nc, $4 }'
+}
+
+node_confirm() {
+    if [[ ${YES:-0} -eq 1 ]] && ! kli_is_prod; then return 0; fi
+    kli_confirm "$1" "$2"
+}
+
+node_end() {
+    [[ ${PAUSE:-0} -eq 1 ]] && kli_pause
+    exit "$1"
+}
+
+[[ "${KLI_SOURCE_ONLY:-0}" == "1" ]] && return 0 2>/dev/null
+
+# --- SUBCOMMANDS: conditions / drain-plan / cordon / uncordon / drain ---
+case "${1:-}" in
+conditions|drain-plan|cordon|uncordon|drain|--actions)
+    CMD="$1"; shift
+    NODE=""; PLAIN=0; YES=0; PAUSE=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --plain)  PLAIN=1 ;;
+            --yes|-y) YES=1 ;;
+            --pause)  PAUSE=1 ;;
+            -*) ;;
+            *) [[ -z "$NODE" ]] && NODE="$1" ;;
+        esac
+        shift
+    done
+    [[ -t 1 ]] || PLAIN=1
+
+    if [[ "$CMD" == "conditions" ]]; then
+        ROWS=$(kubectl get nodes -o jsonpath="$NODE_COND_JSONPATH" 2>/dev/null | node_conditions_render)
+        if [[ $PLAIN -eq 1 ]]; then
+            printf 'NODE\tREADY\tMEMORY_PRESSURE\tDISK_PRESSURE\tPID_PRESSURE\tCORDONED\tVERSION\n'
+            [[ -n "$ROWS" ]] && printf '%s\n' "$ROWS"
+            exit 0
+        fi
+        if [[ -z "$ROWS" ]]; then
+            echo -e "${Y}${ICON_WARN}${NC} No nodes found (or access denied)."
+            exit 0
+        fi
+        printf '\n  %s%-46s %-8s %-10s %-10s %-10s %-9s %s%s\n' "$B" NODE READY MEMORY DISK PID CORDONED VERSION "$NC"
+        printf '%s\n' "$ROWS" | awk -F'\t' -v r="$R" -v g="$G" -v y="$Y" -v nc="$NC" '
+            function p(v) { return (v == "False" ? g "ok" nc "        " : r sprintf("%-10s", (v == "True" ? "PRESSURE" : v)) nc) }
+            { printf "  %-46s %s%-8s%s %s %s %s %s%-9s%s %s\n", $1, ($2 == "True" ? g : r), $2, nc, \
+                p($3), p($4), p($5), ($6 == "yes" ? y : ""), $6, nc, $7 }'
+        exit 0
+    fi
+
+    if [[ "$CMD" != "--actions" ]]; then
+        if [[ "$CMD" != "drain-plan" ]]; then
+            kli_guard_mutation "$CMD" || node_end 3
+        fi
+        if [[ -z "$NODE" ]]; then
+            echo "usage: kli-node $CMD NODE [--yes]" >&2
+            node_end 2
+        fi
+        STATE=$(kubectl get node "$NODE" -o jsonpath='{.metadata.name}{"|"}{.spec.unschedulable}' 2>/dev/null)
+        if [[ -z "$STATE" ]]; then
+            echo -e "${R}${ICON_ERR}${NC} Node $NODE not found (or access denied)." >&2
+            node_end 1
+        fi
+        CORDONED=no; [[ "${STATE#*|}" == "true" ]] && CORDONED=yes
+    fi
+
+    case "$CMD" in
+        drain-plan)
+            PLAN=$(node_drain_plan "$NODE")
+            if [[ $PLAIN -eq 1 ]]; then
+                printf 'TYPE\tSTATUS\tOBJECT\tDETAIL\n'
+                printf 'NODE\t%s\t%s\tcordoned=%s\n' "$([[ $CORDONED == yes ]] && echo CORDONED || echo SCHEDULABLE)" "$NODE" "$CORDONED"
+                printf '%s\n' "$PLAN"
+            else
+                echo -e "\n  ${B}Drain plan for $NODE${NC} ${D}(cordoned: $CORDONED) — nothing is changed${NC}"
+                printf '%s\n' "$PLAN" | node_drain_plan_pretty
+                echo -e "\n  ${D}Would run: kubectl drain $NODE ${NODE_DRAIN_FLAGS[*]}${NC}"
+            fi
+            exit 0
+            ;;
+        cordon|uncordon)
+            if [[ "$CMD" == "cordon" && "$CORDONED" == "yes" ]] || [[ "$CMD" == "uncordon" && "$CORDONED" == "no" ]]; then
+                echo -e "  ${D}node/$NODE is already $([[ $CMD == cordon ]] && echo cordoned || echo schedulable). Nothing to do.${NC}"
+                node_end 0
+            fi
+            echo -e "\n  ${B}node/$NODE${NC}"
+            if [[ "$CMD" == "cordon" ]]; then
+                echo -e "  ${D}Marks the node unschedulable. Running pods are not touched.${NC}\n"
+                node_confirm "node/$NODE" "Cordon $NODE?" || node_end 1
+            else
+                echo -e "  ${D}Makes the node schedulable again.${NC}\n"
+                node_confirm "node/$NODE" "Uncordon $NODE?" || node_end 1
+            fi
+            echo
+            kli_run kubectl "$CMD" "$NODE"
+            node_end $?
+            ;;
+        drain)
+            PLAN=$(node_drain_plan "$NODE")
+            echo -e "\n  ${B}Drain plan for $NODE${NC} ${D}(cordoned: $CORDONED)${NC}"
+            printf '%s\n' "$PLAN" | node_drain_plan_pretty
+            echo -e "\n  ${D}Command:${NC} ${B}kubectl drain $NODE ${NODE_DRAIN_FLAGS[*]}${NC}"
+            BLOCKED=0
+            printf '%s\n' "$PLAN" | grep -q "^PDB$(printf '\t')BLOCKING" && BLOCKED=1
+            if [[ $BLOCKED -eq 1 ]]; then
+                echo -e "\n  ${R}${ICON_WARN} Blocking PodDisruptionBudget(s):${NC} the pods above cannot be evicted right now."
+                echo -e "  ${D}kubectl drain would cordon the node, then retry those evictions until the PDB allows them.${NC}"
+                echo -e "  ${D}Fix first: scale the workload up, or wait for its other replicas to be healthy.${NC}"
+                if [[ $YES -eq 1 ]]; then
+                    echo -e "\n  ${R}${ICON_ERR}${NC} Refusing a non-interactive drain (--yes) while a PDB blocks it. Nothing was changed." >&2
+                    node_end 1
+                fi
+            fi
+            if printf '%s\n' "$PLAN" | grep -q "^POD$(printf '\t')UNMANAGED"; then
+                echo -e "\n  ${Y}${ICON_WARN}${NC} Pods without a controller: kubectl drain will refuse to start until they are deleted"
+                echo -e "  ${D}(kli never adds --force: those pods would not be recreated).${NC}"
+            fi
+            echo
+            node_confirm "node/$NODE" "Drain $NODE?" || node_end 1
+            echo
+            kli_run kubectl drain "$NODE" "${NODE_DRAIN_FLAGS[@]}"
+            node_end $?
+            ;;
+        --actions)
+            [[ -z "$NODE" ]] && exit 0
+            ACTIONS=$(printf '%-12s  %s\n' \
+                "drain-plan" "Show what a drain would evict and which PDBs block it" \
+                "cordon"     "Mark unschedulable (running pods stay)" \
+                "uncordon"   "Mark schedulable again" \
+                "drain"      "Cordon, then evict pods (PDB check + confirmation first)")
+            if kli_is_readonly; then
+                ACTIONS=$(printf '%s\n' "$ACTIONS" | grep '^drain-plan ')
+            fi
+            # shellcheck disable=SC2086
+            PICK=$(printf '%s\n' "$ACTIONS" | fzf "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+                --header-label=" node/$NODE " --input-label=" ACTION " | awk '{print $1}')
+            [[ -z "$PICK" ]] && exit 0
+            kli_clear; draw_status_bar "$PICK node"
+            bash "$SCRIPT_DIR/kli-node" "$PICK" "$NODE"
+            kli_pause
+            exit 0
+            ;;
+    esac
+    ;;
+esac
+
+# --- PREVIEW ---
+if [[ "${1:-}" == "--preview" ]]; then
+    NODE="$2"
+    printf "${Y}⚡${NC} ${B}%s${NC}\n" "$NODE"
+
+    metrics=$(kubectl top node "$NODE" --no-headers 2>/dev/null)
+    alloc=$(kubectl get node "$NODE" \
+        -o jsonpath='{.status.allocatable.cpu}{" "}{.status.allocatable.memory}' 2>/dev/null)
+    ACPU_RAW=$(echo "$alloc" | awk '{print $1}')
+    AMEM_RAW=$(echo "$alloc" | awk '{print $2}')
+
+    if [[ -n "$metrics" ]]; then
+        CPU_CORES=$(echo "$metrics" | awk '{print $2}')
+        CPU_PCT=$(echo   "$metrics" | awk '{print $3}' | tr -d '%')
+        MEM_BYTES=$(echo "$metrics" | awk '{print $4}')
+        MEM_PCT=$(echo   "$metrics" | awk '{print $5}' | tr -d '%')
+
+        ACPU=$(norm_cpu    "$ACPU_RAW")
+        AMEM=$(norm_mem_gi "$AMEM_RAW")
+        UMEM=$(norm_mem_gi "$MEM_BYTES")
+
+        printf "   CPU  "
+        make_bar "$CPU_PCT"
+        printf "  %3s%%   ${B}%s${NC} ${D}used${NC}  /  %s ${D}allocatable${NC}\n" "$CPU_PCT" "$CPU_CORES" "$ACPU"
+
+        printf "   MEM  "
+        make_bar "$MEM_PCT"
+        printf "  %3s%%   ${B}%s${NC} ${D}used${NC}  /  %s ${D}allocatable${NC}\n" "$MEM_PCT" "$UMEM" "$AMEM"
+    fi
+
+    # Pod requests + limits (requires jq)
+    if command -v jq &>/dev/null; then
+        pod_json=$(kubectl get pods -A --field-selector "spec.nodeName=$NODE" -o json 2>/dev/null)
+
+        jq_cpu='map(if test("m$") then (.[:-1]|tonumber)
+                    elif test("^[0-9]+(\\.[0-9]+)?$") then (tonumber*1000|floor)
+                    else 0 end) | add // 0 | "\(.)m"'
+        jq_mem='map(if test("Mi$") then (.[:-2]|tonumber)
+                    elif test("Gi$") then (.[:-2]|tonumber*1024|floor)
+                    elif test("Ki$") then (.[:-2]|tonumber/1024|floor)
+                    elif test("^[0-9]+$") then (tonumber/1048576|floor)
+                    else 0 end) | add // 0'
+
+        req_cpu=$(echo "$pod_json" | jq -r "[.items[].spec.containers[].resources.requests.cpu // \"0m\"] | $jq_cpu")
+        lim_cpu=$(echo "$pod_json" | jq -r "[.items[].spec.containers[].resources.limits.cpu   // \"0m\"] | $jq_cpu")
+
+        req_mem=$(norm_mem_gi "$(echo "$pod_json" | jq -r "[.items[].spec.containers[].resources.requests.memory // \"0Mi\"] | $jq_mem")Mi")
+        lim_mem=$(norm_mem_gi "$(echo "$pod_json" | jq -r "[.items[].spec.containers[].resources.limits.memory   // \"0Mi\"] | $jq_mem")Mi")
+
+        printf "   ${D}Requests:${NC}  CPU ${Y}%-12s${NC}  MEM ${Y}%s${NC}\n" "$req_cpu" "$req_mem"
+        printf "   ${D}Limits:${NC}    CPU ${Y}%-12s${NC}  MEM ${Y}%s${NC}\n" "$lim_cpu" "$lim_mem"
+    fi
+
+    printf "\n"
+    kubectl get node "$NODE" --no-headers 2>/dev/null | \
+        awk '{printf "   Status: %-10s  Version: %-22s  Age: %s\n", $2, $5, $4}'
+
+    kubectl get nodes --field-selector "metadata.name=$NODE" -o jsonpath="$NODE_COND_JSONPATH" 2>/dev/null | \
+        node_conditions_render | awk -F'\t' -v r="$R" -v g="$G" -v y="$Y" -v nc="$NC" '
+            function p(name, v) { return name ": " (v == "False" ? g "ok" nc : r (v == "True" ? "PRESSURE" : v) nc) "  " }
+            { printf "   Conditions: Ready: %s%s%s  %s%s%s%s\n", ($2 == "True" ? g : r), $2, nc, \
+                p("Memory", $3), p("Disk", $4), p("PID", $5), ($6 == "yes" ? y "CORDONED" nc : "") }'
+
+    pool=$(kubectl get node "$NODE" \
+        -o jsonpath='{.metadata.labels.cloud\.google\.com/gke-nodepool}' 2>/dev/null)
+    [[ -n "$pool" ]] && printf "   Node pool: ${D}%s${NC}\n" "$pool"
+
+    printf "\n   ${D}Pods on this node:${NC}\n"
+    kubectl get pods -A --field-selector "spec.nodeName=$NODE" --no-headers 2>/dev/null | \
+        awk '{
+            pod = length($2) > 50 ? substr($2, 1, 50)".." : $2
+            printf " %-20s %-52s %-14s  restarts: %s  age: %s\n", $1, pod, $4, $5, $NF
+        }' | head -n 12 | smart_color
+    exit 0
+fi
+
+# --- PREVIEW POD ---
+if [[ "${1:-}" == "--pod-preview" ]]; then
+    NS="$2"; POD_ARG="$3"
+
+    # Resolve the full name when the list truncated it (.. suffix).
+    if [[ "$POD_ARG" == *..* ]]; then
+        PREFIX="${POD_ARG%..}"
+        POD=$(kubectl get pods -n "$NS" --no-headers 2>/dev/null | \
+            awk -v p="$PREFIX" 'substr($1,1,length(p))==p{print $1; exit}')
+        [[ -z "$POD" ]] && POD="$POD_ARG"
+    else
+        POD="$POD_ARG"
+    fi
+
+    printf "${Y}⚡${NC} ${B}%s${NC}  ${D}ns: %s${NC}\n" "$POD" "$NS"
+
+    # Live metrics (total + per container)
+    metrics=$(kubectl top pod "$POD" -n "$NS" --no-headers 2>/dev/null)
+    if [[ -n "$metrics" ]]; then
+        printf "   ${D}Live:${NC}   CPU ${B}%s${NC}   MEM ${B}%s${NC}\n" \
+            "$(echo "$metrics" | awk '{print $2}')" "$(echo "$metrics" | awk '{print $3}')"
+        kubectl top pod "$POD" -n "$NS" --no-headers --containers 2>/dev/null | \
+            awk '{printf "      %-30s  CPU %-8s  MEM %s\n", $2, $3, $4}'
+    fi
+
+    # Per-container requests/limits (jsonpath, no jq needed)
+    printf "\n   ${D}Containers:${NC}\n"
+    kubectl get pod "$POD" -n "$NS" \
+        -o jsonpath='{range .spec.containers[*]}{.name}{"\t"}{.resources.requests.cpu}{"\t"}{.resources.requests.memory}{"\t"}{.resources.limits.cpu}{"\t"}{.resources.limits.memory}{"\n"}{end}' \
+        2>/dev/null | while IFS=$'\t' read -r cname cpu_req mem_req cpu_lim mem_lim; do
+        [[ -z "$cname" ]] && continue
+        printf "   ${CY}%s${NC}\n" "$cname"
+        printf "      CPU  req: ${Y}%-10s${NC}  lim: ${Y}%s${NC}\n" "${cpu_req:--}" "${cpu_lim:--}"
+        printf "      MEM  req: ${Y}%-10s${NC}  lim: ${Y}%s${NC}\n" "${mem_req:--}" "${mem_lim:--}"
+    done
+
+    # Status  ($1=NAME $2=READY $3=STATUS $4=RESTARTS $5=AGE — single pod, not -A)
+    printf "\n"
+    kubectl get pod "$POD" -n "$NS" --no-headers 2>/dev/null | \
+        awk '{printf "   Status: %-12s  Ready: %-8s  Restarts: %-6s  Age: %s\n", $3, $2, $4, $NF}'
+
+    # Recent events
+    events=$(kubectl get events -n "$NS" \
+        --field-selector "involvedObject.name=$POD" \
+        --sort-by=.lastTimestamp --no-headers 2>/dev/null | tail -n 3)
+    if [[ -n "$events" ]]; then
+        printf "\n   ${D}Recent events:${NC}\n"
+        echo "$events" | awk '{printf "   %-6s  %s  %s\n", $1, $5, $6}' | smart_color
+    fi
+    exit 0
+fi
+
+# --- MODE PODS PER NODE ---
+if [[ "${1:-}" == "--pods" ]]; then
+    NODE="$2"
+    PODS_QUERY="${3:-}"
+    kli_clear; draw_logo "$VERSION"; draw_status_bar "node: $NODE"
+
+    TOP_DATA=$(kubectl top pods -A --no-headers 2>/dev/null)
+    POD_DATA=$(kubectl get pods -A --field-selector "spec.nodeName=$NODE" --no-headers 2>/dev/null)
+
+    if [[ -z "$POD_DATA" ]]; then
+        echo -e "\n  ${Y}${ICON_WARN}${NC} No pods scheduled on ${B}$NODE${NC}."
+        exit 0
+    fi
+
+    LIST=$(awk '
+        NR==FNR { cpu[$1,$2]=$3; mem[$1,$2]=$4; next }
+        {
+            pod = length($2)>50 ? substr($2,1,50)".." : $2
+            c = (($1,$2) in cpu) ? cpu[$1,$2] : "~"
+            m = (($1,$2) in mem) ? mem[$1,$2] : "~"
+            printf "  %-20s %-52s %-10s %-12s %s\n", $1, pod, c, m, $4
+        }
+    ' <(echo "$TOP_DATA") <(echo "$POD_DATA") | sed -E \
+        -e "s/(Running|Succeeded)/${G}\1${NC}/g" \
+        -e "s/(Pending|Terminating|ContainerCreating)/${Y}\1${NC}/g" \
+        -e "s/(Failed|Error|CrashLoopBackOff|OOMKilled|ImagePullBackOff)/${R}\1${NC}/g")
+
+    HEADER=$(printf "  %-20s %-52s %-10s %-12s %s\n" \
+        "NAMESPACE" "POD" "CPU" "MEM" "STATUS")
+    PODS_PORT=$(kli_free_port)
+    # shellcheck disable=SC2154  # assigned by kli-lib (sourced through kli-ui)
+    INTERVAL="$KLI_CFG_refresh_interval"
+    PODS_BASE="$(kli_prod_tag) esc: return • ctrl+c: quit • ctrl+n: node view"
+
+    kli_refresh_loop "$PODS_PORT" "$PODS_BASE" "bash $SCRIPT_DIR/kli-node --pods-list $NODE" "$INTERVAL" &
+    PODS_BG_PID=$!
+    trap 'kill "$PODS_BG_PID" 2>/dev/null' EXIT
+    trap 'exit 130' INT TERM HUP
+    PODS_FOOTER="$PODS_BASE • ⠋ ${INTERVAL}s "
+
+    SEL=$(echo "$LIST" | fzf \
+        "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+        --ansi \
+        --listen "$PODS_PORT" \
+        --header-label=" NODE: $NODE " \
+        --input-label=" Search Pods " \
+        --header="$HEADER" \
+        --border-label="$PODS_FOOTER" \
+        --query "$PODS_QUERY" \
+        --preview-window=down:14:border-top \
+        --preview "bash $SCRIPT_DIR/kli-node --pod-preview {1} {2}" \
+        --bind "ctrl-n:become(bash $SCRIPT_DIR/kli-node)")
+    kill "$PODS_BG_PID" 2>/dev/null
+
+    if [[ -n "$SEL" ]]; then
+        NS=$(echo "$SEL" | awk '{print $1}')
+        POD_ARG=$(echo "$SEL" | awk '{print $2}')
+        if [[ "$POD_ARG" == *..* ]]; then
+            PREFIX="${POD_ARG%..}"
+            FULL_POD=$(kubectl get pods -n "$NS" --no-headers 2>/dev/null | \
+                awk -v p="$PREFIX" 'substr($1,1,length(p))==p{print $1; exit}')
+            POD="${FULL_POD:-$PREFIX}"
+        else
+            POD="$POD_ARG"
+        fi
+        echo -e "\n${G}${ICON_ARROW}${NC} Jumping to: ${B}$POD${NC} ${D}in${NC} ${CY}$NS${NC}"
+        exec "$SCRIPT_DIR/kli" -n "$NS" --pod "$POD" --back "kli-node:--pods:$NODE"
+    fi
+    exit 0
+fi
+
+# --- MODE PODS-LIST (fzf reload) ---
+if [[ "${1:-}" == "--pods-list" ]]; then
+    NODE="$2"
+    TOP_DATA=$(kubectl top pods -A --no-headers 2>/dev/null)
+    POD_DATA=$(kubectl get pods -A --field-selector "spec.nodeName=$NODE" --no-headers 2>/dev/null)
+    [[ -z "$POD_DATA" ]] && exit 0
+    awk '
+        NR==FNR { cpu[$1,$2]=$3; mem[$1,$2]=$4; next }
+        {
+            pod = length($2)>50 ? substr($2,1,50)".." : $2
+            c = (($1,$2) in cpu) ? cpu[$1,$2] : "~"
+            m = (($1,$2) in mem) ? mem[$1,$2] : "~"
+            printf "  %-20s %-52s %-10s %-12s %s\n", $1, pod, c, m, $4
+        }
+    ' <(echo "$TOP_DATA") <(echo "$POD_DATA") | sed -E \
+        -e "s/(Running|Succeeded)/${G}\1${NC}/g" \
+        -e "s/(Pending|Terminating|ContainerCreating)/${Y}\1${NC}/g" \
+        -e "s/(Failed|Error|CrashLoopBackOff|OOMKilled|ImagePullBackOff)/${R}\1${NC}/g"
+    exit 0
+fi
+
+# --- MODE LIST ( fzf) ---
+if [[ "${1:-}" == "--list" ]]; then
+    ALLOC=$(kubectl get nodes \
+        -o custom-columns='NAME:.metadata.name,CPU:.status.allocatable.cpu,MEM:.status.allocatable.memory,UNSCHED:.spec.unschedulable' \
+        --no-headers 2>/dev/null)
+
+    kubectl top nodes --no-headers 2>/dev/null | while read -r NAME CPU_CORES CPU_PCT MEM_BYTES MEM_PCT; do
+        CPU_VAL="${CPU_PCT//%/}"
+        MEM_VAL="${MEM_PCT//%/}"
+
+        ACPU_RAW=$(echo "$ALLOC" | awk -v n="$NAME" '$1==n{print $2}')
+        AMEM_RAW=$(echo "$ALLOC" | awk -v n="$NAME" '$1==n{print $3}')
+
+        ACPU=$(norm_cpu    "$ACPU_RAW")
+        AMEM=$(norm_mem_gi "$AMEM_RAW")
+        UMEM=$(norm_mem_gi "$MEM_BYTES")
+
+        CPU_LABEL="${CPU_CORES}/${ACPU}"
+        MEM_LABEL="${UMEM}/${AMEM}"
+
+        printf "  %-46s CPU " "$NAME"
+        make_bar "$CPU_VAL"
+        printf " %3s%%  %-18s  MEM " "$CPU_VAL" "$CPU_LABEL"
+        make_bar "$MEM_VAL"
+        CORDON_TAG=""
+        [[ "$(echo "$ALLOC" | awk -v n="$NAME" '$1==n{print $4}')" == "true" ]] && CORDON_TAG="  ${Y}cordoned${NC}"
+        printf " %3s%%  %s%s\n" "$MEM_VAL" "$MEM_LABEL" "$CORDON_TAG"
+    done
+    exit 0
+fi
+
+# --- METRICS SERVER ---
+if ! kubectl top nodes --request-timeout=2s &>/dev/null; then
+    kli_clear; draw_logo "$VERSION"; draw_status_bar "nodes"
+    echo -e "\n  ${R}${ICON_ERR}${NC} Metrics Server not available or not installed."
+    echo -e "\n  ${D}Install: kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml${NC}"
+    exit 1
+fi
+
+# --- DATA ---
+LIST=$(bash "$SCRIPT_DIR/kli-node" --list)
+if [[ -z "$LIST" ]]; then
+    kli_clear; draw_logo "$VERSION"; draw_status_bar "nodes"
+    echo -e "\n  ${Y}${ICON_WARN}${NC} No nodes found."
+    exit 0
+fi
+
+HEADER=$(printf "  %-46s %-36s %s\n" "NODE" "CPU" "MEMORY")
+NODE_PORT=$(kli_free_port)
+INTERVAL="$KLI_CFG_refresh_interval"
+NODE_BASE="$(kli_prod_tag) esc: return • ctrl+c: quit • enter: pods • ctrl+p: pod top • ctrl+o: cordon/drain"
+
+kli_refresh_loop "$NODE_PORT" "$NODE_BASE" "bash $SCRIPT_DIR/kli-node --list" "$INTERVAL" &
+NODE_BG_PID=$!
+trap 'kill "$NODE_BG_PID" 2>/dev/null' EXIT
+trap 'exit 130' INT TERM HUP
+NODE_FOOTER="$NODE_BASE • ⠋ ${INTERVAL}s "
+
+# --- INTERFACE ---
+SEL=$(echo "$LIST" | fzf \
+    "${FZF_UI_OPTS[@]}" "${FZF_STYLE_OPTS[@]}" $FZF_COLOR_OPTS \
+    --listen "$NODE_PORT" \
+    --header-label=" NODES — CLUSTER OVERVIEW " \
+    --input-label=" Search " \
+    --header="$HEADER" \
+    --border-label="$NODE_FOOTER" \
+    --query "$QUERY" \
+    --preview-window=down:22:border-top \
+    --preview "bash $SCRIPT_DIR/kli-node --preview {1}" \
+    --bind "ctrl-o:execute(bash $SCRIPT_DIR/kli-node --actions {1})+reload(bash $SCRIPT_DIR/kli-node --list)" \
+    --bind "ctrl-p:become(bash $SCRIPT_DIR/kli-top)")
+
+if [[ -n "$SEL" ]]; then
+    NODE=$(echo "$SEL" | awk '{print $1}')
+    echo -e "\n${G}${ICON_ARROW}${NC} Drilling into node: ${B}$NODE${NC}"
+    exec bash "$SCRIPT_DIR/kli-node" --pods "$NODE"
+fi

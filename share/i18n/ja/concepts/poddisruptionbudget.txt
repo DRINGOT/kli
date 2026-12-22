@@ -1,0 +1,8 @@
+PodDisruptionBudget (pdb) · policy/v1
+
+ノードのdrainやアップグレードなどの自発的な中断の際に、アプリケーションの
+Podが同時にいくつまで停止してよいかを制限します。
+クラッシュやノード障害からは保護しません。
+
+確認: ALLOWED DISRUPTIONS。0 だと kubectl drain が止まります。
+Docs: https://kubernetes.io/docs/concepts/workloads/pods/disruptions/

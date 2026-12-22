@@ -1,0 +1,8 @@
+ReplicaSet (rs) · apps/v1
+
+ラベルで選択した同一のPodを、決まった数だけ稼働させ続けます。
+通常は自分で管理しません: Deploymentがリビジョンごとに1つの
+ReplicaSetを作成し、ロールアウト中にそれらをスケールアップ・ダウンします。
+
+確認: DESIRED と READY の比較。古いリビジョンはロールバック用に 0 で残ります。
+Docs: https://kubernetes.io/docs/concepts/workloads/controllers/replicaset/

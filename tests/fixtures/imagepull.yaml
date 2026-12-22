@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: Namespace
+metadata: {name: imagepull}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: badimage, namespace: imagepull}
+spec:
+  containers:
+    - name: app
+      image: registry.invalid/kli/does-not-exist:v0

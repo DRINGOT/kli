@@ -1,0 +1,50 @@
+{
+  "_note": "handwritten; ASSUMPTION: GKE message text written from memory of the GKE docs, verify on a real cluster",
+  "apiVersion": "v1",
+  "kind": "Pod",
+  "metadata": {
+    "name": "api-6c9d7f5b8-abcde",
+    "namespace": "shop",
+    "labels": {}
+  },
+  "spec": {
+    "containers": [
+      {
+        "name": "app",
+        "image": "europe-west4-docker.pkg.dev/acme-prod/apps/api:1.4.2"
+      }
+    ],
+    "serviceAccountName": "default",
+    "nodeName": "gke-prod-pool-a-1234-abcd"
+  },
+  "status": {
+    "phase": "Pending",
+    "containerStatuses": [
+      {
+        "name": "app",
+        "image": "europe-west4-docker.pkg.dev/acme-prod/apps/api:1.4.2",
+        "ready": false,
+        "restartCount": 0,
+        "state": {
+          "waiting": {
+            "reason": "ImagePullBackOff",
+            "message": "Back-off pulling image \"europe-west4-docker.pkg.dev/acme-prod/apps/api:1.4.2\""
+          }
+        },
+        "lastState": {}
+      }
+    ],
+    "conditions": [
+      {
+        "type": "Ready",
+        "status": "False",
+        "reason": "ContainersNotReady",
+        "message": "containers with unready status: [app]"
+      },
+      {
+        "type": "PodScheduled",
+        "status": "True"
+      }
+    ]
+  }
+}

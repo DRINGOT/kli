@@ -1,0 +1,16 @@
+# ASSUMPTION: log text from memory of the Workload Identity troubleshooting page
+# ("Permission 'iam.serviceAccounts.getAccessToken' denied on resource (or it may not exist)").
+id=gke-wi-missing-binding
+title=GKE Workload Identity: the KSA may not impersonate the Google service account
+priority=82
+match_kind=pod|job
+match_log=iam\.serviceAccounts\.getAccessToken.*denied|Unable to generate access token
+summary=ServiceAccount {sa} is annotated with a Google service account, but IAM refuses the impersonation.
+cause=Missing roles/iam.workloadIdentityUser binding for serviceAccount:{project}.svc.id.goog[{ns}/{sa}] on the Google service account
+cause=The binding names another namespace or KSA (it is an exact [namespace/ksa] match)
+cause=The iam.gke.io/gcp-service-account annotation points to a service account that does not exist
+command=kubectl get serviceaccount {sa} -n {ns} -o jsonpath='{.metadata.annotations.iam\.gke\.io/gcp-service-account}'
+command=kubectl logs {pod} -n {ns} -c {container} --tail=100
+command=gcloud iam service-accounts get-iam-policy <google-service-account-email> --project {project}
+command=gcloud iam service-accounts add-iam-policy-binding <google-service-account-email> --role roles/iam.workloadIdentityUser --member "serviceAccount:{project}.svc.id.goog[{ns}/{sa}]"
+learn_more=https://cloud.google.com/kubernetes-engine/docs/troubleshooting/workload-identity

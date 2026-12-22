@@ -1,0 +1,131 @@
+# Fake node termination events for `kli gke spot`.
+# Events expire (apiserver --event-ttl, 1h by default): the integration tests
+# re-apply this file in setup_file.
+# ASSUMPTION: reason strings. "Shutdown" (kubelet graceful node shutdown),
+# "RemovingNode" / "DeletingNode" (node lifecycle controllers) and
+# "NodeNotReady" are upstream Kubernetes reasons; which of them a GKE spot
+# preemption emits must be confirmed on a real cluster.
+# Real node events live in "default" with an empty involvedObject.namespace;
+# they are namespaced here to keep the fixture self-contained.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gke-spot
+---
+apiVersion: v1
+kind: Event
+metadata:
+  name: spot-node-shutdown
+  namespace: gke-spot
+involvedObject:
+  apiVersion: v1
+  kind: Node
+  name: gke-cl-pool-b-1a2b3c4d-x7k9
+  namespace: gke-spot
+type: Normal
+reason: Shutdown
+message: Shutdown manager detected shutdown event
+source:
+  component: kubelet
+  host: gke-cl-pool-b-1a2b3c4d-x7k9
+firstTimestamp: "2026-01-01T10:00:00Z"
+lastTimestamp: "2026-01-01T10:00:00Z"
+count: 1
+---
+apiVersion: v1
+kind: Event
+metadata:
+  name: spot-node-removed
+  namespace: gke-spot
+involvedObject:
+  apiVersion: v1
+  kind: Node
+  name: gke-cl-pool-b-1a2b3c4d-x7k9
+  namespace: gke-spot
+type: Normal
+reason: RemovingNode
+message: "Node gke-cl-pool-b-1a2b3c4d-x7k9 event: Removing Node gke-cl-pool-b-1a2b3c4d-x7k9 from Controller"
+source:
+  component: node-controller
+firstTimestamp: "2026-01-01T10:02:00Z"
+lastTimestamp: "2026-01-01T10:02:00Z"
+count: 1
+---
+# Not a termination: must be ignored by the tracker.
+apiVersion: v1
+kind: Event
+metadata:
+  name: spot-node-ready
+  namespace: gke-spot
+involvedObject:
+  apiVersion: v1
+  kind: Node
+  name: gke-cl-pool-b-1a2b3c4d-q2w3
+  namespace: gke-spot
+type: Normal
+reason: NodeReady
+message: "Node gke-cl-pool-b-1a2b3c4d-q2w3 status is now: NodeReady"
+source:
+  component: kubelet
+  host: gke-cl-pool-b-1a2b3c4d-q2w3
+firstTimestamp: "2026-01-01T10:05:00Z"
+lastTimestamp: "2026-01-01T10:05:00Z"
+count: 1
+---
+apiVersion: v1
+kind: Event
+metadata:
+  name: spot-pod-checkout
+  namespace: gke-spot
+involvedObject:
+  apiVersion: v1
+  kind: Pod
+  name: checkout-7d9f8c6b5d-x7k2q
+  namespace: gke-spot
+type: Normal
+reason: Scheduled
+message: Successfully assigned gke-spot/checkout-7d9f8c6b5d-x7k2q to gke-cl-pool-b-1a2b3c4d-x7k9
+source:
+  component: default-scheduler
+firstTimestamp: "2026-01-01T09:30:00Z"
+lastTimestamp: "2026-01-01T09:30:00Z"
+count: 1
+---
+apiVersion: v1
+kind: Event
+metadata:
+  name: spot-pod-queue
+  namespace: gke-spot
+involvedObject:
+  apiVersion: v1
+  kind: Pod
+  name: queue-0
+  namespace: gke-spot
+type: Normal
+reason: Scheduled
+message: Successfully assigned gke-spot/queue-0 to gke-cl-pool-b-1a2b3c4d-x7k9
+source:
+  component: default-scheduler
+firstTimestamp: "2026-01-01T09:31:00Z"
+lastTimestamp: "2026-01-01T09:31:00Z"
+count: 1
+---
+# Rescheduled replica on the surviving node: not attributed to the preempted one.
+apiVersion: v1
+kind: Event
+metadata:
+  name: spot-pod-checkout-rescheduled
+  namespace: gke-spot
+involvedObject:
+  apiVersion: v1
+  kind: Pod
+  name: checkout-7d9f8c6b5d-m4v8z
+  namespace: gke-spot
+type: Normal
+reason: Scheduled
+message: Successfully assigned gke-spot/checkout-7d9f8c6b5d-m4v8z to gke-cl-pool-b-1a2b3c4d-q2w3
+source:
+  component: default-scheduler
+firstTimestamp: "2026-01-01T10:03:00Z"
+lastTimestamp: "2026-01-01T10:03:00Z"
+count: 1

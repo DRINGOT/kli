@@ -1,0 +1,5 @@
+title=Non planifiable : mémoire insuffisante sur les nœuds
+summary=Aucun nœud n'a assez de mémoire non réservée pour les requests de ce pod. La planification se base sur les requests, pas sur l'usage réel.
+cause=La request mémoire du pod dépasse ce qui reste sur chaque nœud (ou la taille d'un nœud entier)
+cause=Le cluster est plein : d'autres pods réservent déjà la mémoire
+cause=Pas d'autoscaler, ou l'autoscaler ne peut pas ajouter de nœud assez grand
