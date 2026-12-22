@@ -47,9 +47,20 @@ require_lab() {
 
 lab_k() { KUBECONFIG="$LAB_KC" kubectl --context kind-kli-lab "$@"; }
 
+# CI spreads the scenarios over runners: LAB_SHARD=i/n keeps every n-th one,
+# in the order of share/labs, starting at the i-th. Unset: all of them.
+lab_in_shard() {
+    [[ -n "${LAB_SHARD:-}" ]] || return 0
+    local i="${LAB_SHARD%/*}" n="${LAB_SHARD#*/}" pos
+    pos=$(cd "$KLI_ROOT/share/labs" && ls -d -- */ | sed 's|/$||' | grep -nxF -- "$1" | cut -d: -f1)
+    [[ -n "$pos" ]] || pos=$(printf '%s' "$1" | cksum | cut -d' ' -f1)
+    (( (pos - 1) % n == i - 1 ))
+}
+
 # start -> check fails -> apply solution.md -> check passes -> reset
 lab_roundtrip() {
     local id="$1" ns="lab-${1//\//-}"
+    lab_in_shard "$id" || skip "lab shard ${LAB_SHARD}"
 
     run "$LAB" start "$id"
     [ "$status" -eq 0 ] || { echo "$output"; cat "$KLI_STATE_DIR/lab/setup.log" 2>/dev/null; return 1; }
