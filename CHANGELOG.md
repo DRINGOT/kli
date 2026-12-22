@@ -129,6 +129,7 @@ Positioning: the Kubernetes TUI that teaches you kubectl, and operates GKE witho
 
 - Doctor: after a suggested command's output, esc goes straight back to the report; a blank "Press any key" screen used to follow.
 - Quitting kli from the home menu clears the screen: the last line a module printed (such as Doctor's "collecting status…") stayed on the terminal.
+- Logs search: enter prints the marked lines on Linux too. With bash 5, resizing the terminal while the search was open made it print the terminal height instead.
 - `rollout undo` shows what the rollback changes (pod template vs previous revision); it used to show "No difference".
 - `kli quiz --seed` is reproducible.
 - GKE: works on renamed contexts; gcloud calls retry on the cluster's project when the local quota project has the API disabled.

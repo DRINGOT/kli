@@ -73,6 +73,10 @@ YAML
     wait_for 30 rs_count_is 2
     kubectl set env deployment/web -n "$NS" LOG_LEVEL=debug API_TOKEN=tok-rotated-222 >/dev/null
     wait_for 30 rs_count_is 3
+    # API times have a 1 s resolution: on a fast cluster the steps above can
+    # end in the second the ConfigMap was created, and an edit in that same
+    # second is indistinguishable from the creation.
+    sleep 2
     kubectl patch configmap app-config -n "$NS" --type merge -p '{"data":{"MODE":"green"}}' >/dev/null
 
     local uid

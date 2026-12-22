@@ -549,12 +549,13 @@ if [[ "$SEARCH" == "1" ]]; then
         --bind "ctrl-r:reload(bash $SCRIPT_DIR/kli-logs $(kli_cmdline "${RELOAD_ARGS[@]}"))" \
         --expect=ctrl-f)
     KEY=$(printf '%s\n' "$SEL" | head -n 1)
-    LINES=$(printf '%s\n' "$SEL" | tail -n +2)
+    # Not LINES: bash 5 resets it to the terminal height after fzf exits.
+    PICKED=$(printf '%s\n' "$SEL" | tail -n +2)
     if [[ "$KEY" != "ctrl-f" ]]; then
-        [[ -z "$LINES" ]] && { logs_cleanup; exit 0; }
+        [[ -z "$PICKED" ]] && { logs_cleanup; exit 0; }
         kli_clear; draw_status_bar "logs · $TARGET_LABEL"
         echo
-        printf '%s\n' "$LINES"
+        printf '%s\n' "$PICKED"
         finish 0
     fi
     # ctrl+f: keep the window as the starting point and go live.
