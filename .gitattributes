@@ -1,0 +1,2 @@
+# Release archives: the ./kli shortcut is a symlink, which krew cannot unpack.
+/kli export-ignore

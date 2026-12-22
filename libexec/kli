@@ -3,7 +3,7 @@
 
 SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
 source "$SCRIPT_DIR/kli-ui" || exit 1
-VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.0")
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.1")
 
 # --- COMMAND TABLE ---
 # name|args|description|module [fixed args]|help section (as in the home menu)

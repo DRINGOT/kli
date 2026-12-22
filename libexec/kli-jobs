@@ -3,7 +3,7 @@
 
 SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 source "$SCRIPT_DIR/kli-ui" || exit 1
-VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.0")
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.1")
 
 # One row per Job/CronJob. Empty fields stay empty: consumers must split on
 # tabs with awk, never with `read` (which collapses consecutive tabs).

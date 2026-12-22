@@ -3,7 +3,7 @@
 
 SCRIPT_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 source "$SCRIPT_DIR/kli-ui" || exit 1
-VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.0")
+VERSION=$(cat "${SCRIPT_DIR%/libexec}/VERSION" 2>/dev/null || echo "1.0.1")
 
 STORAGE_PVC_JSONPATH='{range .items[*]}{.metadata.namespace}{"\t"}{.metadata.name}{"\t"}{.status.phase}{"\t"}{.status.capacity.storage}{"\t"}{.spec.resources.requests.storage}{"\t"}{.spec.storageClassName}{"\t"}{.spec.volumeName}{"\n"}{end}'
 # Volumes that are not PVC-backed yield empty entries between the commas.
