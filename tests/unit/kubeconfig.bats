@@ -73,7 +73,7 @@ contexts() { kubectl config get-contexts -o name | sort | tr '\n' ' '; }
     ! grep -q 'deux' "$D/a.yaml" || false
     b=$(ls "$KLI_STATE_DIR/kubeconfig-backups")
     [[ "$b" == b.yaml.* ]] || false
-    [ "$(stat -f %Lp "$KLI_STATE_DIR/kubeconfig-backups/$b" 2>/dev/null || stat -c %a "$KLI_STATE_DIR/kubeconfig-backups/$b")" = 600 ]
+    [ "$(stat -c %a "$KLI_STATE_DIR/kubeconfig-backups/$b" 2>/dev/null || stat -f %Lp "$KLI_STATE_DIR/kubeconfig-backups/$b")" = 600 ]
     grep -q 'name: two' "$KLI_STATE_DIR/kubeconfig-backups/$b"
     grep -q 'kubectl config rename-context two deux' "$KLI_STATE_DIR/audit.log"
 }

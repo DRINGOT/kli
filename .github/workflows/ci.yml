@@ -40,12 +40,13 @@ jobs:
           sudo tar -xzf fzf.tgz -C /usr/local/bin fzf && rm -f fzf.tgz
       - name: Install tools (macos)
         if: runner.os == 'macOS'
-        run: brew install bats-core jq fzf
+        run: brew install bats-core jq fzf kubectl
       - name: Versions
         run: |
           bash --version | head -n 1
           bats --version
           fzf --version
+          kubectl version --client
       # macOS runs the suite on the stock bash 3.2: that is the compatibility floor.
       - name: Unit tests
         run: bats tests/unit

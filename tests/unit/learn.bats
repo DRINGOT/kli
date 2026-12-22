@@ -531,7 +531,7 @@ gen_reset() {
     gen_build
     [[ "${GEN_ARGV[*]}" != *'p "w'* && "${GEN_SHOWN[*]}" != *'p "w'* ]] || false
     [[ "${GEN_ARGV[*]}" == *"--type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=$GEN_DOCKERCFG"* ]] || false
-    [ "$(stat -f %Lp "$GEN_DOCKERCFG" 2>/dev/null || stat -c %a "$GEN_DOCKERCFG")" = 600 ]
+    [ "$(stat -c %a "$GEN_DOCKERCFG" 2>/dev/null || stat -f %Lp "$GEN_DOCKERCFG")" = 600 ]
     grep -q '"password":"p \\"w"' "$GEN_DOCKERCFG"
     rm -rf "$GEN_DOCKERCFG_DIR"
     # A namespace goes into the templates as is: it must be a DNS label.
