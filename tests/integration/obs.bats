@@ -535,11 +535,13 @@ require_tui() {
     out="$BATS_TEST_TMPDIR/screen"
     pty_start "$out" "$KLI_ROOT/libexec/kli-logs" -n logs --workload deployments/chatty --search --since 5m --embedded
     wait_for 20 pty_has "$out" "LOGS · deployments/chatty · 5m"
-    sleep 1
+    # On a slow runner the log lines reach fzf later than its frame: type
+    # only once one is on screen, or enter can land on an empty list.
+    wait_for 30 pty_has "$out" "ERROR upstream timeout"
     pty_send 'ERROR upstream'
     sleep 2
     pty_send '\r'
-    wait_for 15 pty_has_re "$out" '^[0-9:]{8} \[chatty-[a-z0-9-]+\] ERROR upstream timeout id=[0-9]+$'
+    wait_for 30 pty_has_re "$out" '^[0-9:]{8} \[chatty-[a-z0-9-]+\] ERROR upstream timeout id=[0-9]+$'
 }
 
 # =====================================================================
