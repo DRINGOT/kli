@@ -153,4 +153,4 @@ Positioning: the Kubernetes TUI that teaches you kubectl, and operates GKE witho
 - Config file `~/.config/kli/config` (whitelisted keys, never sourced).
 - bats test suite (unit + integration on kind), gcloud stub, shellcheck, GitHub Actions workflow.
 - Screens updated from the outside (refresh loops, the clock) authenticate with a per-session `FZF_API_KEY`; without it any local process could send actions, `execute` included, to a running screen.
-- krew manifest (`packaging/krew/kli.yaml`) and Homebrew formula template (`packaging/homebrew/kli.rb`): prepared, not published.
+- krew manifest (`packaging/krew/kli.yaml`) and Homebrew formula template (`packaging/homebrew/kli.rb`).

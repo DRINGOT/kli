@@ -10,7 +10,7 @@
 kli is a keyboard-driven interface for Kubernetes, built on `fzf` and plain bash. Find an object,
 act on it, see the exact `kubectl` command it ran, and get a diagnosis when something breaks.
 
-![kli demo: the home menu, Cluster Health, Doctor and its suggested command, then a switch to a prod context where a delete is refused](docs/kli-demo.gif)
+![kli demo: the home menu, Cluster Health, Doctor and its suggested command, then a switch to a prod context where a delete is cancelled because the typed name does not match](docs/kli-demo.gif)
 
 - **Safe in prod.** Red frame on prod contexts, typed confirmation, read-only mode, a diff before
   changes, ArgoCD awareness and an audit log.
@@ -157,7 +157,7 @@ Translations live in `share/i18n/<lang>/`; `tests/i18n-ids.sh` lists every text 
 | **Prod guard** | Contexts matching `prod_patterns` (default `*prod*`) get a red frame and a `PROD` label on every screen |
 | **Read-only** | `kli --readonly` or `readonly_contexts=`: mutating actions disappear and are refused when called directly (exit 3) |
 | **Confirmation** | On prod, destructive actions require typing the resource name (the object count for batch actions) |
-| **Diff first** | `edit`, `scale` and `rollout undo` show what will change before asking |
+| **Diff first** | `edit`, `scale` and `apply` show what will change before asking; so does `rollout undo` on a Deployment (needs `jq`) |
 | **ArgoCD** | A live change to a managed object warns that the next sync reverts it, and requires typing `override` |
 | **Audit log** | Every command kli runs is appended to `~/.local/state/kli/audit.log`, secrets masked. `kli audit` browses it |
 | **Session timeout** | Optional: after `prod_session_minutes` on prod, kli proposes switching back to `safe_context` |
