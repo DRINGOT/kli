@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kli: the Kubernetes TUI that teaches you kubectl and guards your prod</title>
+<meta name="description" content="Find an object, act on it, see the exact kubectl command. kli adds a prod guard, diagnosis, break/fix labs and GKE checks to your terminal.">
+<link rel="canonical" href="https://dringot.github.io/kli/">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0d1117">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="kli">
+<meta property="og:url" content="https://dringot.github.io/kli/">
+<meta property="og:title" content="kli: the Kubernetes TUI that teaches you kubectl and guards your prod">
+<meta property="og:description" content="Find an object, act on it, see the exact kubectl command. kli adds a prod guard, diagnosis, break/fix labs and GKE checks to your terminal.">
+<meta property="og:image" content="https://dringot.github.io/kli/social-preview.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="kli: the Kubernetes TUI that teaches you kubectl and guards your prod.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="kli: the Kubernetes TUI that teaches you kubectl and guards your prod">
+<meta name="twitter:description" content="Find an object, act on it, see the exact kubectl command. kli adds a prod guard, diagnosis, break/fix labs and GKE checks to your terminal.">
+<meta name="twitter:image" content="https://dringot.github.io/kli/social-preview.png">
+<meta name="twitter:image:alt" content="kli: the Kubernetes TUI that teaches you kubectl and guards your prod.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230d1117'/%3E%3Cpath d='M8 9l7 7-7 7M17 24h8' fill='none' stroke='%237ee787' stroke-width='3'/%3E%3C/svg%3E">
+<style>
+/* bg, green, text and muted are sampled from banner.png. Red is for prod only. */
+:root {
+  --bg: #0d1117;
+  --green: #7ee787;
+  --text: #e6edf3;
+  --muted: #8b949e;
+  --line: #363a40;
+  --prod: #f85149;
+  --warn: #e3b341;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 1.0625rem/1.6 var(--sans);
+}
+.wrap { width: min(100% - 2.5rem, 1113px); margin-inline: auto; }
+h1, h2, h3, pre, code, dt, kbd { font-family: var(--mono); }
+h1, h2, h3, p, dl, dd, pre, figure, ul { margin: 0; }
+h2 { font-size: clamp(1.3rem, 3vw, 1.75rem); line-height: 1.3; font-weight: 600; }
+h3 { font-size: 1.0625rem; font-weight: 600; }
+p { max-width: 68ch; }
+code { font-size: .92em; overflow-wrap: anywhere; }
+a { color: var(--green); text-underline-offset: .2em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 2px solid var(--green); outline-offset: 3px; }
+.muted { color: var(--muted); }
+.nb { white-space: nowrap; }
+
+.skip { position: absolute; left: -999rem; }
+.skip:focus { left: 1rem; top: 1rem; padding: .5rem 1rem; background: var(--bg); z-index: 1; }
+
+.top {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .25rem 1.5rem;
+  padding-block: 1.25rem;
+  font-family: var(--mono);
+  font-size: .9375rem;
+}
+.top a { padding-block: .25rem; color: var(--text); text-decoration: none; }
+.top a:hover { text-decoration: underline; }
+.top a:last-child { margin-left: auto; color: var(--green); }
+
+/* Hero */
+.hero { padding-block: 1.5rem 0; }
+.logo { color: var(--green); font-size: clamp(.75rem, 1.6vw, 1rem); line-height: 1.2; }
+h1 {
+  margin-top: 1.75rem;
+  font-size: clamp(1.45rem, 3.7vw, 2.55rem);
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -.01em;
+}
+h1 span { display: block; color: var(--green); }
+.lede { margin-top: 1rem; font-size: 1.1875rem; }
+.start { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 1.75rem; margin-top: 1.75rem; }
+.start .cmd { flex: 0 1 27rem; }
+.demo { margin-top: 2.5rem; }
+figure img { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 6px; }
+figcaption { margin-top: .75rem; color: var(--muted); max-width: 68ch; }
+figcaption code { color: var(--text); }
+
+/* A command with its copy button */
+.cmd {
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.cmd code { flex: 1; min-width: 0; padding: .7rem 1rem; font-size: .9375rem; }
+.cmd code::before { content: "$ "; color: var(--green); }
+.copy {
+  flex: none;
+  min-width: 5.25rem;
+  padding: 0 .9rem;
+  border: 0;
+  border-left: 1px solid var(--line);
+  border-radius: 0 5px 5px 0;
+  background: none;
+  color: var(--green);
+  font: 600 .875rem var(--mono);
+  cursor: pointer;
+}
+.copy:hover { background: var(--green); color: var(--bg); }
+.copy[hidden] { display: none; }
+
+section { margin-top: clamp(4.5rem, 10vw, 7rem); }
+section > h2 + p, .frame h2 + p { margin-top: .75rem; }
+
+/* Name on the left, explanation on the right */
+.rows { margin-top: 1.75rem; }
+.rows > div { display: grid; gap: .15rem 2rem; padding-block: .85rem; border-top: 1px solid var(--line); }
+.rows dt { color: var(--green); font-size: .9375rem; line-height: 1.7; overflow-wrap: anywhere; }
+.note { margin-top: 1.25rem; }
+
+/* The frame kli draws around a prod screen: label set in the bottom border */
+.frame { position: relative; padding: 2rem 1.25rem 2.75rem; border: 2px solid var(--prod); border-radius: 8px; }
+.frame-label {
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  transform: translate(-50%, 50%);
+  padding-inline: .75rem;
+  background: var(--bg);
+  color: var(--prod);
+  font: 600 .875rem/1.4 var(--mono);
+  white-space: nowrap;
+}
+.frame .term { margin-top: 1.75rem; }
+.points { display: grid; gap: 1.5rem 2.5rem; margin-top: 2rem; }
+.points dt { font-weight: 600; }
+.points dd { margin-top: .25rem; }
+
+.term { font: .875rem/1.65 var(--mono); }
+.term p { max-width: none; overflow-wrap: anywhere; }
+.term p + p { margin-top: .5rem; }
+.term b { font-weight: 600; }
+.badge { padding: .1rem .5rem; background: var(--prod); color: var(--bg); font-weight: 600; }
+.red { color: var(--prod); }
+.warn { color: var(--warn); }
+
+.split { display: grid; gap: 2.25rem 3.5rem; }
+.split > * { min-width: 0; }
+.explain { padding: 1.25rem; border: 1px solid var(--line); border-radius: 6px; }
+.explain dl { margin-block: .25rem .75rem; }
+.explain dl > div { padding-block: .3rem; }
+.explain dt { color: var(--green); }
+.explain dd { color: var(--text); }
+.explain h3 { margin-top: 1rem; font-size: inherit; }
+
+.media { display: grid; gap: 2.5rem; margin-top: 2rem; }
+
+.methods { display: grid; gap: 2.25rem; margin-top: 2rem; }
+.methods > div { min-width: 0; }
+.methods .cmd { margin-top: .75rem; }
+.methods p { margin-top: .75rem; }
+
+footer { margin-top: clamp(4.5rem, 10vw, 7rem); border-top: 1px solid var(--line); padding-block: 2rem 3rem; }
+footer ul { display: flex; flex-wrap: wrap; gap: .25rem 1.75rem; padding: 0; list-style: none; font: .9375rem var(--mono); }
+footer li a { display: inline-block; padding-block: .35rem; }
+
+@media (min-width: 700px) {
+  .rows > div { grid-template-columns: minmax(0, 20rem) minmax(0, 1fr); }
+  .rows.short > div { grid-template-columns: 11rem minmax(0, 1fr); }
+  .points { grid-template-columns: 1fr 1fr; }
+  .frame { padding: 2.5rem 2.5rem 3.25rem; }
+  .explain dl > div { display: grid; grid-template-columns: 9rem minmax(0, 1fr); gap: 1rem; }
+}
+@media (min-width: 960px) {
+  .points { grid-template-columns: repeat(3, 1fr); }
+  .split { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+  .media figure { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 2fr); gap: 2rem; }
+  .media figcaption { margin-top: 0; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  html { scroll-behavior: smooth; }
+  .copy { transition: background-color .12s, color .12s; }
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="wrap">
+  <nav class="top" aria-label="Main">
+    <a href="#safe">Prod safety</a>
+    <a href="#learn">Learn</a>
+    <a href="#install">Install</a>
+    <a href="#quick-start">Quick start</a>
+    <a href="https://github.com/DRINGOT/kli">GitHub</a>
+  </nav>
+</header>
+
+<main id="main" class="wrap">
+  <div class="hero">
+<pre class="logo" aria-hidden="true"> _  ___      _____
+| |/ / |    |_   _|
+| ' /| |      | |
+| . \| |___  _| |_
+|_|\_\_____||_____|</pre>
+    <h1>The Kubernetes TUI that teaches you kubectl <span>and guards your prod.</span></h1>
+    <p class="lede">Find an object, act on it, see the exact <code>kubectl</code> command kli ran, and get a diagnosis when something breaks.</p>
+    <div class="start">
+      <div class="cmd"><code>brew install DRINGOT/tap/kli</code><button class="copy" type="button" hidden>Copy</button></div>
+      <a href="https://github.com/DRINGOT/kli">View on GitHub</a>
+      <a href="#install">krew or source</a>
+    </div>
+    <figure class="demo">
+      <img src="kli-demo.gif" width="1113" height="686" alt="kli demo: the home menu, Cluster Health listing broken pods, Doctor explaining a CrashLoopBackOff, then a prod context with a red frame where a delete is cancelled because the typed name does not match.">
+      <figcaption>Health, Doctor, then a switch to a prod context, where a delete with the wrong name typed is cancelled.</figcaption>
+    </figure>
+  </div>
+
+  <section id="safe" class="frame" aria-labelledby="safe-title">
+    <h2 id="safe-title">Safe in prod</h2>
+    <p>A context is prod when its name matches your patterns, <code>*prod*</code> by default. Here is a delete with the wrong name typed:</p>
+    <div class="term">
+      <p><span class="badge"><span aria-hidden="true">▲ </span>PROD · kind-prod-demo</span></p>
+      <p><span class="red" aria-hidden="true">▲ </span>About to execute: <b>kubectl delete deployments crasher <span class="nb">-n crashloop</span></b></p>
+      <p>Confirm deletion? Type the resource name (crasher) to confirm: <b>crasher-v2</b></p>
+      <p><span class="warn" aria-hidden="true">▲ </span>Cancelled.</p>
+    </div>
+    <dl class="points">
+      <div><dt>Red frame</dt><dd>Prod contexts get a red frame and a <code>PROD</code> label on every screen.</dd></div>
+      <div><dt>Typed confirmation</dt><dd>Destructive actions ask you to type the resource name, or the object count for a batch.</dd></div>
+      <div><dt>Read-only mode</dt><dd>With <code>kli --readonly</code>, or on contexts you list, mutating actions disappear and are refused when called directly.</dd></div>
+      <div><dt>Diff first</dt><dd><code>edit</code>, <code>scale</code> and <code>apply</code> show what will change before asking. So does <code>rollout undo</code> on a Deployment (needs <code>jq</code>).</dd></div>
+      <div><dt>ArgoCD warning</dt><dd>Edit, scale, restart, roll back or delete an object ArgoCD manages, and kli warns that the next sync reverts it. Type <code>override</code> to go on.</dd></div>
+      <div><dt>Audit log</dt><dd>The commands kli runs for you go to a local file, secrets masked. <code>kli audit</code> browses it.</dd></div>
+    </dl>
+    <p class="frame-label" aria-hidden="true">▲ PROD · kind-prod-demo</p>
+  </section>
+
+  <section id="teaches" class="split" aria-labelledby="teaches-title">
+    <div>
+      <h2 id="teaches-title">Teaches as it works</h2>
+      <dl class="rows short">
+        <div><dt>Real command</dt><dd>Every action prints the <code>kubectl</code> command it runs.</dd></div>
+        <div><dt>kli --learn</dt><dd>Breaks each command down flag by flag before running it.</dd></div>
+        <div><dt>kli quiz</dt><dd>Builds questions from your live cluster and checks what you type. It never runs your answer.</dd></div>
+        <div><dt>kli lab</dt><dd>102 break/fix scenarios on a dedicated local kind cluster: 35 easy, 39 medium, 28 hard.</dd></div>
+      </dl>
+    </div>
+    <div class="term explain">
+      <p>› Executing: <b>kubectl scale deployments api <span class="nb">--replicas=3</span> <span class="nb">-n shop</span></b></p>
+      <h3>What this command does</h3>
+      <dl>
+        <div><dt>kubectl</dt><dd>the Kubernetes command-line client; talks to the API server</dd></div>
+        <div><dt>scale</dt><dd>verb: set the number of replicas of a workload</dd></div>
+        <div><dt>deployments</dt><dd>resource type</dd></div>
+        <div><dt>api</dt><dd>resource name</dd></div>
+        <div><dt>--replicas=3</dt><dd>desired number of pods: 3</dd></div>
+        <div><dt>-n shop</dt><dd>namespace to act in: "shop"</dd></div>
+      </dl>
+      <p class="muted">enter: run • ctrl+c: abort</p>
+    </div>
+  </section>
+
+  <section id="gke" aria-labelledby="gke-title">
+    <h2 id="gke-title">GKE aware</h2>
+    <p>kli works on any cluster. When the cluster is GKE and <code>gcloud</code> is authenticated, it adds:</p>
+    <dl class="rows short">
+      <div><dt>kli gke pools</dt><dd>Node pools.</dd></div>
+      <div><dt>kli gke wi</dt><dd>Checks the Workload Identity chain and gives the fix for each broken hop.</dd></div>
+      <div><dt>kli gke gateway</dt><dd>Gateway and NEG health.</dd></div>
+      <div><dt>kli gke logs</dt><dd>Cloud Logging, deleted pods included.</dd></div>
+      <div><dt>kli cost</dt><dd>Estimates from the public GKE price list. The command itself runs on any cluster.</dd></div>
+    </dl>
+  </section>
+
+  <section id="diagnose" aria-labelledby="diagnose-title">
+    <h2 id="diagnose-title">Find out what broke, and why</h2>
+    <dl class="rows">
+      <div><dt>kli health</dt><dd>Everything broken, on one screen: pods with the real reason, failed jobs, pending PVCs, unhealthy nodes, recent warnings.</dd></div>
+      <div><dt>kli doctor</dt><dd>Collects status, events and previous logs, ranks likely causes, proposes the next commands. Its rules are plain text files: add yours in <code>~/.config/kli/doctor/rules/</code>.</dd></div>
+      <div><dt>kli changes &lt;kind&gt;/&lt;name&gt;</dt><dd>What changed, newest first: rollouts, ConfigMap and Secret updates, scaling, events.</dd></div>
+      <div><dt>kli compare &lt;kind&gt;/&lt;name&gt; <span class="nb">--with &lt;context&gt;</span></dt><dd>The same workload in two contexts, side by side. Read-only on both.</dd></div>
+    </dl>
+  </section>
+
+  <section id="learn" aria-labelledby="learn-title">
+    <h2 id="learn-title">Practice on questions and broken clusters</h2>
+    <div class="media">
+      <figure>
+        <img src="kli-quiz.gif" width="1113" height="686" loading="lazy" alt="kli quiz: a right answer, then a wrong one with the difference in red and green, then the score.">
+        <figcaption><code>kli quiz</code>: a question built from the live cluster. Nothing is run: kli compares what you typed and shows what differs.</figcaption>
+      </figure>
+      <figure>
+        <img src="kli-lab.gif" width="1113" height="686" loading="lazy" alt="kli lab: the configmap-missing scenario starts, Health and Doctor find the missing ConfigMap, kubectl creates it, and kli lab check says solved.">
+        <figcaption><code>kli lab</code>: start a scenario, find the cause with Health and Doctor, fix it, check it.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <section id="cost" aria-labelledby="cost-title">
+    <h2 id="cost-title">See what your requests cost</h2>
+    <dl class="rows short">
+      <div><dt>kli cost</dt><dd>Monthly estimate per workload, namespace or pod label.</dd></div>
+      <div><dt>kli waste</dt><dd>Requests against usage. Needs Metrics Server.</dd></div>
+      <div><dt>kli rightsize</dt><dd>Suggested requests as a patch for Git. Never applied. Needs Metrics Server.</dd></div>
+      <div><dt>kli idle</dt><dd>Unused resources.</dd></div>
+    </dl>
+    <p class="note">Amounts are estimates from list prices: no discounts, cluster fee, storage, network or GPUs. Unknown prices show as <code>n/a</code>, never as a guess. <code>kli cost <span class="nb">--update-prices</span></code> downloads the prices for your region; it needs <code>gcloud</code> and <code>jq</code>.</p>
+  </section>
+
+  <section id="install" aria-labelledby="install-title">
+    <h2 id="install-title">Install</h2>
+    <p>Requires <code>bash</code> ≥ 3.2 (macOS stock bash works), <code>kubectl</code>, <code>fzf</code> ≥ 0.59 and <code>curl</code>. <code>jq</code> is optional, but a few screens need it.</p>
+    <div class="methods">
+      <div>
+        <h3>Homebrew (macOS, Linux)</h3>
+        <div class="cmd"><code>brew install DRINGOT/tap/kli</code><button class="copy" type="button" hidden>Copy</button></div>
+        <p class="muted">Recent Homebrew versions ask once whether to trust the <code>DRINGOT/tap</code> tap: answer <code>y</code>.</p>
+      </div>
+      <div>
+        <h3>kubectl plugin (krew)</h3>
+        <div class="cmd"><code>kubectl krew install --manifest-url https://raw.githubusercontent.com/DRINGOT/kli/main/packaging/krew/kli.yaml</code><button class="copy" type="button" hidden>Copy</button></div>
+        <p class="muted">Then run it as <code>kubectl kli</code>.</p>
+      </div>
+      <div>
+        <h3>From source</h3>
+        <div class="cmd"><code>git clone https://github.com/DRINGOT/kli.git &amp;&amp; cd kli</code><button class="copy" type="button" hidden>Copy</button></div>
+        <div class="cmd"><code>./install.sh</code><button class="copy" type="button" hidden>Copy</button></div>
+        <p class="muted">Installs in <code>/usr/local/libexec/kli</code>, linked as <code>/usr/local/bin/kli</code>. Without sudo, run this instead:</p>
+        <div class="cmd"><code>./install.sh <span class="nb">--prefix ~/.local</span></code><button class="copy" type="button" hidden>Copy</button></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="quick-start" aria-labelledby="quick-start-title">
+    <h2 id="quick-start-title">Quick start</h2>
+    <dl class="rows short">
+      <div><dt>kli</dt><dd>Home menu.</dd></div>
+      <div><dt>kli search api</dt><dd>Find anything named <code>*api*</code>, in every namespace, then act on it.</dd></div>
+      <div><dt>kli health</dt><dd>Everything broken, on one screen.</dd></div>
+      <div><dt>kli doctor</dt><dd>Why is this workload failing?</dd></div>
+      <div><dt>kli --readonly</dt><dd>Look, don't touch.</dd></div>
+      <div><dt>kli --learn</dt><dd>Explain each command before running it.</dd></div>
+    </dl>
+    <p class="note">Press <kbd>?</kbd> on any screen for its keys. <kbd>esc</kbd> goes back, <kbd>ctrl+c</kbd> quits.</p>
+  </section>
+
+  <section id="languages" aria-labelledby="languages-title">
+    <h2 id="languages-title">Six languages</h2>
+    <p>The interface speaks English, French, Spanish, simplified Chinese, Japanese and Arabic. Arabic is experimental: most terminals and fzf do not lay out right-to-left text.</p>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <ul>
+      <li><a href="https://github.com/DRINGOT/kli">GitHub</a></li>
+      <li><a href="https://github.com/DRINGOT/kli/releases/latest">Latest release</a></li>
+      <li><a href="https://github.com/DRINGOT/kli/blob/main/CHANGELOG.md">Changelog</a></li>
+      <li><a href="https://github.com/DRINGOT/kli/blob/main/CONTRIBUTING.md">Contributing</a></li>
+      <li><a href="https://github.com/DRINGOT/kli/blob/main/SECURITY.md">Security</a></li>
+      <li><a href="https://github.com/DRINGOT/kli/blob/main/LICENSE">License: GPL-3.0</a></li>
+    </ul>
+  </div>
+</footer>
+
+<p id="copy-status" class="skip" role="status"></p>
+<script>
+(function () {
+  var status = document.getElementById('copy-status');
+
+  // navigator.clipboard is missing outside secure contexts and can be refused.
+  function fallbackCopy(text) {
+    var area = document.createElement('textarea');
+    area.value = text;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+    area.remove();
+    return ok;
+  }
+
+  document.querySelectorAll('.copy').forEach(function (button) {
+    var code = button.parentElement.querySelector('code');
+    var text = code.textContent;
+    var timer;
+    button.hidden = false;
+    button.setAttribute('aria-label', 'Copy: ' + text);
+
+    function report(ok) {
+      button.textContent = ok ? 'Copied' : 'Failed';
+      status.textContent = ok ? 'Command copied' : 'Copy failed. Select the command and copy it.';
+      clearTimeout(timer);
+      timer = setTimeout(function () {
+        button.textContent = 'Copy';
+        status.textContent = '';
+      }, 2000);
+    }
+
+    button.addEventListener('click', function () {
+      if (!navigator.clipboard) {
+        report(fallbackCopy(text));
+        button.focus();
+        return;
+      }
+      navigator.clipboard.writeText(text).then(
+        function () { report(true); },
+        function () { report(fallbackCopy(text)); button.focus(); }
+      );
+    });
+  });
+})();
+</script>
+</body>
+</html>
